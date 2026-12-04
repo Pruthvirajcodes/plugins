@@ -122,6 +122,7 @@ export class Page {
   readonly oopifs = new Map<string, oopif.Oopif>();
   readonly lifecycle = new Map<string, Lifecycle>();
   dialog: Json | null = null;
+  dialogEvents = 0;
   readonly console = new Ring(CONSOLE_LIMIT);
   readonly errors = new Ring(ERROR_LIMIT);
   readonly network = new NetworkLog();
@@ -831,11 +832,13 @@ export class Page {
       this.frames.delete(frameId);
       this.worlds.delete(frameId);
     } else if (method === "Page.javascriptDialogOpening") {
+      this.dialogEvents += 1;
       this.dialog = { ...params };
       if (this.state.autoDialog && (params["type"] === "alert" || params["type"] === "beforeunload")) {
         this.send("Page.handleJavaScriptDialog", { accept: true }).catch(() => {});
       }
     } else if (method === "Page.javascriptDialogClosed") {
+      this.dialogEvents += 1;
       this.dialog = null;
     } else if (method === "Input.dragIntercepted") {
       const waiter = this.dragIntercepted;

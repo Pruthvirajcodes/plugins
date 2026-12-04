@@ -189,15 +189,15 @@ export async function cmdFrame(ctx: Ctx, argv: string[]): Promise<Result> {
   return new Result({ frame: frameId, url: page.frames.get(frameId)?.url });
 }
 
-async function dismissLeftOpen(page: Page): Promise<void> {
-  if (page.dialog === null || page.session === null) return;
+async function dismissLeftOpen(page: Page, seen: number): Promise<void> {
+  if (page.dialog === null || page.session === null || page.dialogEvents !== seen) return;
   try {
     await page.send("Page.handleJavaScriptDialog", { accept: false }, { timeout: DIALOG_FALLBACK_TIMEOUT });
   } catch (error) {
     if (error instanceof ConnectionLost || error instanceof Cancelled) throw error;
     return;
   }
-  page.dialog = null;
+  if (page.dialogEvents === seen) page.dialog = null;
   flag("dialog_dismissed_after_failure", true);
 }
 
@@ -230,20 +230,21 @@ export async function cmdDialog(ctx: Ctx, argv: string[]): Promise<Result> {
   if (!dialog && !page.enableBlocked) throw new BrowseError("No dialog is currently open");
   const params: Record<string, unknown> = { accept: action === "accept" };
   if (action === "accept" && args.length > 1) params["promptText"] = args.slice(1).join(" ");
+  const seen = page.dialogEvents;
   await shield(async () => {
     try {
       await page.send("Page.handleJavaScriptDialog", params, { timeout: DIALOG_FALLBACK_TIMEOUT });
     } catch (error) {
       if (noDialogShowing(error)) {
         if (page.enableBlocked) throw new BrowseError(DIALOG_BEFORE_ATTACH, null, "dialog_blocked");
-        page.dialog = null;
+        if (page.dialogEvents === seen) page.dialog = null;
         throw new BrowseError("No dialog is currently open");
       }
-      if (!(error instanceof ConnectionLost)) await dismissLeftOpen(page);
+      if (!(error instanceof ConnectionLost)) await dismissLeftOpen(page, seen);
       throw error;
     }
   });
-  page.dialog = null;
+  if (page.dialogEvents === seen) page.dialog = null;
   return new Result({ handled: action });
 }
 

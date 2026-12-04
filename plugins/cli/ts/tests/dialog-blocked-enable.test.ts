@@ -9,6 +9,7 @@ import { dispatch } from "../src/browse/commands/all.ts";
 import { Ctx } from "../src/browse/commands/ctx.ts";
 import { BrowseError } from "../src/browse/daemon-errors.ts";
 import { DIALOG_ENABLE_WAIT } from "../src/browse/state/page.ts";
+import type { Page } from "../src/browse/state/page.ts";
 import { State } from "../src/browse/state/state.ts";
 import { cdpError, FakeBrowser, timeout, type Answer } from "./m3/core-helpers.ts";
 
@@ -202,6 +203,57 @@ describe("dialog commands never wait on a Page.enable a modal JavaScript dialog 
     expect(result.data).toEqual({ hasDialog: null, unanswered: true });
     expect(state.current).toBe("T-NEW");
     expect(enableTimeouts(replaced)).toEqual([DIALOG_ENABLE_WAIT]);
+  });
+
+  async function answeringPage(onHandle: (page: Page, params: Record<string, unknown>, count: number) => Answer | undefined) {
+    let page: Page | null = null;
+    let count = 0;
+    const browser = new TimedBrowser((method, params) => {
+      if (method === "Target.getTargets") return { targetInfos: [{ targetId: TARGET, type: "page", url: "https://app.test/", title: "App" }] };
+      if (method === "Page.handleJavaScriptDialog") {
+        count += 1;
+        return onHandle(page as Page, params, count);
+      }
+      return undefined;
+    });
+    const state = stateWith(browser);
+    await run(state, ["status"]);
+    page = state.pages.get(TARGET) ?? null;
+    if (page === null) throw new Error("no page");
+    page.onEvent("Page.javascriptDialogOpening", { type: "confirm", message: "A?", url: "https://app.test/" });
+    return { state, page, browser, handled: () => count };
+  }
+
+  test("when answering dialog A fails after A closed and dialog B opened, B is neither dismissed nor forgotten", async () => {
+    const { state, page, handled } = await answeringPage((current, _params, count) => {
+      if (count === 1) {
+        current.onEvent("Page.javascriptDialogClosed", { result: false });
+        current.onEvent("Page.javascriptDialogOpening", { type: "prompt", message: "B?", url: "https://app.test/" });
+        return cdpError("Page.handleJavaScriptDialog", "Invalid prompt text");
+      }
+      return {};
+    });
+    await expect(run(state, ["accept", "x"])).rejects.toThrow("Invalid prompt text");
+    expect(handled()).toBe(1);
+    expect(page.dialog?.["message"]).toBe("B?");
+  });
+
+  test("a dialog B that opens while A's answer is in flight stays recorded after A is answered", async () => {
+    const { state, page } = await answeringPage((current) => {
+      current.onEvent("Page.javascriptDialogClosed", { result: true });
+      current.onEvent("Page.javascriptDialogOpening", { type: "alert", message: "B!", url: "https://app.test/" });
+      return {};
+    });
+    expect((await run(state, ["accept"])).data).toEqual({ handled: "accept" });
+    expect(page.dialog?.["message"]).toBe("B!");
+    expect((await run(state, ["status"])).data).toEqual({ hasDialog: true, type: "alert", message: "B!", defaultPrompt: null });
+  });
+
+  test("a failed answer still dismisses the same dialog A when nothing changed", async () => {
+    const { state, page, handled } = await answeringPage((_current, _params, count) => (count === 1 ? cdpError("Page.handleJavaScriptDialog", "Invalid prompt text") : {}));
+    await expect(run(state, ["accept", "x"])).rejects.toThrow("Invalid prompt text");
+    expect(handled()).toBe(2);
+    expect(page.dialog).toBeNull();
   });
 });
 
