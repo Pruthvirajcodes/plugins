@@ -211,3 +211,108 @@ describe("shared CLI-opened tab ownership hand-off", () => {
     }
   });
 });
+
+describe("a handed-off tab's saved record moves with its ownership", () => {
+  const ownerA = "1".repeat(24);
+  const ownerB = "2".repeat(24);
+
+  test("a clean hand-off moves the leaving session's saved app-tab record to the next owner in the same step", () => {
+    const root = scratchDir();
+    const fd = browseDir(root);
+    const keyA = "e".repeat(24);
+    const keyB = "f".repeat(24);
+    const lockA = takeLock(`${keyA}.lock`, fd);
+    const lockB = takeLock(`${keyB}.lock`, fd);
+    try {
+      const regA = new Registry(fd, keyA, "sess-a", ownerA);
+      const regB = new Registry(fd, keyB, "sess-b", ownerB);
+      regA.noteOpened("inst", "T1");
+      regA.updateSessionTabs(new Map([["app-1", { run: "run-a", target: "T1" }]]), []);
+      regA.noteUsing("inst", "T1");
+      regB.noteUsing("inst", "T1");
+      const outcome = regA.reserveCloseOrHandoff("inst", "T1");
+      expect(outcome.handedTo).toBe("sess-b");
+      expect([...regA.sessionTabs().keys()]).toEqual([]);
+      expect(regB.sessionTabs().get("app-1")?.target).toBe("T1");
+    } finally {
+      closeFd(lockA);
+      closeFd(lockB);
+      closeFd(fd);
+    }
+  });
+
+  test("after a crash the survivor takes the record, so the restarted session can't reclaim the tab", () => {
+    const root = scratchDir();
+    const fd = browseDir(root);
+    const keyA = "3".repeat(24);
+    const keyA2 = "4".repeat(24);
+    const keyB = "5".repeat(24);
+    const lockA = takeLock(`${keyA}.lock`, fd);
+    const lockB = takeLock(`${keyB}.lock`, fd);
+    const lockA2 = takeLock(`${keyA2}.lock`, fd);
+    try {
+      const regA = new Registry(fd, keyA, "sess-a", ownerA);
+      const regB = new Registry(fd, keyB, "sess-b", ownerB);
+      regA.noteOpened("inst", "T1");
+      regA.updateSessionTabs(new Map([["app-1", { run: "run-a", target: "T1" }]]), []);
+      regA.noteUsing("inst", "T1");
+      regB.noteUsing("inst", "T1");
+      closeFd(lockA);
+      expect(regB.adoptOwned("inst")).toEqual(["T1"]);
+      expect(regB.sessionTabs().get("app-1")?.target).toBe("T1");
+
+      const browser = new FakeBrowser();
+      const restarted = new State(
+        { session: "sess-a", key: keyA2, owner: ownerA, browseFd: fd, dataDir: null, dataRoot: null, noAutoDialog: false, pinTab: false },
+        async () => ({ ws: "ws://fake", source: "port", explicit: true, active: null, instance: null }),
+      );
+      restarted.browser = browser as unknown as State["browser"];
+      restarted.instance = "inst";
+      restarted.noteAppTabs(new Map([["T1", "app-1"]]));
+      expect(restarted.opened.has("T1")).toBe(false);
+      expect(regB.sessionTabs().get("app-1")?.target).toBe("T1");
+    } finally {
+      closeFd(lockA2);
+      closeFd(lockB);
+      closeFd(fd);
+    }
+  });
+
+  test("the session that takes a tab over keeps it across its own restart", () => {
+    const root = scratchDir();
+    const fd = browseDir(root);
+    const keyA = "6".repeat(24);
+    const keyB = "7".repeat(24);
+    const keyB2 = "8".repeat(24);
+    const lockA = takeLock(`${keyA}.lock`, fd);
+    const lockB = takeLock(`${keyB}.lock`, fd);
+    try {
+      const regA = new Registry(fd, keyA, "sess-a", ownerA);
+      const regB = new Registry(fd, keyB, "sess-b", ownerB);
+      regA.noteOpened("inst", "T1");
+      regA.updateSessionTabs(new Map([["app-1", { run: "run-a", target: "T1" }]]), []);
+      regA.noteUsing("inst", "T1");
+      regB.noteUsing("inst", "T1");
+      regA.reserveCloseOrHandoff("inst", "T1");
+      regA.forget();
+      closeFd(lockA);
+      regB.forget();
+      closeFd(lockB);
+      const lockB2 = takeLock(`${keyB2}.lock`, fd);
+      try {
+        const restarted = new State(
+          { session: "sess-b", key: keyB2, owner: ownerB, browseFd: fd, dataDir: null, dataRoot: null, noAutoDialog: false, pinTab: false },
+          async () => ({ ws: "ws://fake", source: "port", explicit: true, active: null, instance: null }),
+        );
+        restarted.browser = new FakeBrowser() as unknown as State["browser"];
+        restarted.instance = "inst";
+        restarted.noteAppTabs(new Map([["T1", "app-1"]]));
+        expect(restarted.opened.has("T1")).toBe(true);
+      } finally {
+        closeFd(lockB2);
+      }
+    } finally {
+      closeFd(fd);
+    }
+  });
+});
