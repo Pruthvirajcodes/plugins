@@ -35,10 +35,17 @@ async function sentBy(program: string, words: string[]): Promise<Record<string, 
   const server = net.createServer((socket) => {
     sockets.add(socket);
     socket.on("error", () => {});
-    socket.once("data", (chunk: Buffer) => {
-      seen.push(JSON.parse(chunk.toString("utf8").split("\n")[0] as string) as Record<string, unknown>);
+    const pieces: Buffer[] = [];
+    const onData = (chunk: Buffer) => {
+      pieces.push(chunk);
+      const received = Buffer.concat(pieces);
+      const newline = received.indexOf(0x0a);
+      if (newline < 0) return;
+      socket.off("data", onData);
+      seen.push(JSON.parse(received.subarray(0, newline).toString("utf8")) as Record<string, unknown>);
       socket.end(`${JSON.stringify({ exit: 0, out: "waited\n", err: "" })}\n`);
-    });
+    };
+    socket.on("data", onData);
   });
   const sock = path.join(data, "Browse", `${key}.sock`);
   await new Promise<void>((resolve) => server.listen(sock, () => resolve()));

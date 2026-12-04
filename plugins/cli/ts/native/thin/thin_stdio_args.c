@@ -6,8 +6,9 @@ bool stdio_parse_id_token(JsonP *p, Buf *out, bool *too_long) {
   if (p->pos >= p->len) return false;
   if (p->s[p->pos] == '"') {
     JsonP scan = *p;
-    if (!jp_string(&scan, NULL, STR_RAW)) return false;
-    if (scan.pos - p->pos - 2 > (size_t)STDIO_MAX_ID_BYTES * 6) {
+    size_t decoded_bytes = 0;
+    if (!jp_string_counted(&scan, NULL, STR_JSON_UTF8, &decoded_bytes)) return false;
+    if (decoded_bytes > STDIO_MAX_ID_BYTES) {
       p->pos = scan.pos;
       *too_long = true;
       return true;

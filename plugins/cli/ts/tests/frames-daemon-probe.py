@@ -42,12 +42,21 @@ if mode == "hold":
         received.extend(chunk)
     report("held")
     sys.stdin.readline()
+answered = 0
 while True:
     chunk = conn.recv(1 << 20)
     if not chunk:
         break
     received.extend(chunk)
-    if mode == "lines":
+    if mode == "answer":
+        complete = bytes(received).split(b"\n")[:-1]
+        for line in complete[answered:]:
+            request = json.loads(line)
+            if "cancel" in request:
+                reply = {"req_id": request["cancel"], "exit": 130, "out": "", "err": "cancelled\n", "code": "interrupted"}
+                conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+        answered = len(complete)
+    if mode in ("lines", "answer"):
         report("reading")
 conn.close()
 report("closed")

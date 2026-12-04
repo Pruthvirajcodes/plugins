@@ -27,17 +27,6 @@ size_t stdio_pending_bytes(const StdioSlot slots[STDIO_MAX_INFLIGHT]) {
   return total;
 }
 
-bool stdio_id_too_long(const Buf *token) {
-  if (token->len == 0 || token->data == NULL || token->data[0] != '"') return false;
-  JsonP q = {.s = token->data, .len = token->len, .pos = 0};
-  Buf decoded;
-  buf_init(&decoded);
-  bool parsed = jp_string(&q, &decoded, STR_JSON_UTF8) && !decoded.oom;
-  bool too_long = !parsed || decoded.len > STDIO_MAX_ID_BYTES;
-  buf_free(&decoded);
-  return too_long;
-}
-
 void stdio_frame_queued(StdioSlot *slot, size_t start, size_t end) {
   slot->frame_queued = true;
   slot->frame_started = false;
@@ -220,7 +209,7 @@ bool stdio_handle_input_line(
                 stdio_queue_err(stdout_out, NULL, 1, "usage_error", "invalid JSON line on stdin");
                 goto cleanup;
               }
-            } else if (scanned_too_long || stdio_id_too_long(&caller_id)) {
+            } else if (scanned_too_long) {
               id_too_long = true;
               has_id = false;
               caller_id.len = 0;
@@ -344,7 +333,7 @@ bool stdio_handle_input_line(
       goto cleanup;
     }
     if (is_cancel) {
-      if (!bad_cancel && (cancel_too_long || stdio_id_too_long(&cancel_id))) {
+      if (!bad_cancel && cancel_too_long) {
         stdio_queue_err(stdout_out, NULL, 1, "usage_error", STDIO_ID_TOO_LONG);
       } else if (bad_cancel) {
         stdio_queue_err(stdout_out, NULL, 1, "usage_error", "cancel requires a string or integer id");
@@ -392,7 +381,7 @@ bool stdio_handle_input_line(
       goto cleanup;
     }
     buf_free(&cancel_id);
-    if (id_too_long || (has_id && stdio_id_too_long(&caller_id))) {
+    if (id_too_long) {
       stdio_queue_err(stdout_out, NULL, 1, "usage_error", STDIO_ID_TOO_LONG);
       goto cleanup;
     }

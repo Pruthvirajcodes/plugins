@@ -27,7 +27,8 @@ static bool jp_hex4(JsonP *p, uint32_t *out) {
   return true;
 }
 
-static void emit_decoded_cp(Buf *out, uint32_t cp, StrMode mode) {
+static void emit_decoded_cp(Buf *out, uint32_t cp, StrMode mode, size_t *counted) {
+  if (counted != NULL) *counted += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
   if (!out) return;
   if (mode == STR_OUT_STRICT || mode == STR_OUT_SURROGATEESCAPE) {
     if (cp >= 0x7f && cp <= 0x9f) {
@@ -44,6 +45,10 @@ static void emit_decoded_cp(Buf *out, uint32_t cp, StrMode mode) {
 }
 
 bool jp_string(JsonP *p, Buf *out, StrMode mode) {
+  return jp_string_counted(p, out, mode, NULL);
+}
+
+bool jp_string_counted(JsonP *p, Buf *out, StrMode mode, size_t *counted) {
   if (p->pos >= p->len || p->s[p->pos] != '"') return false;
   p->pos++;
   while (p->pos < p->len) {
@@ -52,7 +57,7 @@ bool jp_string(JsonP *p, Buf *out, StrMode mode) {
     if (c < 0x20) return false;
     if (c != '\\') {
       if (c < 0x80) {
-        emit_decoded_cp(out, c, mode);
+        emit_decoded_cp(out, c, mode, counted);
         continue;
       }
       uint32_t cp = 0;
@@ -78,18 +83,18 @@ bool jp_string(JsonP *p, Buf *out, StrMode mode) {
       } else {
         return false;
       }
-      emit_decoded_cp(out, cp, mode);
+      emit_decoded_cp(out, cp, mode, counted);
       continue;
     }
     if (p->pos >= p->len) return false;
     char e = p->s[p->pos++];
     switch (e) {
-      case '"': case '\\': case '/': emit_decoded_cp(out, (unsigned char)e, mode); break;
-      case 'b': emit_decoded_cp(out, '\b', mode); break;
-      case 'f': emit_decoded_cp(out, '\f', mode); break;
-      case 'n': emit_decoded_cp(out, '\n', mode); break;
-      case 'r': emit_decoded_cp(out, '\r', mode); break;
-      case 't': emit_decoded_cp(out, '\t', mode); break;
+      case '"': case '\\': case '/': emit_decoded_cp(out, (unsigned char)e, mode, counted); break;
+      case 'b': emit_decoded_cp(out, '\b', mode, counted); break;
+      case 'f': emit_decoded_cp(out, '\f', mode, counted); break;
+      case 'n': emit_decoded_cp(out, '\n', mode, counted); break;
+      case 'r': emit_decoded_cp(out, '\r', mode, counted); break;
+      case 't': emit_decoded_cp(out, '\t', mode, counted); break;
       case 'u': {
         uint32_t u1 = 0;
         if (!jp_hex4(p, &u1)) return false;
@@ -100,7 +105,7 @@ bool jp_string(JsonP *p, Buf *out, StrMode mode) {
             uint32_t u2 = 0;
             if (jp_hex4(p, &u2) && u2 >= 0xdc00 && u2 <= 0xdfff) {
               uint32_t cp = 0x10000 + (((u1 - 0xd800) << 10) | (u2 - 0xdc00));
-              emit_decoded_cp(out, cp, mode);
+              emit_decoded_cp(out, cp, mode, counted);
               break;
             }
             p->pos = saved;
@@ -124,7 +129,7 @@ bool jp_string(JsonP *p, Buf *out, StrMode mode) {
           if (mode == STR_RAW) break;
           return false;
         }
-        emit_decoded_cp(out, u1, mode);
+        emit_decoded_cp(out, u1, mode, counted);
         break;
       }
       default: return false;

@@ -289,7 +289,22 @@ static bool stdio_flush_stdout_remaining(Buf *stdout_out, size_t *stdout_out_off
   return true;
 }
 
+static void stdio_report(const char *what, int err) {
+  char msg[256];
+  int n = snprintf(msg, sizeof(msg), "ardia browse stdio: %s (%s)\n", what, strerror(err));
+  if (n > 0) (void)write_all(2, msg, (size_t)n < sizeof(msg) ? (size_t)n : sizeof(msg) - 1);
+}
+
+static void stdio_report_stdin_failure(int err) {
+  stdio_report("standard input failed, so no more requests can be read", err);
+}
+
 int run_stdio_coprocess(int sock_fd, const StdioConfig *cfg) {
+  if (g_closed_at_launch & 3u) {
+    if (sock_fd >= 0) close(sock_fd);
+    stdio_report((g_closed_at_launch & 1u) ? "standard input was closed at launch, so no requests can be read" : "standard output was closed at launch, so no answers can be written", EBADF);
+    return 1;
+  }
   StdioSlot slots[STDIO_MAX_INFLIGHT];
   memset(slots, 0, sizeof(slots));
   StdioSpawn sp = {.active = false, .browse_fd = -1, .ready_r = -1, .group = -1};
@@ -691,9 +706,8 @@ int run_stdio_coprocess(int sock_fd, const StdioConfig *cfg) {
           stdin_in.len = 0;
         }
         stdin_eof = true;
-      } else if (errno == EBADF) {
-        stdin_eof = true;
       } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+        stdio_report_stdin_failure(errno);
         stdin_in.len = 0;
         stdin_scan_off = 0;
         stdin_oversized = false;

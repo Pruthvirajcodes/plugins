@@ -3,6 +3,16 @@
 volatile sig_atomic_t g_interrupted = 0;
 struct sigaction g_old_sigpipe;
 bool g_saved_sigpipe = false;
+unsigned g_closed_at_launch = 0;
+
+void hold_standard_descriptors(void) {
+  for (int fd = 0; fd <= 2; fd++) {
+    if (fcntl(fd, F_GETFD) >= 0 || errno != EBADF) continue;
+    g_closed_at_launch |= 1u << fd;
+    int filler = open("/dev/null", fd == 0 ? O_RDONLY : O_WRONLY);
+    if (filler >= 0 && filler != fd) close(filler);
+  }
+}
 
 void handle_sigint(int sig) {
   (void)sig;
@@ -433,6 +443,10 @@ bool decode_utf8_cp(const char *s, size_t len, size_t *pos, uint32_t *cp) {
 }
 
 static int write_all_flags(int fd, const char *data, size_t len, bool honor_int) {
+  if (fd >= 0 && fd <= 2 && (g_closed_at_launch & (1u << fd))) {
+    errno = EBADF;
+    return -1;
+  }
   size_t off = 0;
   while (off < len) {
     if (honor_int && g_interrupted) {
@@ -463,6 +477,9 @@ int write_all_uninterruptible(int fd, const char *data, size_t len) {
 void fallback_exec(const char *core_path, char **argv) {
   if (g_saved_sigpipe) sigaction(SIGPIPE, &g_old_sigpipe, NULL);
   else signal(SIGPIPE, SIG_DFL);
+  for (int fd = 0; fd <= 2; fd++) {
+    if (g_closed_at_launch & (1u << fd)) close(fd);
+  }
   execv(core_path, argv);
   const char *msg = "ardia: failed to execute ardia-core\n";
   (void)write_all(2, msg, strlen(msg));

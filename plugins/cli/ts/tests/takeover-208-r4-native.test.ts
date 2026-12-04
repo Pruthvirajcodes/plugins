@@ -79,3 +79,62 @@ describe("native stdio stops reading an oversized caller id once it passes the c
     expect(JSON.stringify(refused.lines[0])).toContain(ID_TOO_LONG);
   });
 });
+
+function stdioLines(input: string): { code: number | null; lines: Record<string, unknown>[]; stderr: string } {
+  const dir = tempDir("ardia-t208r5-");
+  const env: Record<string, string> = {};
+  for (const [name, value] of Object.entries(process.env)) if (value !== undefined && !name.startsWith("ARDIA_")) env[name] = value;
+  Object.assign(env, { ARDIA_DATA_DIR: dir, ARDIA_TELEMETRY: "off" });
+  const done = spawnSync(BIN, ["browse", "--session", "r5id", "stdio"], { input, env, encoding: "utf8", timeout: 30_000 });
+  const lines = done.stdout
+    .split("\n")
+    .filter((raw) => raw.trim())
+    .map((raw) => JSON.parse(raw) as Record<string, unknown>);
+  return { code: done.status, lines, stderr: done.stderr };
+}
+
+describe("native stdio caps a string id at exactly 256 decoded UTF-8 bytes", () => {
+  const cases: [string, string, boolean][] = [
+    ["256 ASCII bytes", "a".repeat(256), true],
+    ["257 ASCII bytes", "a".repeat(257), false],
+    ["128 escaped two-byte characters", "\\u00e9".repeat(128), true],
+    ["128 escaped two-byte characters and one more byte", `${"\\u00e9".repeat(128)}a`, false],
+    ["64 four-byte characters written as surrogate pairs", "\\ud83d\\ude80".repeat(64), true],
+  ];
+  for (const [label, raw, fits] of cases) {
+    test.skipIf(!BUILT)(`${label} ${fits ? "is echoed back" : "is refused with id null"}`, () => {
+      const decoded = JSON.parse(`"${raw}"`) as string;
+      expect(Buffer.byteLength(decoded, "utf8")).toBe(fits ? 256 : 257);
+      const request = { id: decoded, argv: [] as string[] };
+      const cancel = { cancel: decoded };
+      const result = stdioLines(`${JSON.stringify(request)}\n${JSON.stringify(cancel)}\n`);
+      expect(result.code, result.stderr).toBe(0);
+      if (fits) {
+        expect(result.lines.length, result.stderr).toBe(1);
+        expect(result.lines[0]).toMatchObject({ id: decoded, ok: false, code: "usage_error" });
+        expect(JSON.stringify(result.lines[0])).not.toContain(ID_TOO_LONG);
+      } else {
+        expect(result.lines.length, result.stderr).toBe(2);
+        for (const line of result.lines) expect(line).toMatchObject({ id: null, ok: false, code: "usage_error", error: ID_TOO_LONG });
+      }
+    });
+  }
+});
+
+describe("native stdio fails loudly when a standard descriptor is closed at launch", () => {
+  for (const [label, redirect, message] of [
+    ["standard input", "<&-", "standard input was closed at launch"],
+    ["standard output", ">&-", "standard output was closed at launch"],
+  ] as const) {
+    test.skipIf(!BUILT)(`a closed ${label} exits 1 and says so instead of exiting 0 with no answers`, () => {
+      const dir = tempDir("ardia-t208r5-closed-");
+      const env: Record<string, string> = {};
+      for (const [name, value] of Object.entries(process.env)) if (value !== undefined && !name.startsWith("ARDIA_")) env[name] = value;
+      Object.assign(env, { ARDIA_DATA_DIR: dir, ARDIA_TELEMETRY: "off" });
+      const done = spawnSync("/bin/sh", ["-c", `exec "$0" browse --session r5closed stdio ${redirect}`, BIN], { input: '["version"]\n', env, encoding: "utf8", timeout: 30_000 });
+      expect(done.status, done.stderr).toBe(1);
+      expect(done.stderr).toContain(message);
+      expect(done.stdout).toBe("");
+    });
+  }
+});

@@ -25,11 +25,15 @@ afterEach(() => {
   }
 });
 
+type MockStats = { connections: number; receivedBytes: number; receivedLines: number; sent: number };
+
+type Ran = { code: number; signal: string | null; stdout: string; stderr: string; report: (mock?: MockStats) => string };
+
 function makeSocketServer(
   session: string,
   build: string,
   onRequest: (req: Record<string, unknown>, send: (reply: Record<string, unknown>) => void, socket: net.Socket) => void,
-): Promise<{ dir: string; close: () => Promise<void>; seen: Record<string, unknown>[] }> {
+): Promise<{ dir: string; close: () => Promise<void>; seen: Record<string, unknown>[]; stats: MockStats }> {
   const rawDir = fs.mkdtempSync(path.join("/tmp", "ardia-w7-"));
   const dir = fs.realpathSync(rawDir);
   tempDirs.push(dir);
@@ -39,15 +43,20 @@ function makeSocketServer(
   const key = crypto.createHash("sha256").update(seed).digest("hex").slice(0, 24);
   const sockPath = path.join(browseDir, `${key}.sock`);
   const seen: Record<string, unknown>[] = [];
+  const stats: MockStats = { connections: 0, receivedBytes: 0, receivedLines: 0, sent: 0 };
   const sockets = new Set<net.Socket>();
   const server = net.createServer((socket) => {
+    stats.connections += 1;
     sockets.add(socket);
     socket.on("close", () => sockets.delete(socket));
     let buf = "";
     const send = (reply: Record<string, unknown>) => {
-      if (!socket.destroyed) socket.write(`${JSON.stringify(reply)}\n`);
+      if (socket.destroyed) return;
+      stats.sent += 1;
+      socket.write(`${JSON.stringify(reply)}\n`);
     };
     socket.on("data", (chunk) => {
+      stats.receivedBytes += chunk.length;
       buf += chunk.toString("utf8");
       for (;;) {
         const nl = buf.indexOf("\n");
@@ -56,6 +65,7 @@ function makeSocketServer(
         buf = buf.slice(nl + 1);
         if (!line.trim()) continue;
         const req = JSON.parse(line) as Record<string, unknown>;
+        stats.receivedLines += 1;
         seen.push(req);
         onRequest(req, send, socket);
       }
@@ -68,6 +78,7 @@ function makeSocketServer(
       resolve({
         dir,
         seen,
+        stats,
         close: async () => {
           server.close();
           for (const s of sockets) s.destroy();
@@ -78,26 +89,36 @@ function makeSocketServer(
   });
 }
 
-async function runProcess(
-  exe: string,
-  args: string[],
-  env: Record<string, string>,
-  inputLines: string[],
-): Promise<{ code: number; stdout: string; stderr: string }> {
+async function runProcess(exe: string, args: string[], env: Record<string, string>, inputLines: string[]): Promise<Ran> {
+  const started = performance.now();
   const proc = Bun.spawn([exe, ...args], {
     env: { ...process.env, ...env },
     stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",
   });
-  for (const line of inputLines) proc.stdin.write(`${line}\n`);
+  let wrote = 0;
+  for (const line of inputLines) wrote += await proc.stdin.write(`${line}\n`);
   await proc.stdin.end();
   const [code, stdout, stderr] = await Promise.all([
     proc.exited,
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),
   ]);
-  return { code, stdout, stderr };
+  const signal = proc.signalCode ?? null;
+  const ms = Math.round(performance.now() - started);
+  const sentBytes = inputLines.reduce((total, line) => total + Buffer.byteLength(line, "utf8") + 1, 0);
+  const report = (mock?: MockStats) =>
+    [
+      `${path.basename(exe)} ${args.join(" ")} exited ${code}${signal === null ? "" : ` by ${signal}`} after ${ms} ms`,
+      `stdin: ${wrote} of ${sentBytes} bytes taken by the pipe`,
+      mock === undefined ? "" : `mock daemon: ${mock.connections} connections, ${mock.receivedBytes} bytes and ${mock.receivedLines} requests received, ${mock.sent} replies sent`,
+      `stdout (${stdout.length} chars): ${JSON.stringify(stdout.slice(0, 4000))}`,
+      `stderr: ${JSON.stringify(stderr.slice(-4000))}`,
+    ]
+      .filter(Boolean)
+      .join("\n");
+  return { code, signal, stdout, stderr, report };
 }
 
 describe("Wave 7 zero-fork stdio coprocess", () => {
@@ -140,7 +161,8 @@ describe("Wave 7 zero-fork stdio coprocess", () => {
           JSON.stringify({ cancel: "c-1" }),
         ],
       );
-      expect(res.code).toBe(0);
+      expect(res.code, res.report(srv.stats)).toBe(0);
+      expect(res.stdout.split("\n").filter((raw) => raw.trim()).length, res.report(srv.stats)).toBe(6);
       const lines = res.stdout.trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
       const byId = new Map<string, Record<string, unknown>>();
       for (const item of lines) byId.set(String(item["id"]), item);
@@ -188,7 +210,7 @@ describe("Wave 7 zero-fork stdio coprocess", () => {
         { ARDIA_DATA_DIR: srv.dir, ARDIA_BROWSE_BUILD: "w7-drop" },
         [JSON.stringify({ id: "drop-me", argv: ["get", "title"] })],
       );
-      expect(res.code).toBe(1);
+      expect(res.code, res.report()).toBe(1);
       const parsed = JSON.parse(res.stdout.trim()) as Record<string, unknown>;
       expect(parsed["id"]).toBe("drop-me");
       expect(parsed["ok"]).toBe(false);
@@ -214,7 +236,7 @@ describe("Wave 7 zero-fork stdio coprocess", () => {
           JSON.stringify({ id: "k9", argv: ["get", "title"] }),
         ],
       );
-      expect(res.code).toBe(0);
+      expect(res.code, res.report()).toBe(0);
       const lines = res.stdout.trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
       expect(lines.length).toBe(2);
       expect(lines[0]?.["ok"]).toBe(true);
@@ -223,11 +245,11 @@ describe("Wave 7 zero-fork stdio coprocess", () => {
       expect(lines[1]?.["out"]).toBe("ts:get title\n");
 
       const help = await runProcess(BIN, ["browse", "stdio", "--help"], {}, []);
-      expect(help.code).toBe(0);
+      expect(help.code, help.report()).toBe(0);
       expect(help.stdout).toContain("ardia browse [options] stdio");
 
       const extra = await runProcess(BIN, ["browse", "stdio", "unexpected"], {}, []);
-      expect(extra.code).toBe(1);
+      expect(extra.code, extra.report()).toBe(1);
     } finally {
       await srv.close();
     }
@@ -257,7 +279,7 @@ describe("Wave 7 zero-fork stdio coprocess", () => {
         { ARDIA_DATA_DIR: srv.dir, ARDIA_BROWSE_BUILD: "w7-burst" },
         lines,
       );
-      expect(res.code).toBe(0);
+      expect(res.code, res.report()).toBe(0);
       const out = res.stdout.trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
       expect(out.length).toBe(21);
       const dupErr = out.find((o) => o["id"] === "p-1" && o["ok"] === false);
@@ -324,7 +346,7 @@ describe("Wave 7 zero-fork stdio coprocess", () => {
             JSON.stringify({ cancel: "c1" }),
           ],
         );
-        expect(res.code).toBe(0);
+        expect(res.code, res.report()).toBe(0);
         const parsed = JSON.parse(res.stdout.trim()) as Record<string, unknown>;
         expect(parsed["id"]).toBe("c1");
         expect(parsed["ok"]).toBe(false);
@@ -355,7 +377,7 @@ describe("Wave 7 zero-fork stdio coprocess", () => {
         { ARDIA_DATA_DIR: srv.dir, ARDIA_BROWSE_BUILD: "w7-big" },
         blanksAndOne,
       );
-      expect(blankRes.code).toBe(0);
+      expect(blankRes.code, blankRes.report()).toBe(0);
       const blankLine = JSON.parse(blankRes.stdout.trim()) as Record<string, unknown>;
       expect(blankLine["id"]).toBe("after-blanks");
       expect(blankLine["ok"]).toBe(true);
@@ -367,7 +389,7 @@ describe("Wave 7 zero-fork stdio coprocess", () => {
           { ARDIA_DATA_DIR: srv.dir, ARDIA_BROWSE_BUILD: "w7-big" },
           [JSON.stringify({ id: "huge", argv: ["big"] })],
         );
-        expect(bigRes.code).toBe(0);
+        expect(bigRes.code, bigRes.report()).toBe(0);
         const parsed = JSON.parse(bigRes.stdout.trim()) as Record<string, unknown>;
         expect(parsed["id"]).toBe("huge");
         expect(parsed["ok"]).toBe(true);
@@ -411,7 +433,7 @@ describe("Wave 7 zero-fork stdio coprocess", () => {
           { ARDIA_DATA_DIR: srv.dir, ARDIA_BROWSE_BUILD: "w7-par" },
           capLines,
         );
-        expect(capRes.code).toBe(0);
+        expect(capRes.code, capRes.report()).toBe(0);
         const capReplies = capRes.stdout.trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
         const capById = new Map<string, Record<string, unknown>>();
         for (const r of capReplies) capById.set(`${typeof r["id"]}:${String(r["id"])}`, r);
@@ -433,7 +455,7 @@ describe("Wave 7 zero-fork stdio coprocess", () => {
           { ARDIA_DATA_DIR: srv.dir, ARDIA_BROWSE_BUILD: "w7-par" },
           parityLines,
         );
-        expect(res.code).toBe(0);
+        expect(res.code, res.report()).toBe(0);
         const replies = res.stdout.trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
         const byId = new Map<string, Record<string, unknown>>();
         for (const r of replies) byId.set(`${typeof r["id"]}:${String(r["id"])}`, r);
@@ -476,7 +498,7 @@ describe("Wave 7 zero-fork stdio coprocess", () => {
             JSON.stringify({ id: "e1", argv: ["exit", "--all"] }),
           ],
         );
-        expect(res.code).toBe(0);
+        expect(res.code, res.report()).toBe(0);
         const replies = res.stdout.trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
         const byId = new Map<string, Record<string, unknown>>();
         for (const r of replies) byId.set(String(r["id"]), r);
@@ -521,7 +543,7 @@ describe("Wave 7 zero-fork stdio coprocess", () => {
           { ARDIA_DATA_DIR: srv.dir, ARDIA_BROWSE_BUILD: "w7-r3" },
           [JSON.stringify({ id: tokenId, cwd: workDir, argv: ["script", "jump/../s.js"] })],
         );
-        expect(res.code).toBe(0);
+        expect(res.code, res.report()).toBe(0);
         const parsed = JSON.parse(res.stdout.trim()) as Record<string, unknown>;
         expect(parsed["id"]).toBe(tokenId);
         expect(parsed["out"]).toBe("stdin:real-script\n");

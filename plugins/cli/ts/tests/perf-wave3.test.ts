@@ -14,7 +14,18 @@ const PROGRAM = process.env["ARDIA_TS_CLI"] ?? path.join(TS, "dist", "ardia-ts")
 const CORE = path.join(path.dirname(PROGRAM), "ardia-core");
 const BUILT = fs.existsSync(PROGRAM) && fs.existsSync(CORE);
 
-function runCli(args: string[], opts: { env: Record<string, string>; cwd?: string }): Promise<{ status: number | null; stdout: string; stderr: string; stdoutBuf: Buffer }> {
+type CliRun = { status: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string; stdoutBuf: Buffer; report: string };
+
+type MockStats = { connections: number; receivedBytes: number; requests: number; ended: number };
+
+const MOCK_STATS: MockStats[] = [];
+
+function mockReport(): string {
+  return MOCK_STATS.map((stats, index) => `mock ${index + 1}: ${stats.connections} connections, ${stats.receivedBytes} bytes and ${stats.requests} requests received, ${stats.ended} sockets answered and ended`).join("\n");
+}
+
+function runCli(args: string[], opts: { env: Record<string, string>; cwd?: string }): Promise<CliRun> {
+  const started = performance.now();
   return new Promise((resolve, reject) => {
     const child = spawn(PROGRAM, args, { env: opts.env, cwd: opts.cwd, stdio: ["ignore", "pipe", "pipe"] });
     const outChunks: Buffer[] = [];
@@ -22,15 +33,25 @@ function runCli(args: string[], opts: { env: Record<string, string>; cwd?: strin
     child.stdout.on("data", (d: Buffer) => outChunks.push(d));
     child.stderr.on("data", (d: Buffer) => (stderr += d.toString("utf8")));
     child.on("error", reject);
-    child.once("close", (status) => {
+    child.once("close", (status, signal) => {
       const stdoutBuf = Buffer.concat(outChunks);
-      resolve({ status, stdout: stdoutBuf.toString("utf8"), stderr, stdoutBuf });
+      const stdout = stdoutBuf.toString("utf8");
+      const report = [
+        `${path.basename(PROGRAM)} ${args.join(" ")} exited ${status}${signal === null ? "" : ` by ${signal}`} after ${Math.round(performance.now() - started)} ms`,
+        mockReport(),
+        `stdout: ${JSON.stringify(stdout.slice(0, 4000))}`,
+        `stderr: ${JSON.stringify(stderr.slice(-4000))}`,
+      ]
+        .filter(Boolean)
+        .join("\n");
+      resolve({ status, signal, stdout, stderr, stdoutBuf, report });
     });
   });
 }
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {
+  MOCK_STATS.length = 0;
   for (const fn of cleanups.splice(0).reverse()) {
     try {
       fn();
@@ -53,14 +74,20 @@ function listenMock(
   handler: (req: Record<string, unknown>, socket: net.Socket) => void,
 ): Promise<net.Server> {
   return new Promise((resolve, reject) => {
+    const stats: MockStats = { connections: 0, receivedBytes: 0, requests: 0, ended: 0 };
+    MOCK_STATS.push(stats);
     const server = net.createServer((socket) => {
+      stats.connections += 1;
       let buf = "";
+      socket.once("finish", () => (stats.ended += 1));
       socket.on("data", (chunk) => {
+        stats.receivedBytes += chunk.length;
         buf += chunk.toString("utf8");
         const nl = buf.indexOf("\n");
         if (nl < 0) return;
         const line = buf.slice(0, nl);
         buf = buf.slice(nl + 1);
+        stats.requests += 1;
         handler(JSON.parse(line) as Record<string, unknown>, socket);
       });
       socket.on("error", () => {});
@@ -140,7 +167,7 @@ describe.skipIf(!BUILT)("Wave 3 native thin client", () => {
 
     const env = baseEnv(home, { ARDIA_BROWSE_BUILD: build });
     const r1 = await runCli(["--port", "9999", "--data-dir", dir, "--session", "w3s", "browse", "get", "title"], { env });
-    expect(r1.status).toBe(0);
+    expect(r1.status, r1.report).toBe(0);
     expect(r1.stdout).toBe("hi \ud83d\ude80 \u00e9 \\u0085\n");
     expect(r1.stderr).toBe("note\\u000dline\n");
     expect(seen.length).toBe(1);
@@ -153,7 +180,7 @@ describe.skipIf(!BUILT)("Wave 3 native thin client", () => {
     expect((seen[0]?.["options"] as Record<string, unknown>)?.["_session"]).toBe("w3s");
 
     const r2 = await runCli(["--port", "9999", "--data-dir", dir, "--session", "w3s", "repl", "1+2"], { env });
-    expect(r2.status).toBe(0);
+    expect(r2.status, r2.report).toBe(0);
     expect(r2.stderr).toContain("github.com/mantrakp04/ardia");
     expect(seen.length).toBe(2);
     expect(seen[1]?.["thin_client"]).toBe(true);
@@ -179,7 +206,7 @@ describe.skipIf(!BUILT)("Wave 3 native thin client", () => {
 
     const env = baseEnv(home, { ARDIA_BROWSE_BUILD: build });
     const res = await runCli(["browse", "--port", "9998", "--data-dir", dir, "get", "url"], { env, cwd: process.cwd() });
-    expect(res.status).toBe(0);
+    expect(res.status, res.report).toBe(0);
     expect(res.stdout).toBe("auto-ok\n");
     expect(seen.length).toBe(1);
     expect(seen[0]?.["thin_client"]).toBe(true);
@@ -216,38 +243,38 @@ describe.skipIf(!BUILT)("Wave 3 native thin client", () => {
 
     const env = baseEnv(home, { ARDIA_BROWSE_BUILD: build });
     const r1 = await runCli(["browse", "--port", "9997", "--data-dir", dir, "--session", "sig", "get", "title"], { env });
-    expect(r1.status).toBe(1);
+    expect(r1.status, r1.report).toBe(1);
     expect(r1.stderr).toBe("x\n");
 
     mode = "overflow";
     const rOv = await runCli(["browse", "--port", "9997", "--data-dir", dir, "--session", "sig", "get", "title"], { env });
-    expect(rOv.status).toBe(255);
+    expect(rOv.status, rOv.report).toBe(255);
 
     mode = "float";
     const rFlt = await runCli(["browse", "--port", "9997", "--data-dir", dir, "--session", "sig", "get", "title"], { env });
-    expect(rFlt.status).toBe(1);
+    expect(rFlt.status, rFlt.report).toBe(1);
     expect(rFlt.stdout).toBe("ok\n");
 
     mode = "badout";
     const rBad = await runCli(["browse", "--port", "9997", "--data-dir", dir, "--session", "sig", "get", "title"], { env });
-    expect(rBad.status).toBe(1);
+    expect(rBad.status, rBad.report).toBe(1);
 
     mode = "surrogate";
     const rSur = await runCli(["browse", "--port", "9997", "--data-dir", dir, "--session", "sig", "get", "title"], {
       env: baseEnv(home, { ARDIA_BROWSE_BUILD: build, LC_ALL: "C" }),
     });
-    expect(rSur.status).toBe(0);
+    expect(rSur.status, rSur.report).toBe(0);
     expect([...rSur.stdoutBuf]).toEqual([0x61, 0x80, 0x62]);
 
     mode = "drop";
     const rMut = await runCli(["browse", "--port", "9997", "--data-dir", dir, "--session", "sig", "--json", "reload"], { env });
-    expect(rMut.status).toBe(1);
+    expect(rMut.status, rMut.report).toBe(1);
     expect(JSON.parse(rMut.stdout)).toMatchObject({ success: false, code: "outcome_unknown", remedy: "ardia browse snapshot -i" });
     const rRead = await runCli(["browse", "--port", "9997", "--data-dir", dir, "--session", "sig", "--json", "get", "title"], { env });
-    expect(rRead.status).toBe(2);
+    expect(rRead.status, rRead.report).toBe(2);
     expect(JSON.parse(rRead.stdout)).toMatchObject({ success: false, code: "daemon_unreachable", remedy: "ardia browse session list" });
     const rReadPlain = await runCli(["browse", "--port", "9997", "--data-dir", dir, "--session", "sig", "get", "title"], { env });
-    expect(rReadPlain.status).toBe(2);
+    expect(rReadPlain.status, rReadPlain.report).toBe(2);
     expect(rReadPlain.stderr).toContain("(daemon_unreachable)\n  remedy: ardia browse session list\n");
 
     mode = "hang";
@@ -281,47 +308,47 @@ describe.skipIf(!BUILT)("Wave 3 native thin client", () => {
     const cliHome = path.join(dir, "cli-home");
     const envWithCliHome = baseEnv(home, { ARDIA_BROWSE_BUILD: build, ARDIA_CLI_HOME: cliHome });
     const r1 = await runCli(["browse", "--port", "9996", "--data-dir", dir, "--session", "fb", "get", "title"], { env: envWithCliHome });
-    expect(r1.status).toBe(0);
+    expect(r1.status, r1.report).toBe(0);
     expect(r1.stdout).toBe("core-ok\n");
     expect(seen.length).toBe(1);
     expect(seen[0]?.["thin_client"]).toBeUndefined();
 
     const envPlain = baseEnv(home, { ARDIA_BROWSE_BUILD: build });
     const help = await runCli(["browse", "--help"], { env: envPlain });
-    expect(help.status).toBe(0);
+    expect(help.status, help.report).toBe(0);
     expect(help.stdout).toContain("ardia browse");
 
     const helpAfterDash = await runCli(["browse", "--port", "9996", "--data-dir", dir, "--session", "fb", "get", "--", "--help"], { env: envPlain });
-    expect(helpAfterDash.status).toBe(0);
+    expect(helpAfterDash.status, helpAfterDash.report).toBe(0);
     expect(helpAfterDash.stdout).toContain("get");
     expect(seen.length).toBe(1);
 
     const tildeFile = path.join(home, "script + file");
     fs.writeFileSync(tildeFile, "40 + 2\n");
     const rTilde = await runCli(["repl", "--port", "9996", "--data-dir", dir, "--session", "fb", "~/script + file"], { env: envPlain });
-    expect(rTilde.status).toBe(0);
+    expect(rTilde.status, rTilde.report).toBe(0);
     expect(seen.length).toBe(2);
     expect(seen[1]?.["thin_client"]).toBeUndefined();
     expect(seen[1]?.["stdin"]).toBe("40 + 2\n");
 
     const rReadEq = await runCli(["browse", "--port", "9996", "--data-dir", dir, "--session", "fb", "read", "--scroll=true", "http://127.0.0.1/a"], { env: envPlain });
-    expect(rReadEq.status).toBe(0);
+    expect(rReadEq.status, rReadEq.report).toBe(0);
     expect(seen.length).toBe(3);
     expect(seen[2]?.["thin_client"]).toBeUndefined();
 
     const rNonAscii = await runCli(["browse", "--port", "9996", "--data-dir", dir, "--session", "fb", "--json=\u00a0false", "get", "title"], { env: envPlain });
-    expect(rNonAscii.status).toBe(0);
+    expect(rNonAscii.status, rNonAscii.report).toBe(0);
     expect(seen.length).toBe(4);
     expect(seen[3]?.["thin_client"]).toBeUndefined();
     expect((seen[3]?.["options"] as Record<string, unknown>)?.["json"]).toBe(false);
 
     const rShot = await runCli(["browse", "--port", "9996", "--data-dir", dir, "--session", "fb", "screenshot", "--annotate", "--out", path.join(dir, "x.png")], { env: envPlain });
-    expect(rShot.status).toBe(0);
+    expect(rShot.status, rShot.report).toBe(0);
     expect(seen.length).toBe(5);
     expect(seen[4]?.["thin_client"]).toBe(true);
 
     const rReadUrl = await runCli(["browse", "--port", "9996", "--data-dir", dir, "--session", "fb", "read", "http://127.0.0.1/a"], { env: envPlain });
-    expect(rReadUrl.status).toBe(0);
+    expect(rReadUrl.status, rReadUrl.report).toBe(0);
     expect(seen.length).toBe(6);
     expect(seen[5]?.["thin_client"]).toBe(true);
     expect(seen[5]?.["beside_if_busy"]).toBe(true);
@@ -329,14 +356,14 @@ describe.skipIf(!BUILT)("Wave 3 native thin client", () => {
     const rOptOutFs = await runCli(["browse", "--data-dir", dir, "--session", "fb", "get", "title"], {
       env: baseEnv(home, { ARDIA_BROWSE_BUILD: build, ARDIA_PORT: "9996", ARDIA_TELEMETRY: "\x1coff" }),
     });
-    expect(rOptOutFs.status).toBe(0);
+    expect(rOptOutFs.status, rOptOutFs.report).toBe(0);
     expect(seen.length).toBe(7);
     expect(seen[6]?.["thin_client"]).toBe(true);
     expect(seen[6]?.["thin_telemetry"]).toBe(false);
     expect(seen[6]?.["thin_test_endpoint"]).toBe(true);
 
     const rJsonFs = await runCli(["browse", "--port", "9996", "--data-dir", dir, "--session", "fb", "--json=\x1cfalse", "get", "title"], { env: envPlain });
-    expect(rJsonFs.status).toBe(0);
+    expect(rJsonFs.status, rJsonFs.report).toBe(0);
     expect(seen.length).toBe(8);
     expect(seen[7]?.["thin_client"]).toBe(true);
     expect((seen[7]?.["options"] as Record<string, unknown>)?.["json"]).toBe(false);
@@ -363,20 +390,20 @@ describe.skipIf(!BUILT)("Wave 3 native thin client", () => {
     });
     const env = baseEnv(home, { ARDIA_BROWSE_BUILD: build });
     const r1 = await runCli(["browse", "--port", "9994", "--data-dir", dir, "--session", "c1", "get", "title"], { env });
-    expect(r1.status).toBe(2);
+    expect(r1.status, r1.report).toBe(2);
     expect(r1.stdout).toBe("");
     expect(r1.stderr).toBe("");
     const r2 = await runCli(["browse", "--port", "9994", "--data-dir", dir, "--session", "c1", "get", "title"], { env });
-    expect(r2.status).toBe(255);
+    expect(r2.status, r2.report).toBe(255);
     expect(r2.stdout).toBe("");
     expect(r2.stderr).toBe("");
     const r3 = await runCli(["browse", "--port", "9994", "--data-dir", dir, "--session", "c1", "get", "title"], { env });
-    expect(r3.status).toBe(2);
+    expect(r3.status, r3.report).toBe(2);
     const r4 = await runCli(["browse", "--port", "9994", "--data-dir", dir, "--session", "c1", "get", "title"], { env });
-    expect(r4.status).toBe(1);
+    expect(r4.status, r4.report).toBe(1);
     expect(r4.stderr).toContain("unreadable answer");
     const r5 = await runCli(["browse", "--port", "9994", "--data-dir", dir, "--session", "c1", "get", "title"], { env });
-    expect(r5.status).toBe(1);
+    expect(r5.status, r5.report).toBe(1);
     expect(r5.stderr).toContain("unreadable answer");
   });
 

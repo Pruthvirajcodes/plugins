@@ -45,6 +45,7 @@ static bool core_carries_build(const char *core_path) {
 }
 
 int main(int argc, char **argv) {
+  hold_standard_descriptors();
   double start_wall = wall_ms();
   char core_path[PATH_MAX];
   char addon_path[PATH_MAX];

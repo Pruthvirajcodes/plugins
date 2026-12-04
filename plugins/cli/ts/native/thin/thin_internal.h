@@ -68,6 +68,9 @@ extern char **environ;
 extern volatile sig_atomic_t g_interrupted;
 extern struct sigaction g_old_sigpipe;
 extern bool g_saved_sigpipe;
+extern unsigned g_closed_at_launch;
+
+void hold_standard_descriptors(void);
 
 typedef struct {
   char *data;
@@ -265,6 +268,7 @@ bool resolve_data_root(const char *flag_dir, char out[PATH_MAX]);
 
 void jp_ws(JsonP *p);
 bool jp_string(JsonP *p, Buf *out, StrMode mode);
+bool jp_string_counted(JsonP *p, Buf *out, StrMode mode, size_t *counted);
 bool jp_number_span(JsonP *p, size_t *start_out, size_t *end_out, bool *is_float_out);
 bool jp_skip(JsonP *p, int depth);
 bool parse_answer_json(const char *raw, size_t len, LocaleMode lmode, Answer *ans);
@@ -351,7 +355,6 @@ bool stdio_prepare_script_stdin(
 bool stdio_spawn_begin(StdioSpawn *sp, const StdioConfig *cfg, int *sock_fd);
 void stdio_queue_err(Buf *stdout_out, const char *caller_id_json, int exit_val, const char *code, const char *msg);
 size_t stdio_pending_bytes(const StdioSlot slots[STDIO_MAX_INFLIGHT]);
-bool stdio_id_too_long(const Buf *token);
 void stdio_frame_queued(StdioSlot *slot, size_t start, size_t end);
 void stdio_frames_written(StdioSlot slots[STDIO_MAX_INFLIGHT], size_t off);
 void stdio_frames_compacted(StdioSlot slots[STDIO_MAX_INFLIGHT], size_t removed);

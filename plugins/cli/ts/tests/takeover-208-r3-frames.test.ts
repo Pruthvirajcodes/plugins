@@ -94,7 +94,7 @@ function sessionSocket(dir: string, session: string, build: string): string {
   return path.join(dir, "Browse", `${key}.sock`);
 }
 
-async function probeDaemon(session: string, build: string, mode: "hold" | "lines", holdBytes = 0): Promise<Probe> {
+async function probeDaemon(session: string, build: string, mode: "hold" | "lines" | "answer", holdBytes = 0): Promise<Probe> {
   const dir = tempDir("ardia-t208r4-");
   fs.mkdirSync(path.join(dir, "Browse"), { mode: 0o700 });
   const statusPath = path.join(dir, "probe-status.json");
@@ -206,7 +206,23 @@ describe("cancelling a request whose frame is half written never lets the daemon
       await until(() => performance.now() - sentAt > deadline * 3, deadline * 4, "the request's deadline to pass");
       const run = await stdio.finish();
       await until(() => probe.status()?.state === "closed", 10_000, "the client to close its connection");
-      expect(run.lines.filter((line) => line["id"] === "g").length).toBe(1);
+      expect(run.code).toBe(0);
+      expect(run.lines.filter((line) => line["id"] === "g")).toEqual([expect.objectContaining({ ok: false, exit: 2, code: "daemon_timeout" })]);
+      expect((probe.status() as ProbeStatus).cancels).toBe(1);
+    });
+
+    test(`${label}: a fully sent request whose cancel the daemon answers is answered once with exit 130`, async () => {
+      const probe = await probeDaemon("ans", "t208r5-ans", "answer");
+      const stdio = openStdio(exe, probe.dir, "ans", "t208r5-ans", { ARDIA_TEST_STDIO_DEADLINE_MS: "30000" });
+      await stdio.send({ id: "g", argv: ["get", "title"] });
+      await until(() => (probe.status()?.lines ?? []).some((line) => line.includes('"argv"')), 15_000, "the daemon to receive the whole request");
+      await stdio.send({ cancel: "g" });
+      await until(() => stdio.replies().some((line) => line["id"] === "g"), 10_000, "the client to pass on the daemon's answer to the cancel");
+      await stdio.send({ cancel: "g" });
+      const run = await stdio.finish();
+      await until(() => probe.status()?.state === "closed", 10_000, "the client to close its connection");
+      expect(run.code).toBe(0);
+      expect(run.lines.filter((line) => line["id"] === "g")).toEqual([expect.objectContaining({ ok: false, exit: 130, code: "interrupted" })]);
       expect((probe.status() as ProbeStatus).cancels).toBe(1);
     });
 
