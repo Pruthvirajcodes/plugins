@@ -340,19 +340,25 @@ export function encodeAnswer(
   name = "",
   asJson = false,
 ): Buffer {
-  const answer = new Map<string, Value>([["exit", BigInt(code)], ["out", out], ["err", err], ...fields]);
-  const data = Buffer.from(`${wellFormed(dumps(answer, "spaced"))}\n`, "utf8");
-  if (data.length <= limit) return data;
+  let floor = Buffer.byteLength(out, "utf8") + Buffer.byteLength(err, "utf8");
+  for (const [, value] of fields) if (typeof value === "string") floor += Buffer.byteLength(value, "utf8");
+  let size = floor;
+  if (floor <= limit) {
+    const answer = new Map<string, Value>([["exit", BigInt(code)], ["out", out], ["err", err], ...fields]);
+    const data = Buffer.from(`${wellFormed(dumps(answer, "spaced"))}\n`, "utf8");
+    if (data.length <= limit) return data;
+    size = data.length;
+  }
   const error =
     name === "cdp"
       ? new BrowseError(
-          `The result of \`cdp\` is ${groupThousands(String(data.length))} bytes once encoded for the answer, over the ${groupThousands(String(limit))} bytes the ` +
+          `The result of \`cdp\` is ${groupThousands(String(size))} bytes once encoded for the answer, over the ${groupThousands(String(limit))} bytes the ` +
             "daemon sends back, so it wasn't printed; it did run, so check before running it again. Ask for less: " +
             "narrower params (DOM.getDocument --param depth:=1, a smaller Network.getResponseBody), or IO.read in chunks",
           null,
           "result_too_large",
         )
-      : new BrowseError(`The answer was too large (${data.length} bytes, the limit is ${limit}); narrow it (snapshot -s, -d, --max-output)`);
+      : new BrowseError(`The answer was too large (${size} bytes, the limit is ${limit}); narrow it (snapshot -s, -d, --max-output)`);
   const [exit, shownOut, shownErr] = renderPlain({ json: asJson }, null, error);
   const given = fields.find(([key]) => key === "code")?.[1];
   const kept = fields.filter(([key]) => key === "daemon" || key === "failed_step_command" || key === "metrics" || key === "req_id");

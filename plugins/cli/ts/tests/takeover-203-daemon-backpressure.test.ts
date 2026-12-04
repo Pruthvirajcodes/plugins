@@ -3,7 +3,7 @@ import net from "node:net";
 import path from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import "./libc-loaded.ts";
-import { Daemon, ResponseBudget, type ResponseLimits, type Timers, WRITE_SLICE } from "../src/browse/daemon/server.ts";
+import { Daemon, PRODUCERS_PER_LANE, ResponseBudget, type ResponseLimits, type Timers, WRITE_SLICE } from "../src/browse/daemon/server.ts";
 import { parseConfig } from "../src/browse/daemon/config.ts";
 import { dumps } from "../src/json.ts";
 
@@ -217,7 +217,7 @@ describe("daemon response byte budgets and backpressure", () => {
     expect(await until(dropped, 5000)).toBe(true);
     client.socket.resume();
     expect(await until(() => client.closed() || client.socket.readyState === "closed")).toBe(true);
-    expect(held.length).toBe(64);
+    expect(held.length).toBe(PRODUCERS_PER_LANE);
   });
 
   test("reads pause while queued bytes are over the high-water mark and resume once drained", async () => {

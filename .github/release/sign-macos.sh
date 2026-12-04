@@ -1,29 +1,31 @@
 #!/usr/bin/env bash
 # Usage: .github/release/sign-macos.sh <cli folder>
 #        .github/release/sign-macos.sh --check <assets dir> <version>
-#   The first form is plugins/cli/build.sh's ARDIA_SIGN_CMD (sh -c "$ARDIA_SIGN_CMD" ardia-sign <out>/cli): it
-#   Developer ID-signs bin/ardia, bin/ardia-libc.so, libexec/esbuild and any other Mach-O in the folder with one
-#   identity, the hardened runtime, a secure timestamp and no entitlements, sends them to Apple's notary service in one
-#   submission, fails unless it comes back Accepted, then checks each against the Developer ID requirement for
-#   $APPLE_TEAM_ID. build.sh packs both tarballs from the folder afterwards.
+#   The first form signs an unpacked plugin folder, in the release's signing job or as plugins/cli/build.sh's
+#   ARDIA_SIGN_CMD: it Developer ID-signs bin/ardia, bin/ardia-core, bin/ardia-libc.so, libexec/esbuild and any other
+#   Mach-O in the folder with one identity, the hardened runtime, a secure timestamp and no entitlements, sends them to
+#   Apple's notary service in one submission, fails unless it comes back Accepted, then checks each against the
+#   Developer ID requirement for $APPLE_TEAM_ID. It runs none of the programs it signs, so the signing secrets never
+#   reach code the build made; plugins/cli/build.sh with ARDIA_SIGNED_FROM packs both tarballs from the folder after.
 #   The second form checks what build.sh packed: every Mach-O in cli-plugin-<version>-macos-arm64.tar.gz and
 #   ardia-cli-<version>-macos-arm64.tar.gz is signed for $APPLE_TEAM_ID with the hardened runtime, and the packed
-#   ardia says <version>. It fails when the hook didn't run, so an unsigned command is never released.
+#   ardia and ardia-core say <version> with one build id. It fails when signing didn't run, so an unsigned command is
+#   never released.
 #   Signing needs, from the cli-release environment: DEVELOPER_ID_P12_BASE64, DEVELOPER_ID_P12_PASSWORD,
 #   ASC_API_KEY_P8_BASE64, ASC_API_KEY_ID, ASC_API_ISSUER_ID and APPLE_TEAM_ID, and stops before touching anything
 #   when one is missing. --check needs APPLE_TEAM_ID.
 set -euo pipefail
 
-case "${1:-}" in '' | -h | --help) sed -n '2,15s/^# \{0,1\}//p' "$0"; [ -n "${1:-}" ] && exit 0 || exit 64 ;; esac
+case "${1:-}" in '' | -h | --help) sed -n '2,16s/^# \{0,1\}//p' "$0"; [ -n "${1:-}" ] && exit 0 || exit 64 ;; esac
 
 die() { echo "::error::sign-macos: $*" >&2; exit 1; }
 
-expect_mach_os=(bin/ardia bin/ardia-libc.so libexec/esbuild)
+expect_mach_os=(bin/ardia bin/ardia-core bin/ardia-libc.so libexec/esbuild)
 
 need() {
   local missing=() name
   for name in "$@"; do [ -n "${!name:-}" ] || missing+=("$name"); done
-  [ "${#missing[@]}" = 0 ] || die "missing ${missing[*]}: the macOS command can't be signed and checked, so this build stops and the release ships the unsigned macOS build instead"
+  [ "${#missing[@]}" = 0 ] || die "missing ${missing[*]}: the macOS command can't be signed and checked, so this build stops and nothing is released"
   [[ "$APPLE_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]] || die "APPLE_TEAM_ID isn't a team ID"
   [ "$(uname -s)" = Darwin ] || die "this needs macOS"
 }
@@ -59,8 +61,14 @@ verify_tree() {
   echo "$label: $count Mach-Os signed by $APPLE_TEAM_ID with the hardened runtime"
 }
 
+build_ids() {
+  local pattern
+  pattern=${1//./\\.}
+  { LC_ALL=C grep -a -o -E "$pattern\+[0-9a-f]{12}" "$2" || true; } | LC_ALL=C sort -u
+}
+
 check() {
-  local assets version entry name top unpacked links work
+  local assets version entry name top unpacked links work launcher_ids core_ids
   assets=$(cd "${1:?usage: sign-macos.sh --check <assets dir> <version>}" && pwd)
   version=${2:?usage: sign-macos.sh --check <assets dir> <version>}
   need APPLE_TEAM_ID
@@ -79,6 +87,11 @@ check() {
     [ -d "$unpacked/$top" ] || die "$name has no $top/ folder"
     verify_tree "$unpacked/$top" "$name"
     [ "$("$unpacked/$top/bin/ardia" --version)" = "ardia $version" ] || die "the ardia in $name doesn't say $version"
+    [ "$("$unpacked/$top/bin/ardia-core" --version)" = "ardia $version" ] || die "the ardia-core in $name doesn't say $version"
+    launcher_ids=$(build_ids "$version" "$unpacked/$top/bin/ardia")
+    core_ids=$(build_ids "$version" "$unpacked/$top/bin/ardia-core")
+    [ -n "$launcher_ids" ] && [ "$launcher_ids" = "$core_ids" ] \
+      || die "the ardia and ardia-core in $name are from different builds (ardia: ${launcher_ids:-none}, ardia-core: ${core_ids:-none})"
   done
 }
 

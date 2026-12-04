@@ -122,11 +122,13 @@ function openRetrying(name: string, dir: number, flags: number, mode: number): n
   }
 }
 
-export function openPrivateFile(name: string, dir: number, flags = O_RDWR | O_CREAT, mode = 0o600): number {
+export function openPrivateFile(name: string, dir: number, flags = O_RDWR | O_CREAT, mode = 0o600, requireSingleLink = false): number {
   const fd = openRetrying(name, dir, flags, mode);
   try {
     const info = fs.fstatSync(fd);
-    if (!info.isFile() || info.uid !== uid()) throw new PathError(`${name} isn't a regular file of yours`);
+    if (!info.isFile() || info.uid !== uid() || (requireSingleLink && info.nlink !== 1)) {
+      throw new PathError(`${name} isn't a regular file of yours`);
+    }
     if ((info.mode & 0o077) !== 0) fs.fchmodSync(fd, 0o600);
     return fd;
   } catch (error) {

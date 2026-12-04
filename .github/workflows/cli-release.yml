@@ -58,19 +58,9 @@ jobs:
 
   build:
     needs: version
-    name: Build on ${{ matrix.platform }}
-    runs-on: ${{ matrix.os }}
+    name: Build on linux-x64
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-15
-            platform: macos-arm64
-            cache: ~/Library/Caches/ardia-cli-build
-          - os: ubuntu-24.04
-            platform: linux-x64
-            cache: ~/.cache/ardia-cli-build
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -85,20 +75,61 @@ jobs:
           node-version: 24.22.2
       - uses: actions/cache@v4
         with:
-          path: ${{ matrix.cache }}
-          key: ardia-cli-build-${{ matrix.platform }}-${{ hashFiles('plugins/cli/scripts/build.sh') }}
+          path: ~/.cache/ardia-cli-build
+          key: ardia-cli-build-linux-x64-${{ hashFiles('plugins/cli/scripts/build.sh') }}
       - name: Build
         run: ARDIA_PLUGIN_VERSION="$VERSION" plugins/cli/build.sh "$RUNNER_TEMP/out"
       - name: Check
         run: .github/release/check-build.sh "$RUNNER_TEMP/out" "$VERSION"
       - uses: actions/upload-artifact@v4
         with:
-          name: cli-${{ matrix.platform }}
+          name: cli-linux-x64
           path: |
-            ${{ runner.temp }}/out/ardia-cli-${{ env.VERSION }}-${{ matrix.platform }}.tar.gz
-            ${{ runner.temp }}/out/ardia-cli-${{ env.VERSION }}-${{ matrix.platform }}.tar.gz.sha256
-            ${{ runner.temp }}/out/cli-plugin-${{ env.VERSION }}-${{ matrix.platform }}.tar.gz
-            ${{ runner.temp }}/out/cli-plugin-${{ env.VERSION }}-${{ matrix.platform }}.tar.gz.sha256
+            ${{ runner.temp }}/out/ardia-cli-${{ env.VERSION }}-linux-x64.tar.gz
+            ${{ runner.temp }}/out/ardia-cli-${{ env.VERSION }}-linux-x64.tar.gz.sha256
+            ${{ runner.temp }}/out/cli-plugin-${{ env.VERSION }}-linux-x64.tar.gz
+            ${{ runner.temp }}/out/cli-plugin-${{ env.VERSION }}-linux-x64.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  build-macos:
+    needs: version
+    name: Build on macos-arm64, unsigned and without signing secrets
+    runs-on: macos-15
+    timeout-minutes: 20
+    outputs:
+      plugin_sha256: ${{ steps.digest.outputs.plugin_sha256 }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.3.14
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.2
+      - uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/ardia-cli-build
+          key: ardia-cli-build-macos-arm64-${{ hashFiles('plugins/cli/scripts/build.sh') }}
+      - name: Build
+        run: ARDIA_PLUGIN_VERSION="$VERSION" plugins/cli/build.sh "$RUNNER_TEMP/out"
+      - name: Check
+        run: .github/release/check-build.sh "$RUNNER_TEMP/out" "$VERSION"
+      - id: digest
+        name: Record the unsigned plugin tarball's SHA-256 for the signing job
+        run: echo "plugin_sha256=$(shasum -a 256 "$RUNNER_TEMP/out/cli-plugin-$VERSION-macos-arm64.tar.gz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-macos-arm64
+          path: |
+            ${{ runner.temp }}/out/ardia-cli-${{ env.VERSION }}-macos-arm64.tar.gz
+            ${{ runner.temp }}/out/ardia-cli-${{ env.VERSION }}-macos-arm64.tar.gz.sha256
+            ${{ runner.temp }}/out/cli-plugin-${{ env.VERSION }}-macos-arm64.tar.gz
+            ${{ runner.temp }}/out/cli-plugin-${{ env.VERSION }}-macos-arm64.tar.gz.sha256
           if-no-files-found: error
           retention-days: 14
 
@@ -119,26 +150,41 @@ jobs:
           fi
           grep -q "missing DEVELOPER_ID_P12_BASE64 DEVELOPER_ID_P12_PASSWORD ASC_API_KEY_P8_BASE64 ASC_API_KEY_ID ASC_API_ISSUER_ID APPLE_TEAM_ID" <<<"$out"
 
-  build-signed-macos:
-    needs: version
+  sign-macos:
+    needs: [version, build-macos]
     if: needs.version.outputs.publish == 'true'
-    name: Build, sign and notarize on macos-arm64
+    name: Sign and notarize the macos-arm64 build
     runs-on: macos-15
-    timeout-minutes: 75
+    timeout-minutes: 60
     environment: cli-release
+    outputs:
+      signed_sha256: ${{ steps.pack.outputs.signed_sha256 }}
+      team_id: ${{ steps.pack.outputs.team_id }}
     env:
       VERSION: ${{ needs.version.outputs.version }}
+      EXPECTED_SHA256: ${{ needs.build-macos.outputs.plugin_sha256 }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+          sparse-checkout: .github/release
+      - uses: actions/download-artifact@v4
         with:
-          bun-version: 1.3.14
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24.22.2
-      - name: Build, then sign and notarize before packing
+          name: cli-macos-arm64
+          path: ${{ runner.temp }}/unsigned
+      - name: Unpack the plugin folder only if it is the tarball the build job made
+        run: |
+          set -euo pipefail
+          tarball="$RUNNER_TEMP/unsigned/cli-plugin-$VERSION-macos-arm64.tar.gz"
+          [[ "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::the build job gave no SHA-256 for the unsigned tarball"; exit 1; }
+          actual=$(shasum -a 256 "$tarball" | cut -d' ' -f1)
+          [ "$actual" = "$EXPECTED_SHA256" ] || { echo "::error::the downloaded tarball is $actual, not the $EXPECTED_SHA256 the build job made"; exit 1; }
+          mkdir "$RUNNER_TEMP/signing"
+          tar -xzf "$tarball" -C "$RUNNER_TEMP/signing"
+          links=$(find "$RUNNER_TEMP/signing" -type l | head -n 5)
+          [ -z "$links" ] || { echo "::error::the plugin folder has links: $links"; exit 1; }
+          [ -f "$RUNNER_TEMP/signing/cli/plugin.json" ] || { echo "::error::the tarball has no cli/plugin.json"; exit 1; }
+      - name: Sign and notarize, running none of the built programs
         env:
           DEVELOPER_ID_P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
           DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
@@ -146,12 +192,56 @@ jobs:
           ASC_API_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
           ASC_API_ISSUER_ID: ${{ secrets.ASC_API_ISSUER_ID }}
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
-          ARDIA_SIGN_CMD: '"$GITHUB_WORKSPACE/.github/release/sign-macos.sh" "$1"'
-        run: ARDIA_PLUGIN_VERSION="$VERSION" plugins/cli/build.sh "$RUNNER_TEMP/out"
-      - name: Every Mach-O in both tarballs is signed by the team
+        run: .github/release/sign-macos.sh "$RUNNER_TEMP/signing/cli"
+      - id: pack
+        name: Pack the signed folder for the packaging job
         env:
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
         run: |
+          set -euo pipefail
+          (cd "$RUNNER_TEMP/signing" && COPYFILE_DISABLE=1 tar --no-mac-metadata -czf "$RUNNER_TEMP/signed-folder.tar.gz" cli)
+          echo "signed_sha256=$(shasum -a 256 "$RUNNER_TEMP/signed-folder.tar.gz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "team_id=$APPLE_TEAM_ID" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-macos-arm64-signed-folder
+          path: ${{ runner.temp }}/signed-folder.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  package-macos:
+    needs: [version, sign-macos]
+    if: needs.version.outputs.publish == 'true'
+    name: Pack and check the signed macos-arm64 build, without signing secrets
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      EXPECTED_SHA256: ${{ needs.sign-macos.outputs.signed_sha256 }}
+      APPLE_TEAM_ID: ${{ needs.sign-macos.outputs.team_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.3.14
+      - uses: actions/download-artifact@v4
+        with:
+          name: cli-macos-arm64-signed-folder
+          path: ${{ runner.temp }}/signed
+      - name: Unpack the signed folder only if it is the one the signing job packed
+        run: |
+          set -euo pipefail
+          actual=$(shasum -a 256 "$RUNNER_TEMP/signed/signed-folder.tar.gz" | cut -d' ' -f1)
+          [[ "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]] && [ "$actual" = "$EXPECTED_SHA256" ] || { echo "::error::the signed folder is $actual, not the $EXPECTED_SHA256 the signing job packed"; exit 1; }
+          mkdir "$RUNNER_TEMP/folder"
+          tar -xzf "$RUNNER_TEMP/signed/signed-folder.tar.gz" -C "$RUNNER_TEMP/folder"
+      - name: Pack both tarballs from the signed folder
+        run: ARDIA_PLUGIN_VERSION="$VERSION" ARDIA_SIGNED_FROM="$RUNNER_TEMP/folder/cli" plugins/cli/build.sh "$RUNNER_TEMP/out"
+      - name: Every Mach-O in both tarballs is signed by the team
+        run: |
+          .github/release/check-build.sh "$RUNNER_TEMP/out" "$VERSION"
           .github/release/sign-macos.sh --check "$RUNNER_TEMP/out" "$VERSION"
           echo "- macos-arm64, signed and notarized: $(cut -d' ' -f1 "$RUNNER_TEMP/out/cli-plugin-$VERSION-macos-arm64.tar.gz.sha256")" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
@@ -166,8 +256,8 @@ jobs:
           retention-days: 14
 
   publish:
-    needs: [version, build, build-signed-macos]
-    if: needs.version.outputs.publish == 'true' && !cancelled() && needs.build.result == 'success'
+    needs: [version, build, package-macos]
+    if: needs.version.outputs.publish == 'true' && !cancelled() && needs.build.result == 'success' && needs.package-macos.result == 'success'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -183,27 +273,12 @@ jobs:
           name: cli-linux-x64
           path: ${{ runner.temp }}/assets
       - uses: actions/download-artifact@v4
-        if: needs.build-signed-macos.result == 'success'
         with:
           name: cli-macos-arm64-signed
           path: ${{ runner.temp }}/assets
-      - uses: actions/download-artifact@v4
-        if: needs.build-signed-macos.result != 'success'
-        with:
-          name: cli-macos-arm64
-          path: ${{ runner.temp }}/assets
-      - name: Say when the macOS command ships unsigned
-        if: needs.build-signed-macos.result != 'success'
-        run: |
-          echo "::warning::Signing and notarizing failed, so the macOS assets are the unsigned build. Ardia verifies them by the SHA-256 it pins, so they install as usual."
-          echo "- macos-arm64: unsigned (the signing job failed); Ardia verifies the pinned SHA-256" >> "$GITHUB_STEP_SUMMARY"
       - name: Release
-        env:
-          SIGNED: ${{ needs.build-signed-macos.result }}
         run: |
           set -euo pipefail
-          signing="Its macOS Mach-Os are Developer ID-signed and notarized."
-          [ "$SIGNED" = success ] || signing="Its macOS build is unsigned; Ardia verifies it by the SHA-256 it pins."
           assets="$RUNNER_TEMP/assets"
           for file in "cli-plugin-$VERSION-macos-arm64.tar.gz" "ardia-cli-$VERSION-macos-arm64.tar.gz" "cli-plugin-$VERSION-linux-x64.tar.gz" "ardia-cli-$VERSION-linux-x64.tar.gz"; do
             test -f "$assets/$file" || { echo "::error::$file is missing"; exit 1; }
@@ -212,6 +287,6 @@ jobs:
           (cd "$assets" && sha256sum install.sh > install.sh.sha256 && sha256sum -c ./*.sha256)
           gh release view "cli-v$VERSION" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && { echo "::error::cli-v$VERSION is already released"; exit 1; }
           gh release create "cli-v$VERSION" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Command Line $VERSION" \
-            --notes "The ardia command $VERSION. $signing Ardia pins it in apps/browser/official-plugins.json (scripts/release/official-plugins.py pin cli $VERSION); install.sh installs it by hand with --version $VERSION --sha256 <the tarball's .sha256>." \
+            --notes "The ardia command $VERSION. Its macOS Mach-Os are Developer ID-signed and notarized. Ardia pins it in apps/browser/official-plugins.json (scripts/release/official-plugins.py pin cli $VERSION); install.sh installs it by hand with --version $VERSION --sha256 <the tarball's .sha256>." \
             "$assets"/*
           echo "Released cli-v$VERSION: pin it in ardia with scripts/release/official-plugins.py pin cli $VERSION" >> "$GITHUB_STEP_SUMMARY"

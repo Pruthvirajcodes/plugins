@@ -69,6 +69,7 @@ entry. Generated from that help and the command table by `bun src/skill-gen.ts -
 - **set**: `ardia browse set viewport <w> <h> [scale] | viewport reset | device <name> | geo <lat> <lng> | offline [on|off] | headers <json>` · `| credentials <user> <pass> | media [dark|light|no-preference] [reduced-motion]` · `| permission geolocation|notifications|camera|microphone|clipboard [more …]`
 - **snapshot** (also snap): `ardia browse snapshot [-i] [-c] [-d <n>] [-s <sel>] [-u] [--diff | --diff-new] [--all] [--cached] [--with-screenshot <png>]` · `ardia browse snapshot find <query | /pattern/> [-i] [-s <sel>] [--all]`
 - **state**: `ardia browse state save|load <path>`
+- **stdio**: `ardia browse [options] stdio`
 - **storage**: `ardia browse storage local|session [get [key] | set <key> <value> | remove <key> | clear]`
 - **stream**: `ardia browse stream enable [--port n] [--input] | disable | status`
 - **styles**: `ardia browse styles <sel> [--property color,margin-top] [--all]`

@@ -289,6 +289,11 @@ describe("lifetime", () => {
     fs.mkdirSync(path.join(install, ".leases"));
     fs.copyFileSync(PROGRAM, path.join(install, "libexec", "ardia-ts"));
     fs.chmodSync(path.join(install, "libexec", "ardia-ts"), 0o755);
+    const core = path.join(path.dirname(PROGRAM), "ardia-core");
+    if (fs.existsSync(core)) {
+      fs.copyFileSync(core, path.join(install, "libexec", "ardia-core"));
+      fs.chmodSync(path.join(install, "libexec", "ardia-core"), 0o755);
+    }
     fs.copyFileSync(path.join(path.dirname(PROGRAM), "ardia-libc.so"), path.join(install, "libexec", "ardia-libc.so"));
     const link = path.join(found.root, "current");
     fs.symlinkSync(path.join(install, "libexec", "ardia-ts"), link);

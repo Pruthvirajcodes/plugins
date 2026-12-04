@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { dumps, type JsonObject } from "../../json.ts";
 import { utf8 } from "../../pystr.ts";
 import { EndpointError, envEndpoint } from "../endpoint.ts";
-import { closeFd, lockHeld, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, openPrivateFile } from "../paths.ts";
+import { closeFd, lockHeld, O_CREAT, O_RDONLY, O_WRONLY, openPrivateFile } from "../paths.ts";
 
 export const START_TIMEOUT_MS = 15_000;
 const LOG_TAIL = 2000;
@@ -45,6 +45,8 @@ export class DaemonDidNotStart extends Error {
 export type Spawned = {
   readonly child: ChildProcess;
   readonly written: Promise<void>;
+  readonly ready?: Promise<void>;
+  readonly closeReady?: () => void;
   exited(): boolean;
   failure?(): Error | null;
 };
@@ -52,23 +54,57 @@ export type Spawned = {
 export function spawnDaemon(dir: number, key: string, config: JsonObject, choice: DaemonChoice): Spawned {
   const [program, args] = choice.kind === "ts" ? [choice.program, ["daemon"]] : [choice.python, ["-I", "-c", choice.code]];
   const prepared = daemonEnvironment(config);
-  const log = openPrivateFile(`${key}.log`, dir, O_WRONLY | O_CREAT | O_TRUNC);
+  const useReadyPipe = choice.kind === "ts";
+  if (useReadyPipe) prepared.config.set("ready_fd", 3n);
+  else prepared.config.delete("ready_fd");
+  const log = openPrivateFile(`${key}.log`, dir, O_WRONLY | O_CREAT, 0o600, true);
   let child: ChildProcess;
   try {
-    child = spawn(program, args, { stdio: ["pipe", log, log], detached: true, cwd: "/", env: prepared.env });
+    fs.ftruncateSync(log, 0);
+    child = spawn(program, args, { stdio: useReadyPipe ? ["pipe", log, log, "pipe"] : ["pipe", log, log], detached: true, cwd: "/", env: prepared.env });
   } finally {
     closeFd(log);
   }
   let exited = false;
   let failure: Error | null = null;
+  let readyClosed = false;
+  let resolveReady: (() => void) | null = null;
+  const readyStream = useReadyPipe ? (child.stdio[3] ?? null) : null;
+  const finishReady = () => {
+    const done = resolveReady;
+    resolveReady = null;
+    if (readyStream !== null && !readyClosed) {
+      readyClosed = true;
+      readyStream.removeAllListeners();
+      readyStream.on("error", () => {});
+      readyStream.destroy();
+    }
+    done?.();
+  };
+  const ready = useReadyPipe
+    ? new Promise<void>((resolve) => {
+        resolveReady = resolve;
+      })
+    : undefined;
+  if (readyStream !== null) {
+    (readyStream as { unref?: () => void }).unref?.();
+    readyStream.once("data", finishReady);
+    readyStream.once("end", finishReady);
+    readyStream.once("close", finishReady);
+    readyStream.once("error", finishReady);
+  } else {
+    finishReady();
+  }
   child.once("exit", () => {
     exited = true;
+    finishReady();
   });
   child.once("error", (error) => {
     if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
       exited = true;
       failure = error;
     }
+    finishReady();
   });
   const written = new Promise<void>((resolve) => {
     const stdin = child.stdin;
@@ -80,7 +116,7 @@ export function spawnDaemon(dir: number, key: string, config: JsonObject, choice
     stdin.end(utf8(dumps(prepared.config, "spaced")), () => resolve());
   });
   child.unref();
-  return { child, written, exited: () => exited, failure: () => failure };
+  return { child, written, ...(ready !== undefined ? { ready, closeReady: finishReady } : {}), exited: () => exited, failure: () => failure };
 }
 
 export function logTail(dir: number, key: string): string {
@@ -110,22 +146,73 @@ export function pollDelay(elapsedMs: number): number {
   return elapsedMs < EAGER_FOR_MS ? EAGER_POLL_MS : POLL_MS;
 }
 
-export async function awaitDaemon<T>(dir: number, key: string, spawned: Spawned, connect: () => Promise<T | null>, timeoutMs = START_TIMEOUT_MS): Promise<T> {
-  await spawned.written;
-  const started = performance.now();
-  while (performance.now() - started < timeoutMs) {
-    const link = await connect();
-    if (link !== null) return link;
-    if (spawned.exited()) {
-      const late = await connect();
-      if (late !== null) return late;
-      const failed = spawned.failure?.() ?? null;
-      if (failed !== null) throw new DaemonDidNotStart(`the ardia browse daemon couldn't be started: ${(failed as NodeJS.ErrnoException).code ?? failed.name}: ${failed.message}`);
-      if (!lockHeld(`${key}.lock`, dir)) throw new DaemonDidNotStart(`the ardia browse daemon exited before it listened: ${logTail(dir, key) || "no output"}`);
-    }
-    await new Promise((resolve) => setTimeout(resolve, pollDelay(performance.now() - started)));
+export function abandonStart(spawned: Spawned): void {
+  const pid = spawned.child.pid;
+  if (pid === undefined || spawned.exited()) return;
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {}
   }
-  throw new DaemonDidNotStart("the ardia browse daemon didn't start in 15 s");
+}
+
+export async function awaitDaemon<T>(dir: number, key: string, spawned: Spawned, connect: () => Promise<T | null>, timeoutMs = START_TIMEOUT_MS): Promise<T> {
+  const started = performance.now();
+  let connected = false;
+  try {
+    const left = () => timeoutMs - (performance.now() - started);
+    let writeTimer: ReturnType<typeof setTimeout> | undefined;
+    const delivered = await Promise.race([
+      spawned.written.then(() => true),
+      new Promise<boolean>((resolve) => {
+        writeTimer = setTimeout(() => resolve(false), Math.max(0, left()));
+      }),
+    ]);
+    if (writeTimer !== undefined) clearTimeout(writeTimer);
+    if (!delivered) throw new DaemonDidNotStart("the ardia browse daemon didn't start in 15 s");
+    let readyFired = false;
+    const readyWait = spawned.ready?.then(() => {
+      readyFired = true;
+    });
+    while (left() > 0) {
+      const link = await connect();
+      if (link !== null) {
+        connected = true;
+        return link;
+      }
+      if (spawned.exited()) {
+        const late = await connect();
+        if (late !== null) {
+          connected = true;
+          return late;
+        }
+        const failed = spawned.failure?.() ?? null;
+        if (failed !== null) throw new DaemonDidNotStart(`the ardia browse daemon couldn't be started: ${(failed as NodeJS.ErrnoException).code ?? failed.name}: ${failed.message}`);
+        if (!lockHeld(`${key}.lock`, dir)) throw new DaemonDidNotStart(`the ardia browse daemon exited before it listened: ${logTail(dir, key) || "no output"}`);
+      }
+      const remaining = left();
+      if (remaining <= 0) break;
+      const delay = Math.min(pollDelay(performance.now() - started), remaining);
+      if (readyWait !== undefined && !readyFired) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          readyWait,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, delay);
+          }),
+        ]);
+        if (timer !== undefined) clearTimeout(timer);
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+    }
+    throw new DaemonDidNotStart("the ardia browse daemon didn't start in 15 s");
+  } finally {
+    spawned.closeReady?.();
+    if (!connected && !lockHeld(`${key}.lock`, dir)) abandonStart(spawned);
+  }
 }
 
 export async function startDaemon<T>(dir: number, key: string, config: JsonObject, choice: DaemonChoice, connect: () => Promise<T | null>): Promise<T> {

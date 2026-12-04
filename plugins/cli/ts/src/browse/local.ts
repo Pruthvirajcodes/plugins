@@ -15,7 +15,7 @@ import { untrustedText } from "./untrusted.ts";
 
 export const LOCAL_AUTH = ["save", "list", "show", "delete", "totp"];
 export const LOCAL_FLOW = ["list", "show", "rm", "remove", "delete", "heal"];
-const MAX_SCRIPT_SOURCE = 256 * 1024;
+export const MAX_SCRIPT_SOURCE = 256 * 1024;
 
 export type LiveSession = Record<string, Value> & { key: string; session: string };
 
@@ -168,7 +168,7 @@ const REGEX_LITERAL = /^\/[^/\n]+\/[dgimsuvy]*$/u;
 const NUMBER_DIV = /^\d+(?:\.\d+)?\/\d+(?:\.\d+)?$/u;
 const INLINE_READ_ERRORS = new Set(["ENOENT", "ENAMETOOLONG", "ENOTDIR", "EISDIR"]);
 
-function inlineCode(text: string, repl: boolean): boolean {
+export function inlineCode(text: string, repl = false): boolean {
   if (SCRIPT_SUFFIX.test(text)) return false;
   if (EXPR_MARKS.some((mark) => text.includes(mark))) return true;
   if (REGEX_LITERAL.test(text) || NUMBER_DIV.test(text)) return true;
