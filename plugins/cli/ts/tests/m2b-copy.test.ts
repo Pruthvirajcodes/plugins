@@ -55,7 +55,7 @@ test("the copy itself refuses a link and leaves no link behind", () => {
 test("a FIFO in a plugin is refused, not read", () => {
   const root = scratch();
   const source = plugin(root);
-  execFileSync("/usr/bin/mkfifo", [path.join(source, "pipe")]);
+  execFileSync("/usr/bin/mkfifo", [path.join(source, "pipe")], { timeout: 20_000 });
   refused(() => copyTree(source, path.join(root, "copy")), "isn't a regular file");
 });
 
@@ -63,7 +63,7 @@ test("the finished copy is refused if a link, hard link or FIFO appears in it", 
   for (const [plant, words] of [
     [(dir: string) => fs.symlinkSync("/etc", path.join(dir, "late")), "is a link"],
     [(dir: string) => fs.linkSync(path.join(dir, "plugin.json"), path.join(dir, "twin")), "hard link"],
-    [(dir: string) => execFileSync("/usr/bin/mkfifo", [path.join(dir, "pipe")]), "isn't a regular file"],
+    [(dir: string) => execFileSync("/usr/bin/mkfifo", [path.join(dir, "pipe")], { timeout: 20_000 }), "isn't a regular file"],
   ] as [(dir: string) => void, string][]) {
     const root = scratch();
     const target = path.join(root, "copy");

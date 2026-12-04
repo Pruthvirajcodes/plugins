@@ -44,7 +44,7 @@ test("a missing, corrupt or incomplete addon fails closed and names the file and
   fs.writeFileSync(source, "void *napi_register_module_v1(void *env, void *exports) { (void)env; return exports; }\n");
   const empty = path.join(scratch, "empty.so");
   const [program = "cc", ...words] = compiler();
-  const built = spawnSync(program, [...words, "-o", empty, source]);
+  const built = spawnSync(program, [...words, "-o", empty, source], { timeout: 60_000 });
   assert.equal(built.status, 0, built.stderr?.toString());
   assert.equal(failsToLoad(empty).reason, "it has no peerUid");
 });
@@ -88,9 +88,13 @@ test("an ignored SIGINT is read as ignored, a default one isn't", () => {
   assert.equal(interruptsIgnored(), false);
   const script = `import { loadLibc, interruptsIgnored } from ${JSON.stringify(path.join(CLI, "ts", "src", "libc.ts"))}; loadLibc(${JSON.stringify(BUILT_LIBC)}); process.stdout.write(String(interruptsIgnored()));`;
   const run = (ignore: boolean) =>
-    spawnSync("/bin/sh", ["-c", `${ignore ? "trap '' INT; " : ""}exec "$0" -e "$1"`, process.execPath, script], { encoding: "utf8" });
-  assert.equal(run(true).stdout, "true");
-  assert.equal(run(false).stdout, "false");
+    spawnSync("/bin/sh", ["-c", `${ignore ? "trap '' INT; " : ""}exec "$0" -e "$1"`, process.execPath, script], { encoding: "utf8", timeout: 20_000 });
+  for (const [ignore, expected] of [[true, "true"], [false, "false"]] as const) {
+    const ran = run(ignore);
+    assert.equal(ran.error, undefined);
+    assert.equal(ran.status, 0, ran.stderr);
+    assert.equal(ran.stdout, expected);
+  }
 });
 
 function listedFresh(root: string): Buffer[] {

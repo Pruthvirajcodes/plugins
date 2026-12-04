@@ -22,6 +22,8 @@ async function linked(on: RawPeer, maxSize: number | null = null): Promise<CdpLi
   return link;
 }
 
+const PONG_WAIT_MS = 5000;
+
 afterEach(async () => {
   for (const link of links.splice(0)) await link.close();
   for (const one of peers.splice(0)) await one.stop();
@@ -37,9 +39,16 @@ function serve(message: Record<string, any>, conn: Conn): void {
     }
     case "Test.large":
       return conn.send({ id, result: { value: "y".repeat(9 << 20) } });
-    case "Test.ping":
+    case "Test.ping": {
       conn.write(frame(PING, "hi"));
-      return void setTimeout(() => conn.send({ id, result: { ponged: conn.frames.some((one) => one.opcode === 0xa && one.payload.toString() === "hi") } }), 100);
+      const ponged = () => conn.frames.some((one) => one.opcode === 0xa && one.payload.toString() === "hi");
+      const giveUpAt = performance.now() + PONG_WAIT_MS;
+      const answer = () => {
+        if (ponged() || performance.now() > giveUpAt) conn.send({ id, result: { ponged: ponged() } });
+        else setTimeout(answer, 10);
+      };
+      return void setTimeout(answer, 10);
+    }
     case "Test.error":
       return conn.send({ id, error: { code: -32000, message: "nope" } });
     case "Test.event":

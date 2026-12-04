@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { type Case, EXPECTED_BLOBS } from "./cases.ts";
+import { type Case, EXPECTED_BLOBS, LOCAL_COPY } from "./cases.ts";
 import { backslashReplace } from "./fakes.ts";
 import type { Change, Observed } from "./observe.ts";
 import { canonical, codePointOrder, dumps, isObject, loads, mapStrings, type Py, type PyObject } from "./pyjson.ts";
@@ -14,7 +14,6 @@ export const FIELDS = ["status", "stdout", "stderr", "requests", "daemon_request
 export type Field = (typeof FIELDS)[number];
 const READ_ONLY_METHODS = new Set(["hello", "workspace", "windows", "commands"]);
 const NATIVE_ATTEMPTS = 1;
-const LOCAL_COPY = /^data\/Telemetry\/local\/cli-(\d{4}-\d{2}-\d{2})\.jsonl$/;
 const DIFF_LINES = 80;
 
 export type Body = { bytes: Buffer } | { sha256: string; size: number };

@@ -6,7 +6,8 @@
     "typecheck": "tsrs --noEmit -p .",
     "build": "sh scripts/build.sh",
     "typecheck:harness": "tsrs --noEmit -p tests/m3",
-    "test": "bun test --parallel --path-ignore-patterns='tests/parity/**' ./tests",
+    "test": "bun test --parallel --path-ignore-patterns='tests/parity/**' --path-ignore-patterns='tests/m3/replay-corpus.test.ts' ./tests",
+    "test:replay": "bun test ./tests/m3/replay-corpus.test.ts",
     "test:parity": "bun test --parallel ./tests/parity"
   },
   "devDependencies": {

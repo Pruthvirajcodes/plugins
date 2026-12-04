@@ -140,7 +140,92 @@ function earlyTree(laterLoader: string, gated = false) {
   return { sent, notes };
 }
 
+function probeBeforeNavigation() {
+  const session = "S1";
+  const tree = (loader: string, page: string) => ({ frameTree: { frame: { id: "F", loaderId: loader, url: `http://127.0.0.1:9619/${page}` } } });
+  const probe = { method: "Page.getFrameTree", params: {}, sessionId: session };
+  const navigate = { method: "Page.navigate", params: { url: "http://127.0.0.1:9619/b.html" }, sessionId: session };
+  const recorded: Entry[] = [
+    { k: "out", c: 0, t: 1, m: JSON.stringify({ id: 1, ...probe }) },
+    { k: "in", c: 0, t: 2, m: JSON.stringify({ id: 1, result: tree("L1", "a.html"), sessionId: session }) },
+    { k: "out", c: 0, t: 3, m: JSON.stringify({ id: 2, ...navigate }) },
+    { k: "in", c: 0, t: 4, m: JSON.stringify({ id: 2, result: { frameId: "F", loaderId: "L2" }, sessionId: session }) },
+    { k: "in", c: 0, t: 5, m: JSON.stringify({ method: "Page.frameNavigated", params: { frame: { id: "F", loaderId: "L2" } }, sessionId: session }) },
+    { k: "out", c: 0, t: 6, m: JSON.stringify({ id: 3, ...probe }) },
+    { k: "in", c: 0, t: 7, m: JSON.stringify({ id: 3, result: tree("L2", "b.html"), sessionId: session }) },
+  ];
+  const sent: Record<string, unknown>[] = [];
+  const notes: string[] = [];
+  const failures: string[] = [];
+  const replay = new ReplayConn(recorded, {
+    batch: (work) => work(),
+    send: (text) => sent.push(JSON.parse(text) as Record<string, unknown>),
+    close: () => {},
+    note: (kind) => notes.push(kind),
+    fail: (report) => failures.push(report),
+  }, { lookahead: 8, repeats: (form) => form.includes("Page.getFrameTree") }, undefined, undefined, false, true);
+  replay.start();
+  replay.request(JSON.stringify({ id: 10, ...probe }));
+  replay.request(JSON.stringify({ id: 11, ...probe }));
+  replay.request(JSON.stringify({ id: 12, ...probe }));
+  replay.request(JSON.stringify({ id: 13, ...navigate }));
+  replay.request(JSON.stringify({ id: 14, ...probe }));
+  const loaderOf = (id: number) => (((sent.find((message) => message["id"] === id)?.["result"] as { frameTree?: { frame?: { loaderId?: string } } } | undefined)?.frameTree?.frame?.loaderId) ?? null);
+  return { sent, notes, failures, remaining: replay.remaining(), loaders: [10, 11, 12, 14].map(loaderOf) };
+}
+
+function probeAfterNavigationArrived() {
+  const session = "S1";
+  const tree = (loader: string) => ({ frameTree: { frame: { id: "F", loaderId: loader, url: "http://127.0.0.1:9619/a.html" } } });
+  const probe = { method: "Page.getFrameTree", params: {}, sessionId: session };
+  const world = { method: "Page.createIsolatedWorld", params: { frameId: "F", worldName: "ardia-browse" }, sessionId: session };
+  const recorded: Entry[] = [
+    { k: "out", c: 0, t: 1, m: JSON.stringify({ id: 1, ...probe }) },
+    { k: "in", c: 0, t: 2, m: JSON.stringify({ id: 1, result: tree("L1"), sessionId: session }) },
+    { k: "in", c: 0, t: 3, m: JSON.stringify({ method: "Page.frameNavigated", params: { frame: { id: "F", loaderId: "L2" } }, sessionId: session }) },
+    { k: "out", c: 0, t: 4, m: JSON.stringify({ id: 2, ...world }) },
+    { k: "in", c: 0, t: 5, m: JSON.stringify({ id: 2, result: { executionContextId: 2 }, sessionId: session }) },
+    { k: "in", c: 0, t: 6, m: JSON.stringify({ method: "Page.lifecycleEvent", params: { frameId: "F", name: "firstPaint" }, sessionId: session }) },
+    { k: "out", c: 0, t: 7, m: JSON.stringify({ id: 3, ...probe }) },
+    { k: "in", c: 0, t: 8, m: JSON.stringify({ id: 3, result: tree("L2"), sessionId: session }) },
+  ];
+  const sent: Record<string, unknown>[] = [];
+  const notes: string[] = [];
+  const failures: string[] = [];
+  const replay = new ReplayConn(recorded, {
+    batch: (work) => work(),
+    send: (text) => sent.push(JSON.parse(text) as Record<string, unknown>),
+    close: () => {},
+    note: (kind) => notes.push(kind),
+    fail: (report) => failures.push(report),
+  }, { lookahead: 8, repeats: (form) => form.includes("Page.getFrameTree") }, undefined, undefined, false, true);
+  replay.start();
+  replay.request(JSON.stringify({ id: 10, ...probe }));
+  replay.request(JSON.stringify({ id: 11, ...probe }));
+  replay.request(JSON.stringify({ id: 12, ...world }));
+  const loaderOf = (id: number) => (((sent.find((message) => message["id"] === id)?.["result"] as { frameTree?: { frame?: { loaderId?: string } } } | undefined)?.frameTree?.frame?.loaderId) ?? null);
+  return { sent, notes, failures, loaders: [10, 11].map(loaderOf) };
+}
+
 describe("a TypeScript recording replays literally", () => {
+  test("a probe sent early, after the navigation already reached the daemon, still takes the later recorded answer", () => {
+    const { sent, notes, failures, loaders } = probeAfterNavigationArrived();
+    expect(failures).toEqual([]);
+    expect(loaders).toEqual(["L1", "L2"]);
+    expect(notes).not.toContain("repeat");
+    expect(sent.some((message) => message["method"] === "Page.lifecycleEvent")).toBe(true);
+  });
+
+  test("a probe repeated before a navigation the daemon hasn't asked for yet gets the page it is still on", () => {
+    const { sent, notes, failures, remaining, loaders } = probeBeforeNavigation();
+    expect(failures).toEqual([]);
+    expect(loaders).toEqual(["L1", "L1", "L1", "L2"]);
+    expect(notes).toEqual(["repeat", "repeat"]);
+    expect(remaining).toEqual([]);
+    expect(sent.findIndex((message) => message["method"] === "Page.frameNavigated")).toBeGreaterThan(sent.findIndex((message) => message["id"] === 13) - 1);
+    expect(sent.findIndex((message) => message["method"] === "Page.frameNavigated")).toBeLessThan(sent.findIndex((message) => message["id"] === 14));
+  });
+
   test("an early probe whose later recorded answer is the same gets the last answer instead of jumping ahead", () => {
     const { sent, notes } = earlyTree("L1");
     expect(notes).toEqual(["repeat"]);

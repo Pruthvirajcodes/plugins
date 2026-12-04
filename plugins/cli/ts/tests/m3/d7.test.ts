@@ -478,7 +478,7 @@ describe("init-script files", () => {
   test("a FIFO is refused at once instead of blocking the daemon", async () => {
     const dir = tempDir();
     const fifo = path.join(dir, "pipe.js");
-    expect(spawnSync("mkfifo", [fifo]).status).toBe(0);
+    expect(spawnSync("mkfifo", [fifo], { timeout: 20_000 }).status).toBe(0);
     const started = performance.now();
     await expect(readScript(fifo)).rejects.toThrow(`--init-script ${fifo} isn't a regular file`);
     expect(performance.now() - started).toBeLessThan(1000);

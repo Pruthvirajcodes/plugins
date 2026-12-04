@@ -115,6 +115,8 @@ jobs:
         run: ts/dist/ardia-ts plugins check "$PWD"
       - name: Unit tests, one file per core at a time
         run: bun run test
+      - name: The m3 recordings replayed by themselves, so no other test file takes their CPU
+        run: bun run test:replay
 
   parity:
     name: Parity on ${{ matrix.os }}

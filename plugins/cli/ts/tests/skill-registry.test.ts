@@ -78,7 +78,7 @@ test("the skill folder on disk regenerates to itself", () => {
   try {
     for (const [name, text] of SKILL_FILES) {
       const file = path.join(folder, name);
-      Bun.spawnSync(["mkdir", "-p", path.dirname(file)]);
+      Bun.spawnSync(["mkdir", "-p", path.dirname(file)], { timeout: 20_000 });
       writeFileSync(file, text);
     }
     expect(stale(folder)).toEqual([]);
