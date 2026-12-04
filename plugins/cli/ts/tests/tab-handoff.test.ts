@@ -396,28 +396,54 @@ describe("hand-offs stay whole across upgrades, stale reads and crashes", () => 
     }
   });
 
-  test("a crash between saving the record and naming the new owner never strands the old owner's record", () => {
+  test("a restarted session can't re-adopt a tab another live session is using after the old owner died", () => {
     const fd = browseDir(scratchDir());
-    const keyA = "b6".repeat(12);
-    const keyB = "c7".repeat(12);
+    const keyA = "1a".repeat(12);
+    const keyA2 = "2b".repeat(12);
+    const keyB = "3c".repeat(12);
     const lockA = takeLock(`${keyA}.lock`, fd);
     const lockB = takeLock(`${keyB}.lock`, fd);
+    const lockA2 = takeLock(`${keyA2}.lock`, fd);
     try {
       const { regB } = shared(fd, keyA, keyB);
       closeFd(lockA);
-      const held = regB as unknown as { sessionTabsHeld: (use: unknown) => unknown };
-      const saveRecords = held.sessionTabsHeld;
-      held.sessionTabsHeld = () => {
-        throw new Error("the process died here");
-      };
-      expect(() => regB.adoptOwned("inst")).toThrow("the process died here");
-      held.sessionTabsHeld = saveRecords;
+      const restarted = restartedState(fd, keyA2, ownerA, "sess-a");
+      restarted.noteAppTabs(new Map([["T1", "app-1"]]));
+      expect(restarted.opened.has("T1")).toBe(false);
       expect(regB.adoptOwned("inst")).toEqual(["T1"]);
       expect(regB.sessionTabs().get("app-1")?.target).toBe("T1");
-      expect(new Registry(fd, "d8".repeat(12), "sess-a", ownerA).sessionTabs().size).toBe(0);
+      expect(new Registry(fd, keyA2, "sess-a", ownerA).sessionTabs().size).toBe(0);
     } finally {
+      closeFd(lockA2);
+      closeFd(lockB);
+      closeFd(fd);
+    }
+  });
+
+  test("a session that restarts with the same key after dying between the two hand-off writes finishes the hand-off", () => {
+    const fd = browseDir(scratchDir());
+    const keyA = "4d".repeat(12);
+    const keyB = "5e".repeat(12);
+    const lockA = takeLock(`${keyA}.lock`, fd);
+    const lockB = takeLock(`${keyB}.lock`, fd);
+    try {
+      const { regA, regB } = shared(fd, keyA, keyB);
+      const dying = regA as unknown as { persistRegistry: (...args: unknown[]) => void };
+      dying.persistRegistry = () => {
+        throw new Error("the process died here");
+      };
+      expect(() => regA.reserveCloseOrHandoff("inst", "T1")).toThrow("the process died here");
+      expect(regB.sessionTabs().get("app-1")?.target).toBe("T1");
+      const sameBuild = new Registry(fd, keyA, "sess-a", ownerA);
+      expect(sameBuild.adoptOwned("inst")).toEqual([]);
+      expect(sameBuild.readoptOwned("inst", "T1", "app-1")).toBe(false);
+      expect(regB.adoptOwned("inst")).toEqual(["T1"]);
+      expect(sameBuild.sessionTabs().size).toBe(0);
+    } finally {
+      closeFd(lockA);
       closeFd(lockB);
       closeFd(fd);
     }
   });
 });
+
