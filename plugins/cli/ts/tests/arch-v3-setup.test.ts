@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { Found } from "../src/browse/args.ts";
 import { BrowseError } from "../src/browse/errors.ts";
-import { autoSessionId, deriveAutoSession, type ProcessRow, worktreeRoot } from "../src/browse/session.ts";
+import { agentSalt, autoSessionId, deriveAutoSession, type ProcessRow, worktreeRoot } from "../src/browse/session.ts";
 import { CLAIM_EVERY_MS, mcpArgv, mcpManageArgv, SessionDaemon } from "../src/mcp/index.ts";
 import { type Client, configPaths, editJson, editToml, manage, manageMain, type ManageArgs, parseManage, serverEntry, tomlEntry } from "../src/mcp/install.ts";
 
@@ -302,8 +302,34 @@ describe("parallel agents get their own sessions", () => {
     expect(deriveAutoSession(cwd, tree, 101, "agent-a")).not.toBe(deriveAutoSession(cwd, tree, 101, "agent-b"));
   });
 
+  test("concurrent conversations and terminal panes under one shared launcher split via native env vars while preserving shell/MCP sharing", () => {
+    const sharedTree = rows([
+      [500, 1, "language_server", "Mon Nov 24 10:00:00 2026"],
+      [501, 500, "/bin/zsh", "Mon Nov 24 10:00:01 2026"],
+      [502, 500, "/bin/zsh", "Mon Nov 24 10:00:02 2026"],
+      [600, 1, "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal", "Mon Nov 24 10:00:00 2026"],
+      [601, 600, "login", "Mon Nov 24 10:00:01 2026"],
+      [602, 601, "-zsh", "Mon Nov 24 10:00:02 2026"],
+      [603, 600, "login", "Mon Nov 24 10:00:03 2026"],
+      [604, 603, "-zsh", "Mon Nov 24 10:00:04 2026"],
+    ]);
+    const convA = deriveAutoSession(cwd, sharedTree, 501, agentSalt({ ANTIGRAVITY_CONVERSATION_ID: "conv-a" }));
+    const convB = deriveAutoSession(cwd, sharedTree, 502, agentSalt({ ANTIGRAVITY_CONVERSATION_ID: "conv-b" }));
+    expect(convA).not.toBeNull();
+    expect(convB).not.toBeNull();
+    expect(convA).not.toBe(convB);
+
+    const tab1 = deriveAutoSession(cwd, sharedTree, 602, agentSalt({ TERM_SESSION_ID: "tab-1" }));
+    const tab2 = deriveAutoSession(cwd, sharedTree, 604, agentSalt({ TERM_SESSION_ID: "tab-2" }));
+    expect(tab1).not.toBe(tab2);
+
+    const inherited = agentSalt({ ITERM_SESSION_ID: "w0t0p0:tab-1" });
+    expect(deriveAutoSession(cwd, tree, 101, inherited)).toBe(deriveAutoSession(cwd, tree, 102, inherited));
+  });
+
   test("ardia mcp registers its automatic session, and refreshes it at most once a minute", async () => {
-    const saved = [process.env["AGENT_BROWSER_SESSION"], process.env["ARDIA_BROWSE_AUTO_SESSION"]];
+    const saved = [process.env["ARDIA_SESSION"], process.env["AGENT_BROWSER_SESSION"], process.env["ARDIA_BROWSE_AUTO_SESSION"]];
+    delete process.env["ARDIA_SESSION"];
     delete process.env["AGENT_BROWSER_SESSION"];
     delete process.env["ARDIA_BROWSE_AUTO_SESSION"];
     try {
@@ -366,8 +392,9 @@ describe("parallel agents get their own sessions", () => {
       expect(claimAborted).toBe(true);
       expect(CLAIM_EVERY_MS).toBeLessThanOrEqual(5_000);
     } finally {
-      if (saved[0] !== undefined) process.env["AGENT_BROWSER_SESSION"] = saved[0];
-      if (saved[1] !== undefined) process.env["ARDIA_BROWSE_AUTO_SESSION"] = saved[1];
+      if (saved[0] !== undefined) process.env["ARDIA_SESSION"] = saved[0];
+      if (saved[1] !== undefined) process.env["AGENT_BROWSER_SESSION"] = saved[1];
+      if (saved[2] !== undefined) process.env["ARDIA_BROWSE_AUTO_SESSION"] = saved[2];
     }
   });
 
@@ -545,7 +572,8 @@ args = [ [ "mcp" ] ]
   });
 
   test("a fresh register() waits for an aborted claim's cleanup instead of inheriting its cancellation", async () => {
-    const saved = [process.env["AGENT_BROWSER_SESSION"], process.env["ARDIA_BROWSE_AUTO_SESSION"]];
+    const saved = [process.env["ARDIA_SESSION"], process.env["AGENT_BROWSER_SESSION"], process.env["ARDIA_BROWSE_AUTO_SESSION"]];
+    delete process.env["ARDIA_SESSION"];
     delete process.env["AGENT_BROWSER_SESSION"];
     delete process.env["ARDIA_BROWSE_AUTO_SESSION"];
     try {
@@ -583,8 +611,9 @@ args = [ [ "mcp" ] ]
       expect(await second).toBeNull();
       expect(events).toEqual(["start-1", "abort-1", "cleanup-done-1", "start-2"]);
     } finally {
-      if (saved[0] !== undefined) process.env["AGENT_BROWSER_SESSION"] = saved[0];
-      if (saved[1] !== undefined) process.env["ARDIA_BROWSE_AUTO_SESSION"] = saved[1];
+      if (saved[0] !== undefined) process.env["ARDIA_SESSION"] = saved[0];
+      if (saved[1] !== undefined) process.env["AGENT_BROWSER_SESSION"] = saved[1];
+      if (saved[2] !== undefined) process.env["ARDIA_BROWSE_AUTO_SESSION"] = saved[2];
     }
   });
 });

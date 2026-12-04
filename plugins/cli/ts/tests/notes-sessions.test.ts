@@ -8,6 +8,7 @@ import { parseArgs } from "../src/notes.ts";
 import { BrowseError } from "../src/browse/daemon-errors.ts";
 import { cmdNotes } from "../src/browse/commands/notes.ts";
 import {
+  agentSalt,
   AUTO_SESSION_CAP,
   autoSessionId,
   type AutoRegistry,
@@ -174,6 +175,20 @@ describe("automatic sessions", () => {
     expect(autoSessionId("/w/one", "agent-a", agentA)).not.toBe(first);
     expect(autoSessionId("/w/one")).not.toBe(first);
     expect(autoSessionId("/w/one")).toBe(autoSessionId("/w/one", ""));
+  });
+
+  test("agentSalt falls back to native conversation and terminal pane env vars when ARDIA_AGENT_ID is unset", () => {
+    expect(agentSalt({})).toBe("");
+    expect(agentSalt({ ARDIA_AGENT_ID: "  worker-1  ", CODEX_THREAD_ID: "t1", TMUX_PANE: "%1" })).toBe("worker-1");
+    expect(agentSalt({ ARDIA_AGENT_ID: "   ", CODEX_THREAD_ID: "thread-a", TMUX_PANE: "%1" })).toBe("CODEX_THREAD_ID=thread-a");
+    expect(agentSalt({ ANTIGRAVITY_CONVERSATION_ID: "conv-1", ITERM_SESSION_ID: "w0t0p0:same" })).toBe("ANTIGRAVITY_CONVERSATION_ID=conv-1");
+    expect(agentSalt({ OPENCODE_SESSION_ID: "oc-1", TERM_SESSION_ID: "term-1" })).toBe("OPENCODE_SESSION_ID=oc-1");
+    expect(agentSalt({ CLAUDE_CODE_SESSION_ID: "cc-1", TERM_SESSION_ID: "term-1" })).toBe("CLAUDE_CODE_SESSION_ID=cc-1");
+    expect(agentSalt({ TMUX_PANE: "%2", ITERM_SESSION_ID: "w0t0p0:same" })).toBe("TMUX_PANE=%2");
+    expect(agentSalt({ TMUX_PANE: "   ", ITERM_SESSION_ID: "w0t0p0:tab-2" })).toBe("ITERM_SESSION_ID=w0t0p0:tab-2");
+    expect(agentSalt({ TERM_SESSION_ID: "tab-uuid-1" })).toBe("TERM_SESSION_ID=tab-uuid-1");
+    expect(agentSalt({ WEZTERM_PANE: "1" })).not.toBe(agentSalt({ KITTY_WINDOW_ID: "1" }));
+    expect(agentSalt({ CODEX_THREAD_ID: "x".repeat(250) })).toBe(`CODEX_THREAD_ID=${"x".repeat(200)}`);
   });
 
   test("ps output parses", () => {

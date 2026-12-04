@@ -175,8 +175,29 @@ export function worktreeRoot(cwd: string): string {
   }
 }
 
+export const AUTO_SESSION_SALT_ENVS: readonly string[] = [
+  "CODEX_THREAD_ID",
+  "CLAUDE_CODE_SESSION_ID",
+  "OPENCODE_SESSION_ID",
+  "ANTIGRAVITY_CONVERSATION_ID",
+  "PASEO_AGENT_ID",
+  "TMUX_PANE",
+  "ZELLIJ_PANE_ID",
+  "WEZTERM_PANE",
+  "KITTY_WINDOW_ID",
+  "ITERM_SESSION_ID",
+  "TERM_SESSION_ID",
+  "WT_SESSION",
+];
+
 export function agentSalt(env: NodeJS.ProcessEnv = process.env): string {
-  return (env["ARDIA_AGENT_ID"] ?? "").trim().slice(0, 200);
+  const explicit = (env["ARDIA_AGENT_ID"] ?? "").trim().slice(0, 200);
+  if (explicit !== "") return explicit;
+  for (const name of AUTO_SESSION_SALT_ENVS) {
+    const value = (env[name] ?? "").trim().slice(0, 200);
+    if (value !== "") return `${name}=${value}`;
+  }
+  return "";
 }
 
 export function autoSessionId(worktree: string, salt = "", launcher: ProcessRow | null = null): string {
