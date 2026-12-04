@@ -3,7 +3,7 @@ import { close, type Dir } from "../privatefs.ts";
 import { interrupted, wakeOnInterrupt } from "../control.ts";
 import { connectAt, peerUid } from "../libc.ts";
 import { codeOf, errnoOf, uid } from "../paths.ts";
-import { BrowseError, formatG, gone, stalled, unreachable } from "./errors.ts";
+import { BrowseError, formatG, gone, interruptedAfterSend, stalled, unreachable } from "./errors.ts";
 
 export const MAX_RESPONSE = 256 * 1024 * 1024;
 const POLL_MS = 100;
@@ -25,19 +25,50 @@ type FdSocketHandlers = {
 };
 const connectSocket = bunConnect as unknown as (options: { fd: number; allowHalfOpen: boolean; socket: FdSocketHandlers }) => Promise<Socket>;
 
+export type FrameState = "never-started" | "partial" | "fully-sent";
+
+export class OutgoingFrame {
+  state: FrameState = "never-started";
+
+  constructor(
+    public bytes: Uint8Array,
+    private readonly queue: OutgoingFrame[],
+    readonly flushed: (() => void) | undefined,
+  ) {}
+
+  get mayHaveReachedPeer(): boolean {
+    return this.state !== "never-started";
+  }
+
+  withdraw(): boolean {
+    if (this.state !== "never-started") return false;
+    const index = this.queue.indexOf(this);
+    if (index < 0) return false;
+    this.queue.splice(index, 1);
+    return true;
+  }
+}
+
+export type Withdraw = () => boolean;
+
 export class Link {
   readonly got: Received = { chunks: [], size: 0, ended: false, failure: undefined, lineEnded: false, tooLarge: false };
   limit = MAX_RESPONSE;
   waking: (() => void) | undefined;
   socket: Socket | undefined;
-  private queued: Uint8Array | undefined;
-  private flushedThen: (() => void) | undefined;
+  onChunk: ((chunk: Uint8Array) => void) | undefined;
+  onEnd: ((failure?: string) => void) | undefined;
+  private readonly writeQueue: OutgoingFrame[] = [];
 
   wake(): void {
     this.waking?.();
   }
 
   received(chunk: Uint8Array): void {
+    if (this.onChunk !== undefined) {
+      this.onChunk(chunk);
+      return;
+    }
     const got = this.got;
     if (got.lineEnded || got.tooLarge) return;
     got.chunks.push(chunk);
@@ -50,36 +81,54 @@ export class Link {
   ended(failure?: string): void {
     this.got.ended = true;
     if (failure !== undefined) this.got.failure ??= failure;
+    if (this.onEnd !== undefined) this.onEnd(this.got.failure);
     this.wake();
   }
 
-  send(bytes: Uint8Array, flushed: () => void): void {
-    this.queued = bytes;
-    this.flushedThen = flushed;
+  prepare(bytes: Uint8Array, flushed?: () => void): OutgoingFrame {
+    return new OutgoingFrame(bytes, this.writeQueue, flushed);
+  }
+
+  enqueue(frame: OutgoingFrame): void {
+    this.writeQueue.push(frame);
     this.drain();
+  }
+
+  sendFrame(bytes: Uint8Array, flushed?: () => void): OutgoingFrame {
+    const frame = this.prepare(bytes, flushed);
+    this.enqueue(frame);
+    return frame;
+  }
+
+  send(bytes: Uint8Array, flushed?: () => void): Withdraw {
+    const frame = this.sendFrame(bytes, flushed);
+    return () => frame.withdraw();
   }
 
   drain(): void {
     const socket = this.socket;
-    const queued = this.queued;
-    if (socket === undefined || queued === undefined) return;
-    const wrote = socket.write(queued);
-    if (wrote < 0) {
-      this.ended("EPIPE");
-      return;
+    if (socket === undefined) return;
+    while (this.writeQueue.length > 0) {
+      const head = this.writeQueue[0] as OutgoingFrame;
+      const wrote = socket.write(head.bytes);
+      if (wrote < 0) {
+        this.ended("EPIPE");
+        return;
+      }
+      if (wrote < head.bytes.length) {
+        if (wrote > 0) head.state = "partial";
+        head.bytes = head.bytes.subarray(wrote);
+        return;
+      }
+      head.state = "fully-sent";
+      this.writeQueue.shift();
+      head.flushed?.();
     }
-    if (wrote < queued.length) {
-      this.queued = queued.subarray(wrote);
-      return;
-    }
-    this.queued = undefined;
-    const then = this.flushedThen;
-    this.flushedThen = undefined;
-    then?.();
     this.wake();
   }
 
   destroy(): void {
+    this.writeQueue.length = 0;
     this.socket?.terminate();
     this.socket = undefined;
   }
@@ -108,12 +157,10 @@ function connectedFd(dir: Dir, name: string, deadline: number): number {
   }
 }
 
-export async function connect(dir: Dir, name: string, deadline: number): Promise<Link> {
-  if (interrupted()) throw new Interrupted();
-  const fd = connectedFd(dir, name, deadline);
+export async function linkOnFd(fd: number, peerUidOf: (fd: number) => number = peerUid): Promise<Link> {
   let peer: number | undefined;
   try {
-    peer = peerUid(fd);
+    peer = peerUidOf(fd);
   } catch {
     peer = undefined;
   }
@@ -141,29 +188,37 @@ export async function connect(dir: Dir, name: string, deadline: number): Promise
   return link;
 }
 
+export async function connect(dir: Dir, name: string, deadline: number): Promise<Link> {
+  if (interrupted()) throw new Interrupted();
+  return linkOnFd(connectedFd(dir, name, deadline));
+}
+
 export async function exchange(link: Link, line: Uint8Array, command: string, seconds: number, limit = MAX_RESPONSE): Promise<Buffer> {
   const deadline = performance.now() + seconds * 1000;
   const got = link.got;
   link.limit = limit;
-  let flushed = false;
-  link.send(line, () => {
-    flushed = true;
-  });
+  const frame = link.sendFrame(line);
   try {
-    while (!flushed) {
+    while (frame.state !== "fully-sent") {
       if (got.failure !== undefined || got.ended) {
-        if (got.chunks.length === 0) throw unreachable("the ardia browse daemon closed the connection before taking the command (see the session log)");
+        if (got.chunks.length === 0) {
+          if (frame.mayHaveReachedPeer) throw gone(command);
+          throw unreachable("the ardia browse daemon closed the connection before taking the command (see the session log)");
+        }
         break;
       }
-      if (interrupted()) throw new Interrupted();
-      if (performance.now() >= deadline) throw unreachable(`the ardia browse daemon didn't take the command in ${formatG(seconds)} s (see the session log)`);
+      if (interrupted()) throw interruptionOf(frame, command);
+      if (performance.now() >= deadline) {
+        if (frame.mayHaveReachedPeer) throw stalledAnswer(command, seconds);
+        throw unreachable(`the ardia browse daemon didn't take the command in ${formatG(seconds)} s (see the session log)`);
+      }
       await wait(link, deadline);
     }
     for (;;) {
       if (got.tooLarge) throw new BrowseError("The daemon's answer was too large", 1, undefined, "answer_too_large");
       if (got.lineEnded || got.ended) break;
       if (got.failure !== undefined) throw gone(command);
-      if (interrupted()) throw new Interrupted();
+      if (interrupted()) throw interruptionOf(frame, command);
       if (performance.now() >= deadline) throw stalledAnswer(command, seconds);
       await wait(link, deadline);
     }
@@ -173,6 +228,10 @@ export async function exchange(link: Link, line: Uint8Array, command: string, se
   const raw = Buffer.concat(got.chunks);
   if (raw.at(-1) !== 0x0a) throw gone(command);
   return raw;
+}
+
+function interruptionOf(frame: OutgoingFrame, command: string): Error {
+  return (frame.mayHaveReachedPeer ? interruptedAfterSend(command) : null) ?? new Interrupted();
 }
 
 export class Stalled extends BrowseError {}

@@ -8,7 +8,7 @@ import { addSecret, redact } from "../redact.ts";
 import { parseQsl, quote, urlsplit } from "../pylib/urllib.ts";
 import { connectAt, peerPid, peerUid, socketInfoAt, strerror } from "../libc.ts";
 import { announcePath } from "./daemon/announce.ts";
-import { ControlRefused, controlCall, MethodUnknown, NotConnected } from "./state/apptabs.ts";
+import { ControlRefused, controlGrant, MethodUnknown, NotConnected, releaseControlGrant } from "./state/apptabs.ts";
 import { closeFd, readFdUpTo } from "./paths.ts";
 import { Cancelled, checkCancelled, currentSignal } from "./cdp/cancel.ts";
 import { isSpace, strip } from "../py.ts";
@@ -297,7 +297,7 @@ export const DEVTOOLS_ENDPOINT_TIMEOUT = 70;
 
 export type EndpointCall = (socketFile: string, signal: AbortSignal | null) => Promise<unknown>;
 
-const askSocket: EndpointCall = (socketFile, signal) => controlCall(socketFile, null, DEVTOOLS_ENDPOINT_METHOD, null, DEVTOOLS_ENDPOINT_TIMEOUT, signal);
+const askSocket: EndpointCall = (socketFile, signal) => controlGrant(socketFile, null, DEVTOOLS_ENDPOINT_METHOD, null, DEVTOOLS_ENDPOINT_TIMEOUT, signal);
 
 function grantedEndpoint(answer: unknown): { port: bigint; token: string; generation: bigint } {
   const fields = answer instanceof Map ? Object.fromEntries(answer) : (answer as Record<string, unknown> | null) ?? {};
@@ -327,13 +327,18 @@ export async function fromControl(file: string, signal: AbortSignal | null = cur
     if (error.code === "refused") throw new EndpointError(`Ardia didn't let this program control it (${redact(error.message)})`);
     throw new EndpointError(`${NOT_REACHABLE} (${redact(error.message)})`);
   }
-  const granted = grantedEndpoint(answer);
-  const sameServer = (seen: ControlRecord) => seen.generation === granted.generation && seen.port === granted.port;
-  if (!sameServer(record)) {
-    record = readControlFile(file, pids);
-    if (!sameServer(record)) throw new EndpointError(`${NOT_REACHABLE} (Ardia restarted its DevTools connection while this command connected; run it again)`);
+  try {
+    const granted = grantedEndpoint(answer);
+    const sameServer = (seen: ControlRecord) => seen.generation === granted.generation && seen.port === granted.port;
+    if (!sameServer(record)) {
+      record = readControlFile(file, pids);
+      if (!sameServer(record)) throw new EndpointError(`${NOT_REACHABLE} (Ardia restarted its DevTools connection while this command connected; run it again)`);
+    }
+    return endpointOf(record, granted.port, granted.token);
+  } catch (error) {
+    releaseControlGrant(announcePath(file), null, DEVTOOLS_ENDPOINT_METHOD);
+    throw error;
   }
-  return endpointOf(record, granted.port, granted.token);
 }
 
 function setting(value: unknown): string | null {

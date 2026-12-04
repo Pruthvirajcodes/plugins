@@ -113,7 +113,7 @@ function endpointLabel(ws: string | undefined, port: bigint | undefined): string
   const url = ws ? ws : port !== undefined ? undefined : process.env.ARDIA_CDP_URL;
   if (url) {
     const parts = splitUrl(url);
-    return `${parts.netloc}${parts.path}`;
+    return `${parts.netloc.slice(parts.netloc.lastIndexOf("@") + 1)}${parts.path}`;
   }
   return port !== undefined ? `--port ${port}` : "Ardia";
 }

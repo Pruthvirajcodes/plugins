@@ -4,6 +4,8 @@ import { METRIC_COUNTS, METRIC_DURATIONS, METRIC_FLAGS, METRIC_MAX_COUNT, METRIC
 import { SAFETY_FLAGS } from "./browse/metrics.ts";
 
 export const TS_ONLY_FLAGS: readonly string[] = [
+  "batch_parallel",
+  "fill_form_repaired",
   "batch_ref_ambiguous",
   "batch_ref_healed",
   "batch_ref_missing",
@@ -89,7 +91,7 @@ export const TS_ONLY_FLAGS: readonly string[] = [
   "borrowed_nav_tracked",
 ];
 
-export const TS_ONLY_COUNTS: readonly string[] = ["batch_refs_healed", "failed_step_index", "form_fields", "query_rows", "read_urls_count", "read_urls_failed", "fill_otp_boxes", "hover_revealed_items", "script_calls", "script_concurrent_peak", "script_display_images", "snapshot_child_frame_count", "script_receipts_skipped", "script_repl_autoclosed", "script_repl_runs", "snapshot_find_matches", "snapshot_lean_lines", "snapshot_lines_dropped", "snapshot_new_lines", "snapshot_oopif_count"];
+export const TS_ONLY_COUNTS: readonly string[] = ["batch_refs_healed", "failed_step_index", "form_fields", "query_rows", "read_urls_count", "read_urls_failed", "fill_otp_boxes", "hover_revealed_items", "script_calls", "script_concurrent_peak", "script_display_images", "snapshot_cache_hit", "snapshot_child_frame_count", "script_receipts_skipped", "script_repl_autoclosed", "script_repl_runs", "snapshot_find_matches", "snapshot_lean_lines", "snapshot_lines_dropped", "snapshot_new_lines", "snapshot_oopif_count"];
 
 const FLAGS = new Set([...METRIC_FLAGS, ...TS_ONLY_FLAGS, ...PRECISION_FLAGS, ...SAFETY_FLAGS]);
 const DURATIONS = new Set(METRIC_DURATIONS);

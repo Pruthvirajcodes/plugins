@@ -315,11 +315,20 @@ export class Registry {
     const using = table(data, "using");
     const opened = table(data, "opened");
     const closing = table(data, "closing");
-    for (const key of [...using.keys()]) if (!this.live(key)) using.delete(key);
+    const liveCache = new Map<string, boolean>();
+    const isLive = (given: string): boolean => {
+      const owner = Registry.owner(given);
+      const cached = liveCache.get(owner);
+      if (cached !== undefined) return cached;
+      const alive = this.live(owner);
+      liveCache.set(owner, alive);
+      return alive;
+    };
+    for (const key of [...using.keys()]) if (!isLive(key)) using.delete(key);
     for (const [target, owner] of [...opened]) {
       const fields = map(owner);
       const ownerKey = text(fields.get("key"));
-      if (!truthy(fields.get("temporary")) && !this.live(ownerKey)) {
+      if (!truthy(fields.get("temporary")) && !isLive(ownerKey)) {
         const next = this.nextOwner(data, target, ownerKey);
         if (next !== null) this.handOff(data, target, next);
         else opened.delete(target);
@@ -329,7 +338,7 @@ export class Registry {
     for (const [target, entry] of [...closing]) {
       const fields = map(entry);
       const key = text(fields.get("key"));
-      if (!this.live(key) || at - num(fields.get("at")) > CLOSE_HOLD || (fields.get("key") === this.key && fields.get("run") !== this.run)) {
+      if (!isLive(key) || at - num(fields.get("at")) > CLOSE_HOLD || (fields.get("key") === this.key && fields.get("run") !== this.run)) {
         closing.delete(target);
       }
     }

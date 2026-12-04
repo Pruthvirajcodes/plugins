@@ -319,7 +319,15 @@ export function fetchedText(fetched: readonly Fetched[], origin: string, seconds
   return lines.join("\n");
 }
 
-export async function cmdReadUrls(ctx: Ctx, argv: string[]): Promise<Result> {
+export type ParsedReadUrls = {
+  args: string[];
+  selector: string | null;
+  concurrency: number;
+  timeout: number;
+  given: number | null;
+};
+
+export function parseReadUrls(argv: string[]): ParsedReadUrls {
   const [options, args] = parse(argv, { "--concurrency": "value", "--timeout": "value", "--max-chars": "value", "--selector": "value" }, { "-s": "--selector" });
   if (args.length === 0) throw new Usage("Usage: ardia browse read-urls <url> [url...] [-s <selector>] [--concurrency n] [--timeout s] [--max-chars n]");
   if (args.length > MAX_URLS) throw new Usage(`read-urls takes up to ${MAX_URLS} addresses at once; split the list`);
@@ -329,6 +337,11 @@ export async function cmdReadUrls(ctx: Ctx, argv: string[]): Promise<Result> {
   const concurrency = intFlag(givenConcurrency, "--concurrency", DEFAULT_CONCURRENCY, 1, MAX_CONCURRENCY);
   const timeout = intFlag(options["timeout"], "--timeout", DEFAULT_TIMEOUT, 1, MAX_TIMEOUT);
   const given = options["max_chars"] === undefined ? null : intFlag(options["max_chars"], "--max-chars", DEFAULT_SHARE, 1, 10_000_000);
+  return { args, selector, concurrency, timeout, given };
+}
+
+export async function cmdReadUrls(ctx: Ctx, argv: string[]): Promise<Result> {
+  const { args, selector, concurrency, timeout, given } = parseReadUrls(argv);
   const state = ctx.state;
   await state.connect();
   let notice: string | null = null;

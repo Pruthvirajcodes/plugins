@@ -72,6 +72,7 @@ export class Runner {
   readonly child: Subprocess;
   readonly ready: Promise<number>;
   private readonly events: RunnerEvent[] = [];
+  private head = 0;
   private wake: (() => void) | null = null;
   private exit: Exit | null = null;
   private confined: ((value: number) => void) | null = null;
@@ -112,9 +113,10 @@ export class Runner {
       return;
     }
     const size = payloadSize(given);
-    if (this.queuedBytes + size > QUEUED_BYTES || this.events.length >= QUEUED_EVENTS) {
+    if (this.queuedBytes + size > QUEUED_BYTES || this.events.length - this.head >= QUEUED_EVENTS) {
       this.overBudget = true;
-      this.events.splice(0, this.events.length);
+      this.events.length = 0;
+      this.head = 0;
       this.queuedBytes = 0;
       this.kill();
       return;
@@ -156,8 +158,17 @@ export class Runner {
 
   async next(): Promise<RunnerEvent> {
     for (;;) {
-      const event = this.events.shift();
-      if (event !== undefined) {
+      if (this.head < this.events.length) {
+        const event = this.events[this.head] as RunnerEvent;
+        this.events[this.head] = undefined as never;
+        this.head += 1;
+        if (this.head >= this.events.length) {
+          this.events.length = 0;
+          this.head = 0;
+        } else if (this.head > 64 && this.head * 2 >= this.events.length) {
+          this.events.splice(0, this.head);
+          this.head = 0;
+        }
         this.queuedBytes = Math.max(this.queuedBytes - payloadSize(event), 0);
         return event;
       }
@@ -184,7 +195,8 @@ export class Runner {
   }
 
   discardEvents(): void {
-    this.events.splice(0, this.events.length);
+    this.events.length = 0;
+    this.head = 0;
     this.queuedBytes = 0;
     this.overBudget = false;
   }
@@ -200,8 +212,13 @@ export class Runner {
 
 let spare: Runner | null = null;
 let spareTimer: ReturnType<typeof setTimeout> | null = null;
+let spareSchedule: ReturnType<typeof setTimeout> | null = null;
+let sparesStopped = false;
 
 function keepSpare(): void {
+  if (sparesStopped) return;
+  if (spareSchedule !== null) clearTimeout(spareSchedule);
+  spareSchedule = null;
   if (spareTimer !== null) clearTimeout(spareTimer);
   spare = new Runner();
   spareTimer = setTimeout(() => {
@@ -212,8 +229,27 @@ function keepSpare(): void {
   spareTimer.unref?.();
 }
 
-export function warmSpare(): void {
-  if (spare === null || !spare.alive) keepSpare();
+function scheduleSpare(): void {
+  if (sparesStopped || spareSchedule !== null || (spare !== null && spare.alive)) return;
+  spareSchedule = setTimeout(() => {
+    spareSchedule = null;
+    if (!sparesStopped && (spare === null || !spare.alive)) {
+      try {
+        keepSpare();
+      } catch {
+        spare = null;
+      }
+    }
+  }, 0);
+  spareSchedule.unref?.();
+}
+
+export function scheduleWarmSpare(): void {
+  scheduleSpare();
+}
+
+export function hasSpare(): boolean {
+  return spare !== null && spare.alive;
 }
 
 export function takeRunner(): { runner: Runner; warm: boolean } {
@@ -222,15 +258,27 @@ export function takeRunner(): { runner: Runner; warm: boolean } {
   spare = null;
   spareTimer = null;
   const runner = taken ?? new Runner();
-  keepSpare();
+  scheduleSpare();
   return { runner, warm: taken !== null };
 }
 
 export function dropSpare(): void {
+  if (spareSchedule !== null) clearTimeout(spareSchedule);
+  spareSchedule = null;
   if (spareTimer !== null) clearTimeout(spareTimer);
   spareTimer = null;
   spare?.kill();
   spare = null;
+}
+
+export function stopSpares(): void {
+  sparesStopped = true;
+  dropSpare();
+}
+
+export function resetSpares(): void {
+  sparesStopped = false;
+  dropSpare();
 }
 
 type ReplSlot = { runner: Runner; busy: boolean; runs: number };

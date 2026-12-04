@@ -78,6 +78,10 @@ export function parseText(text: string, depthLimit = Number.POSITIVE_INFINITY, s
 }
 
 const HEX = /^[0-9a-fA-F]{4}$/;
+const PLAIN_JSON_SPAN = /[^"\\\x00-\x1f]+/gy;
+const SURROGATES = /[\ud800-\udfff]/;
+const NON_ASCII = /[^\x00-\x7e]/;
+const C1_OR_SURROGATES = /[\x7f-\x9f\ud800-\udfff]/;
 
 class PyStringParts {
   private parts: string[] = [];
@@ -210,15 +214,22 @@ class Parser {
 
   string(): string | undefined {
     this.at += 1;
+    if (this.text.charCodeAt(this.at) === 0x22) {
+      this.at += 1;
+      return "";
+    }
+    PLAIN_JSON_SPAN.lastIndex = this.at;
+    const first = PLAIN_JSON_SPAN.exec(this.text);
+    if (first !== null && this.text.charCodeAt(PLAIN_JSON_SPAN.lastIndex) === 0x22) {
+      this.at = PLAIN_JSON_SPAN.lastIndex + 1;
+      return first[0];
+    }
     const parts = new PyStringParts();
+    if (first !== null) {
+      parts.join(first[0]);
+      this.at = PLAIN_JSON_SPAN.lastIndex;
+    }
     for (;;) {
-      const start = this.at;
-      while (this.at < this.text.length) {
-        const code = this.text.charCodeAt(this.at);
-        if (code === 0x22 || code === 0x5c || code < 0x20) break;
-        this.at += 1;
-      }
-      parts.join(this.text.slice(start, this.at));
       const next = this.peek();
       if (next === undefined) return undefined;
       if (next === '"') {
@@ -232,22 +243,30 @@ class Parser {
       const simple = escape === undefined ? undefined : ESCAPES[escape];
       if (simple !== undefined) {
         parts.append(simple);
-        continue;
-      }
-      if (escape !== "u") return undefined;
-      const unit = this.hex4();
-      if (unit === undefined) return undefined;
-      if (unit >= 0xd800 && unit < 0xdc00 && this.text.startsWith("\\u", this.at)) {
-        const saved = this.at;
-        this.at += 2;
-        const low = this.hex4();
-        if (low !== undefined && low >= 0xdc00 && low < 0xe000) {
-          parts.join(String.fromCodePoint(0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00)));
-          continue;
+      } else {
+        if (escape !== "u") return undefined;
+        const unit = this.hex4();
+        if (unit === undefined) return undefined;
+        if (unit >= 0xd800 && unit < 0xdc00 && this.text.startsWith("\\u", this.at)) {
+          const saved = this.at;
+          this.at += 2;
+          const low = this.hex4();
+          if (low !== undefined && low >= 0xdc00 && low < 0xe000) {
+            parts.join(String.fromCodePoint(0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00)));
+          } else {
+            this.at = saved;
+            parts.join(String.fromCharCode(unit));
+          }
+        } else {
+          parts.join(String.fromCharCode(unit));
         }
-        this.at = saved;
       }
-      parts.join(String.fromCharCode(unit));
+      PLAIN_JSON_SPAN.lastIndex = this.at;
+      const span = PLAIN_JSON_SPAN.exec(this.text);
+      if (span !== null) {
+        parts.join(span[0]);
+        this.at = PLAIN_JSON_SPAN.lastIndex;
+      }
     }
   }
 
@@ -324,6 +343,13 @@ function c1Control(code: number): boolean {
 }
 
 export function quote(text: string, ensureAscii: boolean, c1Escaped = false): string {
+  if (ensureAscii) {
+    if (!NON_ASCII.test(text)) return JSON.stringify(text);
+  } else if (c1Escaped) {
+    if (!C1_OR_SURROGATES.test(text)) return JSON.stringify(text);
+  } else if (!SURROGATES.test(text)) {
+    return JSON.stringify(text);
+  }
   const out: string[] = ['"'];
   let afterLoneHigh = false;
   for (const point of codePoints(text)) {

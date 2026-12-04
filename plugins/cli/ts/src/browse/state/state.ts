@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawnSync } from "node:child_process";
 import http from "node:http";
+import { libcLoaded, processBasicInfo } from "../../libc.ts";
 import { formatG } from "../../pylib/format.ts";
 import { Browser } from "../cdp/browser.ts";
 import { Cancelled, currentSignal, shield, sleep, untilCancelled, withSignal } from "../cdp/cancel.ts";
@@ -47,7 +48,7 @@ function rememberEnded(ended: Set<string>, session: string): void {
   ended.add(session);
   if (ended.size > ENDED_SESSIONS_KEPT) ended.delete(ended.values().next().value as string);
 }
-const NTH_SUFFIX = /(?:>>)\s*nth=-?\d+\s*$/u;
+export const NTH_SUFFIX = /(?:>>)\s*nth=-?\d+\s*$/u;
 export const UNKNOWN = Symbol("unknown");
 export const NO_PAGE =
   "The user isn't on a web page right now (New Tab or another Ardia view). " +
@@ -168,6 +169,11 @@ async function gate<T>(work: (() => Promise<T>)[], width: number): Promise<T[]> 
 }
 
 export function processStart(pid: number): string {
+  if (process.platform === "darwin" && libcLoaded()) {
+    try {
+      return processBasicInfo(pid)?.started ?? "";
+    } catch {}
+  }
   try {
     const found = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 2000, env: { ...process.env, LC_ALL: "C" } });
     return found.status === 0 ? found.stdout.trim() : "";

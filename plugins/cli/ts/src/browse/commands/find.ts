@@ -26,6 +26,7 @@ export const FIND_LOCATORS = ["role", "text", "label", "placeholder", "alt", "ti
 export const MAX_CANDIDATES = 8;
 export const CLOSE_ENOUGH = 0.6;
 export const FIND_WAIT = 1.5;
+const FIND_BACKOFF: readonly number[] = [0.025, 0.05, 0.1, 0.15];
 const TEXT_OF = "(el) => (el.innerText != null ? el.innerText : el.textContent || '').trim()";
 const WORDS = /[\p{L}\p{N}\p{Mn}\p{Mc}\p{Pc}]+/gu;
 
@@ -396,19 +397,23 @@ async function findWith(ctx: Ctx, argv: string[]): Promise<Result> {
   };
   const deadline = monotonic() + FIND_WAIT;
   let found: [Element, string, string];
+  let tries = 0;
   for (;;) {
     try {
       found = await locate();
       break;
     } catch (error) {
       if (!(error instanceof BrowseError) || error.code !== "not_found") throw error;
-      if (asked === "hidden" && monotonic() >= deadline) {
+      const left = deadline - monotonic();
+      if (asked === "hidden" && left <= 0) {
         flag("find_is", true);
         return new Result({ ref: null, state: asked, hidden: true, found: false }, "true");
       }
-      if (monotonic() >= deadline) throw error instanceof RoleMiss ? await withClosest(ctx, page, error) : error;
+      if (left <= 0) throw error instanceof RoleMiss ? await withClosest(ctx, page, error) : error;
+      const step = FIND_BACKOFF[Math.min(tries, FIND_BACKOFF.length - 1)] as number;
+      tries += 1;
+      await sleep(Math.min(step, left));
     }
-    await sleep(0.15);
   }
   const [element, role, name] = found;
   const action = rest[0] ?? "click";

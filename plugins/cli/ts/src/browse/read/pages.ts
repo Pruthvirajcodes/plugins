@@ -13,12 +13,14 @@ import type { Ctx } from "../commands/ctx.ts";
 import { normalizeUrl } from "../commands/parse.ts";
 import { READPAGES_EXTRACT, READPAGES_LINKS } from "../js/index.ts";
 import { add, count, flag } from "../metrics.ts";
-import { Page, quiet } from "../state/page.ts";
+import { CRASHED, Page, quiet } from "../state/page.ts";
 import { record } from "../state/records.ts";
 import { REATTACH_TRIES } from "../state/state.ts";
 import * as temptabs from "../state/temptabs.ts";
 import { monotonic } from "../state/wait.ts";
-import { FLAGS as URL_FLAGS, postProcess } from "./readurl.ts";
+import { ALIASES, fetchOnly, flags, HTTP_ONLY, MAX_STDIN, type Options, readsStdin, relative, runsLocally, singleFetch } from "./args.ts";
+export { ALIASES, fetchOnly, flags, HTTP_ONLY, MAX_STDIN, type Options, readsStdin, relative, runsLocally, singleFetch };
+import { postProcess } from "./readurl.ts";
 import { dedupeChrome } from "./chrome.ts";
 import { run as fetchRun } from "./fetch.ts";
 import { pageIsPdf, pageText } from "./pdftext.ts";
@@ -38,7 +40,6 @@ export const THIN_POLL = 0.5;
 export const CUT_MARK = 24;
 export const PAGE_SHARE = 6000;
 export const PAGES_CAP_CEILING = 36000;
-export const HTTP_ONLY = ["llms", "require_md", "raw", "fast"];
 export const VIRTUALIZED_MARK = "rows rendered; the grid is virtualized";
 export const EMPTY_PAGE =
   "(no text: the site sent an empty page with no title, which usually means it turns away automated or foreign traffic; reading it again rarely helps)";
@@ -50,52 +51,14 @@ const DIGITS = /^\p{Nd}+$/u;
 const PY_SPACE = new RegExp(`[${PY_SPACE_CLASS}]+`, "u");
 const TRAILING_SPACE = new RegExp(`[${PY_SPACE_CLASS}]+$`, "u");
 
-export type Options = Record<string, unknown>;
 export type PageRecord = Record<string, unknown>;
-
-export function flags(): Record<string, "bool" | "value" | "multi"> {
-  return {
-    ...(URL_FLAGS as Record<string, "bool" | "value">),
-    "--http": "bool",
-    "--stdin": "bool",
-    "--links": "value",
-    "--limit": "value",
-    "--selector": "value",
-    "--list": "bool",
-    "--scroll": "bool",
-    "--match": "value",
-    "--data": "bool",
-    "--fields": "value",
-    "--where": "multi",
-    "--block": "value",
-    "--nav": "bool",
-  };
-}
-
-export const ALIASES = { "-s": "--selector" };
 
 export function len(text: string): number {
   return /[\ud800-\udfff]/u.test(text) ? codePoints(text).length : text.length;
 }
 
-export function readsStdin(options: Options, positional: readonly string[]): boolean {
-  return Boolean(options["stdin"] || positional.includes("-"));
-}
-
 export function wantsPages(options: Options, positional: readonly string[]): boolean {
   return Boolean(positional.length || options["stdin"] || options["links"] !== undefined);
-}
-
-export function relative(url: string): boolean {
-  return ["/", "./", "../", "?", "#"].some((start) => url.startsWith(start)) && !url.startsWith("//");
-}
-
-export function fetchOnly(options: Options): boolean {
-  return Boolean(options["http"] || HTTP_ONLY.some((name) => options[name]));
-}
-
-export function singleFetch(options: Options, positional: readonly string[]): boolean {
-  return positional.length === 1 && positional[0] !== "-" && !options["stdin"] && options["links"] === undefined && fetchOnly(options);
 }
 
 function digitValue(value: unknown): number | null {
@@ -439,9 +402,8 @@ export async function openReader(ctx: Ctx, opened: string[]): Promise<Page> {
   state.pages.set(targetId, page);
   for (let attempt = 1; ; attempt += 1) {
     try {
-      await page.attach(state.browser as NonNullable<typeof state.browser>);
-      await page.keepAwake();
-      await page.enableNetwork();
+      await page.attach(state.browser as NonNullable<typeof state.browser>, { network: true, awake: true });
+      if (page.crashed) throw new BrowseError(CRASHED, null, "tab_crashed");
       return page;
     } catch (error) {
       if (!(error instanceof BrowseError) || error instanceof ConnectionLost || error.code !== "tab_detached" || attempt >= REATTACH_TRIES) throw error;
@@ -730,13 +692,6 @@ export async function readLocal(options: Options, positional: string[], stdin: s
   }
   return resultFor(await readHttp(urls.slice(0, limit), options), options, globalOptions, extra);
 }
-
-export function runsLocally(options: Options, positional: readonly string[]): boolean {
-  const wants = positional.length > 0 || Boolean(options["stdin"]) || options["links"] !== undefined;
-  return wants && options["links"] === undefined && fetchOnly(options) && !positional.some(relative);
-}
-
-export const MAX_STDIN = 1024 * 1024;
 
 export async function run(ctx: Ctx, options: Options, positional: string[]): Promise<Result> {
   let limit = parseLimit(options["limit"]);

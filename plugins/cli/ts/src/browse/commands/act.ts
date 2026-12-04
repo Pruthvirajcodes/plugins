@@ -9,16 +9,16 @@ import { click, hover, mouseClickAt, type Position, tap, TOUCH_OFF } from "../ac
 import { drag, listAfter, listBefore } from "../act/drag.ts";
 import { uploadFiles } from "../act/upload.ts";
 import { hoverResult, markOverlays, revealedAfter } from "../act/reveal.ts";
-import { choose, comboKind, fieldFacts, type Filled, fill, plain, select, settledSuggestions, SUGGESTION_HINT_WAIT, setChecked, type Item, typeText, uniqueMatch, unwatchSuggestions, watchSuggestions } from "../act/fields.ts";
+import { choose, comboKind, fieldFacts, fieldFactsWithIdent, type Filled, fill, fillBatchField, plain, type TargetGuard, select, settledSuggestions, SUGGESTION_HINT_WAIT, setChecked, type Item, typeText, uniqueMatch, unwatchSuggestions, watchSuggestions } from "../act/fields.ts";
 import { asRecord, expectInput, mouseButton, overFrame, textInserted } from "../act/common.ts";
 import { scroll, SCROLL_DEFAULT } from "../act/scroll.ts";
-import { type Readback, readbackNote } from "../act/readback.ts";
+import { type Readback, readbackNote, secretField } from "../act/readback.ts";
 import { scrollIntoView } from "../act/pointer.ts";
-import { attach, deferring, observe, type Reaction, TimedOut, within } from "../changes/observe.ts";
-import { refuseIfDialogFor } from "../changes/dialogs.ts";
+import { activeWatch, attach, deferring, navigationBusy, observe, type Reaction, TimedOut, watchReaction, within } from "../changes/observe.ts";
+import { refuseIfDialogFor, raceDialog } from "../changes/dialogs.ts";
 import { guardDrift } from "../act/drift.ts";
 import { type Report } from "../changes/report.ts";
-import { BrowseError, Gated, Usage } from "../daemon-errors.ts";
+import { BrowseError, ConnectionLost, Gated, OutcomeUnknown, Usage } from "../daemon-errors.ts";
 import { Result } from "../daemon/render.ts";
 import { inputOf } from "../input/input.ts";
 import { COMMANDS_FETCH_BYTES, COMMANDS_PAGE_TEXT_MARK } from "../js/index.ts";
@@ -28,10 +28,11 @@ import type { Element, Page } from "../state/page.ts";
 import type { Json } from "../state/records.ts";
 import { canUseNativeInput, nativeText } from "../state/tabtools.ts";
 import { newTab } from "./core.ts";
-import { targetScope } from "../state/state.ts";
+import { isSecret, markSecret } from "../state/secrets.ts";
+import { targetScope, withTarget } from "../state/state.ts";
 import * as temptabs from "../state/temptabs.ts";
 import type { Ctx } from "./ctx.ts";
-import { register } from "./index.ts";
+import { hooks, register } from "./index.ts";
 import { leadingSelector, need, parse, SELECTOR_ALIAS, SELECTOR_FLAG, withSelector } from "./parse.ts";
 import { resolveWithin, WITHIN_FLAG } from "./find-act.ts";
 import { tracksBorrowedNav } from "./borrowed.ts";
@@ -286,7 +287,10 @@ async function cmdFill(ctx: Ctx, argv: string[]): Promise<Result> {
   const [page, element] = await resolve(ctx, selector, explicitSelector, withinOf(options));
   const text = args.slice(1).join(" ");
   const humanize = humanizing(ctx, options);
-  const facts = await fieldFacts(page, element);
+  const [facts, textBefore] = await Promise.all([
+    fieldFacts(page, element),
+    deferring(ctx.state) ? Promise.resolve(null) : pageTextMark(page, element),
+  ]);
   const typeahead = facts["kind"] === "typeahead";
   const run = async (): Promise<[Filled, Item[]]> => {
     if (!(typeahead && text)) return [await fill(page, element, text, humanize, null, facts), []];
@@ -298,8 +302,7 @@ async function cmdFill(ctx: Ctx, argv: string[]): Promise<Result> {
       await unwatchSuggestions(page, element);
     }
   };
-  const textBefore = deferring(ctx.state) ? null : await pageTextMark(page, element);
-  const react: Reaction | null = typeahead ? null : [element, null];
+  const react: Reaction | null = typeahead || facts["filter"] === false ? null : [element, null];
   const [[[retargeted, stored, readback], found], report] = await observe(ctx, page, run, react);
   let result = filledResult("filled", selector, retargeted, text, stored, readback ?? null);
   if (found.length > 0) {
@@ -317,14 +320,234 @@ async function cmdFill(ctx: Ctx, argv: string[]): Promise<Result> {
     found.length === 0 &&
     (stored === null || stored === undefined) &&
     textBefore !== null &&
-    onlyTheFieldChanged(report) &&
-    (await isInput(page, element)) &&
-    samePair(await pageTextMark(page, element), textBefore)
+    onlyTheFieldChanged(report)
   ) {
-    flag("fill_no_reaction_hint", true);
-    result = withText(result, `${result.text}${NO_REACTION_HINT}`);
+    const [inputField, textAfter] = await Promise.all([isInput(page, element), pageTextMark(page, element)]);
+    if (inputField && samePair(textAfter, textBefore)) {
+      flag("fill_no_reaction_hint", true);
+      result = withText(result, `${result.text}${NO_REACTION_HINT}`);
+    }
   }
   return result;
+}
+
+const CHECK_CONNECTED = "(el) => Boolean(el && el.isConnected)";
+const FIELD_IDENT_KEYS = ["id", "name", "placeholder", "ariaLabel", "title"] as const;
+
+type FieldIdent = Record<(typeof FIELD_IDENT_KEYS)[number], string> & {
+  uniqueId: boolean;
+  uniqueName: boolean;
+  rootId: string;
+};
+
+function fieldIdentOf(facts: Record<string, unknown>): FieldIdent {
+  const raw = facts["ident"];
+  const obj = raw !== null && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  return {
+    id: typeof obj["id"] === "string" ? obj["id"] : "",
+    name: typeof obj["name"] === "string" ? obj["name"] : "",
+    placeholder: typeof obj["placeholder"] === "string" ? obj["placeholder"] : "",
+    ariaLabel: typeof obj["ariaLabel"] === "string" ? obj["ariaLabel"] : "",
+    title: typeof obj["title"] === "string" ? obj["title"] : "",
+    uniqueId: obj["uniqueId"] === true,
+    uniqueName: obj["uniqueName"] === true,
+    rootId: typeof obj["rootId"] === "string" ? obj["rootId"] : "",
+  };
+}
+
+type FieldIdentity = { tag: string; type: string; ident: FieldIdent };
+
+function sameFieldIdentity(prev: FieldIdentity, facts: Record<string, unknown>): boolean {
+  const tag = String(facts["tag"] ?? "");
+  const type = String(facts["type"] ?? "");
+  if (tag !== prev.tag || type !== prev.type) return false;
+  const next = fieldIdentOf(facts);
+  if (prev.ident.rootId === "" || prev.ident.rootId !== next.rootId) return false;
+  for (const key of FIELD_IDENT_KEYS) {
+    if (prev.ident[key] !== next[key]) return false;
+  }
+  const stableId = prev.ident.id !== "" && prev.ident.uniqueId && next.uniqueId;
+  const stableName = prev.ident.name !== "" && prev.ident.uniqueName && next.uniqueName;
+  return stableId || stableName;
+}
+
+function fieldIdentityOf(facts: Record<string, unknown>): FieldIdentity {
+  return { tag: String(facts["tag"] ?? ""), type: String(facts["type"] ?? ""), ident: fieldIdentOf(facts) };
+}
+
+function sameFieldGuard(selector: string, expected: FieldIdentity, followsOverlay: boolean): TargetGuard {
+  return {
+    followsOverlay,
+    assert: (candidate) => {
+      if (!sameFieldIdentity(expected, candidate)) {
+        throw new BrowseError(`${selector} was replaced by a different field, so nothing more was typed into it`, null, "element_replaced");
+      }
+    },
+  };
+}
+
+export async function fillFormBatch(ctx: Ctx, entries: readonly [string, string][], onMutate?: () => void): Promise<Result> {
+  if (entries.length === 0) return new Result({ filled: 0 });
+  ctx.state.leftOffscreen = null;
+  const page = await ctx.state.page();
+  const humanize = ctx.humanize;
+  let completed = 0;
+  type TrackedFill = FieldIdentity & {
+    selector: string;
+    text: string;
+    page: Page;
+    element: Element;
+    loader: string | null;
+    stepIndex: number;
+    secret: boolean;
+  };
+  const trackedByBackend = new Map<string, TrackedFill>();
+  const lastWriteStep = new Map<string, number>();
+  const repairStale = async (): Promise<boolean> => {
+    const candidates = [...trackedByBackend.values()].filter((item) => item.text !== "" && !parseRef(item.selector));
+    if (candidates.length === 0) return false;
+    const checked = await Promise.all(
+      candidates.map(async (item): Promise<{ detached: TrackedFill | null; fatal: unknown }> => {
+        if (item.page.loader(item.element.frame) !== item.loader) return { detached: null, fatal: null };
+        try {
+          const connected = await item.page.call(CHECK_CONNECTED, [item.element], { frame: item.element.frame, read: true });
+          return { detached: connected === false ? item : null, fatal: null };
+        } catch (error) {
+          if (error instanceof OutcomeUnknown || error instanceof ConnectionLost) return { detached: null, fatal: error };
+          if (error instanceof BrowseError && (error.code === "stale_ref" || error.code === "not_found")) return { detached: item, fatal: null };
+          return { detached: null, fatal: null };
+        }
+      }),
+    );
+    const firstFatal = checked.find((entry) => entry.fatal !== null);
+    if (firstFatal !== undefined) throw firstFatal.fatal;
+    const detached = checked.map((entry) => entry.detached).filter((item): item is TrackedFill => item !== null);
+    if (detached.length === 0) return false;
+    let repaired = false;
+    await withTarget(page.targetId, async () => {
+      for (let index = 0; index < detached.length; index += 1) {
+        const item = detached[index]!;
+        if (item.page.loader(item.element.frame) !== item.loader) continue;
+        try {
+          const [resolvedPage, nextEl] = await located(ctx, item.selector, 0);
+          if (resolvedPage.targetId !== item.page.targetId || nextEl.frame !== item.element.frame || resolvedPage.loader(nextEl.frame) !== item.loader) {
+            throw new BrowseError(`${item.selector} now matches a field in a different document, so nothing more was typed into it`, null, "element_replaced");
+          }
+          if (nextEl.backendId === item.element.backendId) continue;
+          const nextKey = `${resolvedPage.targetId}\0${nextEl.frame}\0${nextEl.backendId}`;
+          if ((lastWriteStep.get(nextKey) ?? -1) > item.stepIndex) continue;
+          const facts = await fieldFactsWithIdent(resolvedPage, nextEl);
+          if (facts["kind"] === "typeahead" || facts["tag"] === "select") continue;
+          const sameField = sameFieldGuard(item.selector, item, false);
+          sameField.assert(facts);
+          if (typeof facts["value"] === "string" && facts["value"].length > 0) continue;
+          const secret = item.secret || secretField(facts) || isSecret(item.page.state, item.page, item.element.frame, item.loader, item.element.backendId);
+          if (secret) markSecret(resolvedPage.state, resolvedPage, nextEl.frame, item.loader, nextEl.backendId);
+          const watch = activeWatch.get(resolvedPage);
+          const navBefore = resolvedPage.navigations;
+          onMutate?.();
+          await fill(resolvedPage, nextEl, item.text, humanize, null, facts, secret, sameField);
+          lastWriteStep.set(nextKey, entries.length + index);
+          repaired = true;
+          flag("fill_form_repaired", true);
+          if (index < detached.length - 1 && watch) {
+            await raceDialog(resolvedPage, () => watch.settle(() => navigationBusy(resolvedPage, navBefore), true), "fill");
+          }
+        } catch (error) {
+          if (error instanceof OutcomeUnknown || error instanceof ConnectionLost) throw error;
+          if (error instanceof BrowseError) {
+            completed = Math.max(0, completed - 1);
+            throw new BrowseError(
+              `Filled ${completed} of ${entries.length} fields before repairing detached ${item.selector} failed: ${error.text}`,
+              error.data,
+              error.code,
+            );
+          }
+          throw error;
+        }
+      }
+    });
+    return repaired;
+  };
+  await observe(
+    ctx,
+    page,
+    async () => {
+      await withTarget(page.targetId, async () => {
+        for (let index = 0; index < entries.length; index += 1) {
+          const [selector, text] = entries[index] as [string, string];
+          const step = hooks.begin ? await hooks.begin(ctx, "fill", [selector, text]) : null;
+          try {
+            const [resolvedPage, element] = await resolve(ctx, selector, false, null);
+            const loaderBefore = resolvedPage.loader(element.frame);
+            const facts = await fieldFactsWithIdent(resolvedPage, element);
+            const typeahead = facts["kind"] === "typeahead";
+            const watch = activeWatch.get(resolvedPage);
+            const orderBefore = watch?.order.length ?? 0;
+            const navBefore = resolvedPage.navigations;
+            if (index === entries.length - 1 && !typeahead && facts["filter"] !== false) {
+              await raceDialog(resolvedPage, () => watchReaction(ctx.state, resolvedPage, [element, null]), "fill", false);
+            }
+            const identity = fieldIdentityOf(facts);
+            const sameField = sameFieldGuard(selector, identity, true);
+            let retargeted = false;
+            if (typeahead && text) {
+              await watchSuggestions(resolvedPage, element);
+              try {
+                onMutate?.();
+                [retargeted] = await fill(resolvedPage, element, text, humanize, null, facts, false, sameField);
+                await settledSuggestions(resolvedPage, element, SUGGESTION_HINT_WAIT);
+              } finally {
+                await unwatchSuggestions(resolvedPage, element);
+              }
+            } else {
+              onMutate?.();
+              retargeted = await fillBatchField(resolvedPage, element, text, humanize, facts, sameField);
+            }
+            const backendKey = `${resolvedPage.targetId}\0${element.frame}\0${element.backendId}`;
+            lastWriteStep.set(backendKey, index);
+            for (const [key, prior] of trackedByBackend) {
+              if (key === backendKey || prior.selector === selector || sameFieldIdentity(prior, facts)) trackedByBackend.delete(key);
+            }
+            if (text !== "" && !retargeted && !typeahead && facts["tag"] !== "select") {
+              trackedByBackend.set(backendKey, {
+                ...identity,
+                selector,
+                text,
+                page: resolvedPage,
+                element,
+                loader: loaderBefore,
+                stepIndex: index,
+                secret: secretField(facts) || isSecret(resolvedPage.state, resolvedPage, element.frame, loaderBefore, element.backendId),
+              });
+            }
+            if (index < entries.length - 1 && watch && (watch.order.length > orderBefore || watch.busy() || resolvedPage.navigations !== navBefore)) {
+              await raceDialog(resolvedPage, () => watch.settle(() => navigationBusy(resolvedPage, navBefore), true), "fill");
+            }
+            completed += 1;
+            if (hooks.end) await hooks.end(ctx, step, null);
+          } catch (error) {
+            if (error instanceof BrowseError) {
+              if (hooks.end) await hooks.end(ctx, step, error);
+            } else {
+              hooks.abandon?.(ctx, step);
+            }
+            if (completed > 0 && error instanceof BrowseError && !(error instanceof OutcomeUnknown) && !(error instanceof ConnectionLost) && error.constructor === BrowseError) {
+              throw new BrowseError(
+                `Filled ${completed} of ${entries.length} fields before ${selector} failed: ${error.text}`,
+                error.data,
+                error.code,
+              );
+            }
+            throw error;
+          }
+        }
+      });
+    },
+    null,
+    repairStale,
+  );
+  return new Result({ filled: completed });
 }
 
 async function cmdType(ctx: Ctx, argv: string[]): Promise<Result> {

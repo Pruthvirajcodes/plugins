@@ -5,6 +5,7 @@ import { previous } from "../changes/views.ts";
 import { BrowseError, Usage } from "../daemon-errors.ts";
 import { OUTPUT_CAP, Result } from "../daemon/render.ts";
 import { makeParents, mediaPairing, writeBytes } from "../media/commands.ts";
+import { rememberShotBytes } from "../capture/store.ts";
 import { defaultPath } from "../media/paths.ts";
 import { type Boxed, type Paired, type PairedForm, pairedCapture, pairedChoice, pairedData, pairedLine } from "../media/paired.ts";
 import { count, flag } from "../metrics.ts";
@@ -43,6 +44,7 @@ const FLAGS = {
   "--no-modal-scope": "bool",
   "--with-screenshot": "value",
   "--tools": "bool",
+  "--cached": "bool",
 } as const;
 const ALIASES = { "-i": "--interactive", "-c": "--compact", "-d": "--depth", "-s": "--selector", "-u": "--urls", "-C": "--cursor" };
 
@@ -228,10 +230,11 @@ async function shotOf(ctx: Ctx, page: Page, plan: Plan): Promise<Shot> {
     visible: plan.shaping,
     tidy: plan.shaping,
     lean: plan.lean,
+    cached: Boolean(options["cached"]) && plan.shaping,
   });
 }
 
-async function fitAttempt(ctx: Ctx, page: Page, plan: Plan, shot: Shot, reserve: number, pairedForm: PairedForm | null): Promise<Attempt> {
+async function fitAttempt(ctx: Ctx, page: Page, plan: Plan, shot: Shot, reserve: number, pairedForm: PairedForm | null, verify = true): Promise<Attempt> {
   const { options, limit } = plan;
   const fullText = shot.lines.map((line) => line.text).join("\n");
   const header = modalHeader(shot);
@@ -285,8 +288,8 @@ async function fitAttempt(ctx: Ctx, page: Page, plan: Plan, shot: Shot, reserve:
       extra["fit"] = { limit, kept: fitted.shown, total: fitted.total };
     }
   }
-  await verifyIdentity(page, shot.nodes);
-  const refs = candidates(ctx.state, page, shot, excluded);
+  if (verify) await verifyIdentity(page, shot.nodes);
+  const refs = verify ? candidates(ctx.state, page, shot, excluded) : [];
   if (options["diff"] && plan.before === null) extra["changes"] = null;
   const empty = "(empty page)";
   const shown = body || (limit <= 0 || pyLen(empty) <= room ? empty : "");
@@ -325,7 +328,7 @@ async function finish(ctx: Ctx, page: Page, plan: Plan, attempt: Attempt): Promi
 }
 
 async function built(ctx: Ctx, page: Page, plan: Plan): Promise<Built> {
-  return retried(async () => finish(ctx, page, plan, await fitAttempt(ctx, page, plan, await shotOf(ctx, page, plan), 0, null)));
+  return retried(async () => finish(ctx, page, plan, await fitAttempt(ctx, page, plan, await shotOf(ctx, page, plan), 0, null, false)));
 }
 
 type Taken = { shot: Shot; refs: Ref[] };
@@ -335,15 +338,16 @@ async function pairedBuilt(ctx: Ctx, page: Page, plan: Plan, shownPath: string, 
   return retried(async () => {
     const captured = await pairedCapture(page, async (): Promise<Taken> => {
       const shot = await shotOf(ctx, page, plan);
-      return { shot, refs: (await fitAttempt(ctx, page, plan, shot, 0, null)).refs };
+      return { shot, refs: (await fitAttempt(ctx, page, plan, shot, 0, null, true)).refs };
     });
     const choice = pairedChoice(shownPath, plan.limit, { ...captured, boxes: new Array<Boxed>(Math.max(captured.boxes.length, 2)) });
-    const attempt = await fitAttempt(ctx, page, plan, captured.taken.shot, choice.room, choice.form);
+    const attempt = await fitAttempt(ctx, page, plan, captured.taken.shot, choice.room, choice.form, true);
     const ids = new Set(attempt.refs.map((ref) => ref.id));
     const paired = { ...captured, boxes: captured.boxes.filter((box) => ids.has(box.ref)) };
     if (attempt.pairedForm !== null && plan.limit > 0 && pyLen(pairedLine(shownPath, paired, attempt.pairedForm)) + 1 > choice.room) attempt.pairedForm = null;
     makeParents(file);
     writeBytes(file, paired.png);
+    rememberShotBytes(ctx.state, file, paired.png, "png");
     return { paired, attempt, result: await finish(ctx, page, plan, attempt) };
   });
 }

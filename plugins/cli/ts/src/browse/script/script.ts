@@ -14,12 +14,14 @@ import { BrowseError, ConnectionLost, OutcomeUnknown, Usage } from "../daemon-er
 import { MUTATING } from "../daemon/names.ts";
 import { safeCode } from "../codes.ts";
 import { Result } from "../daemon/render.ts";
+import { shotBytesOf } from "../capture/store.ts";
 import { active, add, count, type DisplayImage, flag } from "../metrics.ts";
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readdirSync, readSync, unlinkSync, writeSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import nodePath from "node:path";
 import { defaultPath } from "../media/paths.ts";
 import { newTab, pageTitle } from "../commands/core.ts";
+import { fillFormBatch } from "../commands/act.ts";
 import { closeTab } from "../commands/tabs.ts";
 import { record } from "../state/records.ts";
 import { type State, withTarget } from "../state/state.ts";
@@ -1012,8 +1014,88 @@ export function displayAnswer(state: State, displayed: DisplayImage[], given: un
   return { ok: true, text: "", data: { shown: true, index: displayed.length, path: shot.path } };
 }
 
+export function inlineShot(state: State, shot: DisplayImage): DisplayImage | null {
+  const buffered = shotBytesOf(state, shot.path);
+  if (buffered === null || buffered.bytes.byteLength === 0 || buffered.bytes.byteLength > DISPLAY_BYTES) return null;
+  const data = Buffer.from(buffered.bytes.buffer, buffered.bytes.byteOffset, buffered.bytes.byteLength).toString("base64");
+  return { ...shot, size: buffered.bytes.byteLength, data, mimeType: buffered.mimeType };
+}
+
 function serveDisplay(run: ScriptRun, request: Request): Answer {
-  return displayAnswer(run.ctx.state, run.displayed, request["path"], (file) => run.ctx.path(file), (shot) => snapshotShot(shot, nodePath.dirname(defaultPath(run.ctx, "png"))));
+  return displayAnswer(
+    run.ctx.state,
+    run.displayed,
+    request["path"],
+    (file) => run.ctx.path(file),
+    (shot) => inlineShot(run.ctx.state, shot) ?? snapshotShot(shot, nodePath.dirname(defaultPath(run.ctx, "png"))),
+  );
+}
+
+async function serveFillForm(run: ScriptRun, request: Request): Promise<Answer> {
+  run.calls.push(["fill"]);
+  const index = run.calls.length;
+  run.inflight.set(request.id, { argv: ["fill"], call: index, line: request["line"], type: "call" });
+  const raw = request["entries"];
+  if (!Array.isArray(raw) || !raw.every((pair) => Array.isArray(pair) && pair.length === 2 && typeof pair[0] === "string" && typeof pair[1] === "string")) {
+    return { ok: false, error: "page.fillForm() takes [selector, value] string pairs", code: "usage", call: index };
+  }
+  const entries = raw as [string, string][];
+  const target = typeof request["target"] === "string" && request["target"] ? request["target"] : null;
+  let ok = false;
+  try {
+    const answer = await run.runGated(target, true, (resolved, final) =>
+      run.runLimit.run(() =>
+        run.admitted(async (): Promise<Answer | typeof MOVED> => {
+          run.started.add(request.id);
+          run.mutating.add(request.id);
+          await run.settle("fill", [], resolved);
+          if (run.moved(target, resolved)) return run.regate(final, index);
+          const boundTarget = target ?? resolved;
+          return withTargetHold(run, boundTarget, index, async (): Promise<Answer | typeof MOVED> => {
+            let mutated = false;
+            const runBatch = async (bound: string | null): Promise<Answer> => {
+              const sub = new Ctx(run.ctx.state, { ...run.ctx.options, no_changes: false, settle_only: true }, run.ctx.cwd, run.ctx.env, null, "fill");
+              if (bound !== null) sub.boundTarget = bound;
+              run.ctx.state.scriptsRunning += 1;
+              try {
+                const done = await withTarget(bound, () =>
+                  fillFormBatch(sub, entries, () => {
+                    mutated = true;
+                  }),
+                );
+                run.receiptsSkipped += entries.length;
+                const trackedId = bound ?? run.ctx.state.current;
+                const url = trackedId ? (run.ctx.state.pages.get(trackedId)?.url ?? null) : null;
+                return { ok: true, text: done.text, data: done.data, ...(url !== null ? { url } : {}), ...(trackedId ? { ranOn: trackedId } : {}) };
+              } catch (error) {
+                if (error instanceof OutcomeUnknown || error instanceof ConnectionLost) throw error;
+                if (error instanceof BrowseError) return { ok: false, error: error.text, code: error.code ?? null };
+                throw error;
+              } finally {
+                run.ctx.state.scriptsRunning -= 1;
+              }
+            };
+            let out = await runBatch(boundTarget);
+            if (!mutated && !out.ok && out.code === "tab_moved" && run.moved(target, resolved)) return run.regate(final, index);
+            if (!mutated && !out.ok && out.code === "no_session_tab" && target === null) {
+              try {
+                if (await run.adoptedElsewhere(target, resolved)) return run.regate(final, index);
+                if (await run.adoptActiveTab()) out = await runBatch(null);
+              } catch (error) {
+                out = pageFailure(error, index);
+              }
+            }
+            return out;
+          });
+        }),
+      ),
+    );
+    ok = answer.ok;
+    return answer.ok ? answer : { ...answer, call: index };
+  } finally {
+    run.done.push("fill");
+    run.steps.push({ call: index, command: "fill", line: request["line"], ok });
+  }
 }
 
 async function serve(run: ScriptRun, request: Request): Promise<void> {
@@ -1026,6 +1108,7 @@ async function serve(run: ScriptRun, request: Request): Promise<void> {
       await sleep(Math.min(Math.max(Number(request["ms"]) || 0, 0), MAX_TIMEOUT * 1000) / 1000);
       answer = { ok: true, text: "", data: {} };
     } else if (request.op === "call") answer = await serveCall(run, request);
+    else if (request.op === "fillForm") answer = await serveFillForm(run, request);
     else if (["evaluate", "$eval", "$$eval", "frames"].includes(request.op)) answer = await servePage(run, request);
     else if (request.op === "display") answer = serveDisplay(run, request);
     else answer = { ok: false, error: `unknown script call ${JSON.stringify(request.op.slice(0, 40))}`, code: "usage" };
@@ -1114,7 +1197,14 @@ async function drive(run: ScriptRun, source: string): Promise<Message> {
       flag("script_missing_api", true);
     } else if (event.type === "done") {
       const text = typeof event.result === "string" && !overBytes(event.result, RESULT_LIMIT) ? event.result : null;
-      const result = text !== null && parseText(text) !== undefined ? (JSON.parse(text) as unknown) : null;
+      let result: unknown = null;
+      if (text !== null) {
+        try {
+          result = JSON.parse(text) as unknown;
+        } catch {
+          result = null;
+        }
+      }
       const unawaited = run.closeGates();
       const cut = run.stopRunning();
       if (run.error !== null) throw run.error;

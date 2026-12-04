@@ -10,6 +10,7 @@ const COMMAND_PATTERN = new RegExp(COMMAND_NAME);
 const PY_INT_MAX_STR_DIGITS = 4300;
 
 const COMMAND_LAUNCH_NAMES: Readonly<Record<string, readonly string[]>> = { wait: ["--state"], "fill-otp": ["--profile"], open: ["--profile"], tab: ["--profile"] };
+const WAIT_VALUE_FLAGS = new Set(["--regex", "--flags", "--text", "-t", "--fn", "-f", "--url", "-u", "--load", "-l", "--state"]);
 
 export class Usage extends Error {
   constructor(
@@ -77,6 +78,11 @@ export function splitGlobals(argv: readonly string[]): { found: Found; rest: str
     }
     const split = token.startsWith("--") && token.includes("=");
     const name = split ? token.slice(0, token.indexOf("=")) : token;
+    if (command === "wait" && !split && WAIT_VALUE_FLAGS.has(name) && index < argv.length) {
+      rest.push(token, argv[index] as string);
+      index += 1;
+      continue;
+    }
     let inline = split ? token.slice(token.indexOf("=") + 1) : undefined;
     const owned = (COMMAND_OWNS[command ?? ""] ?? []).includes(name);
     if (VALUE_FLAGS.includes(name) && !owned) {
@@ -112,6 +118,19 @@ export function splitGlobals(argv: readonly string[]): { found: Found; rest: str
     rest.push(token);
   }
   return { found, rest };
+}
+
+export function hasHelpFlag(rest: readonly string[]): boolean {
+  const command = rest[0] === undefined ? undefined : (ALIASES[rest[0]] ?? rest[0]);
+  for (let i = 1; i < rest.length; i += 1) {
+    const token = rest[i] as string;
+    if (command === "wait" && WAIT_VALUE_FLAGS.has(token) && i + 1 < rest.length) {
+      i += 1;
+      continue;
+    }
+    if (token === "--help" || token === "-h") return true;
+  }
+  return false;
 }
 
 function jsonFlag(browse: readonly string[]): boolean | undefined {

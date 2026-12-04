@@ -51,8 +51,8 @@ export type World = { frame: string; loader: string | null; context: number; han
 export type Frame = { id: string; url: string; loader: string | null; parent: string | null; name: string; origin: string };
 export type Lifecycle = { loader: string | null; names: Set<string> };
 export type Viewport = [number, number] | null;
-export type SendOptions = { timeout?: number; mutation?: boolean; inputEvent?: boolean; guard?: () => void; session?: string | null };
-export type CallOptions = { frame?: string | null; byValue?: boolean; awaitPromise?: boolean; timeout?: number; read?: boolean };
+export type SendOptions = { timeout?: number; mutation?: boolean; inputEvent?: boolean; guard?: () => void; session?: string | null; markBusy?: boolean };
+export type CallOptions = { frame?: string | null; byValue?: boolean; awaitPromise?: boolean; timeout?: number; read?: boolean; objectGroup?: string };
 
 export interface PageInput {
   readonly holding: boolean;
@@ -119,6 +119,11 @@ export class Page {
   mainFrame: string | null = null;
   readonly worlds = new Map<string, [string | null, number, string]>();
   readonly frameSessions = new Map<string, string>();
+  mutationEpoch = 0;
+
+  get inFlight(): boolean {
+    return this.calls.size > 0;
+  }
   readonly oopifs = new Map<string, oopif.Oopif>();
   readonly lifecycle = new Map<string, Lifecycle>();
   dialog: Json | null = null;
@@ -142,6 +147,9 @@ export class Page {
   url = "";
   title = "";
   dragIntercepted: ((data: Json) => void) | null = null;
+  pageScriptLoader: string | null = null;
+  pageScriptId: string | null = null;
+  pageScriptUnsupported = false;
   fileChooserOpened: ((params: Json, session: string | null) => void) | null = null;
   crashed = false;
   needsEnable = false;
@@ -172,13 +180,15 @@ export class Page {
     return (frame ? this.frameSessions.get(frame) : undefined) ?? this.session;
   }
 
-  async attach(browser: Browser): Promise<void> {
+  async attach(browser: Browser, options?: { network?: boolean; awake?: boolean }): Promise<void> {
     if (this.sessionId !== null) this.state.sessions.delete(this.sessionId);
     if (this.attaching !== null) this.state.sessions.delete(this.attaching);
     this.sessionId = null;
     this.attaching = null;
     this.browser = browser;
     this.worlds.clear();
+    this.pageScriptLoader = null;
+    this.pageScriptId = null;
     oopif.forgetAll(this);
     let result: CdpResult;
     try {
@@ -211,7 +221,7 @@ export class Page {
         if (!browser.alive) throw new ConnectionLost();
         return;
       }
-      await this.enablePage();
+      await this.enablePage(options);
       if (this.sessionId !== session) throw new BrowseError(DETACHED, null, "tab_detached");
       if (!browser.alive) throw new ConnectionLost();
     } catch (error) {
@@ -232,7 +242,7 @@ export class Page {
     this.attaching = null;
   }
 
-  async enablePage(): Promise<void> {
+  async enablePage(options?: { network?: boolean; awake?: boolean }): Promise<void> {
     const pending = this.attaching;
     this.needsEnable = true;
     this.enableBlocked = false;
@@ -240,22 +250,38 @@ export class Page {
       await this.enableForDialog(pending);
       return;
     }
-    await this.send("Page.enable");
-    await this.send("Page.setLifecycleEventsEnabled", { enabled: true });
-    await oopif.autoAttach(this, this.session);
-    await this.refreshFrames();
+    const setup = await Promise.allSettled([
+      this.send("Page.enable"),
+      this.send("Page.setLifecycleEventsEnabled", { enabled: true }),
+      oopif.autoAttach(this, this.session),
+    ]);
+    for (const outcome of setup) if (outcome.status === "rejected") throw outcome.reason;
+    const fetchViewport = async (): Promise<Viewport> => {
+      try {
+        const css = record((await this.send("Page.getLayoutMetrics"))["cssVisualViewport"]);
+        return [Number(css["clientWidth"]) || 1280, Number(css["clientHeight"]) || 800];
+      } catch (error) {
+        if (!ignorable(error)) throw error;
+        return null;
+      }
+    };
+    const framesReq = this.refreshFrames();
+    const earlyViewport = !this.needsRestore ? fetchViewport() : null;
+    earlyViewport?.catch(() => {});
+    await framesReq;
     if (pending !== null) this.publish(pending);
-    if (this.runtimeOn) await this.enableRuntime(true);
-    if (this.networkOn) await this.enableNetwork(true);
-    if (this.needsRestore) await this.restoreSetup();
-    if (this.awake || this.state.opened.has(this.targetId)) await this.keepAwake();
-    let viewport: Viewport = null;
-    try {
-      const css = record((await this.send("Page.getLayoutMetrics"))["cssVisualViewport"]);
-      viewport = [Number(css["clientWidth"]) || 1280, Number(css["clientHeight"]) || 800];
-    } catch (error) {
-      if (!ignorable(error)) throw error;
+    const extras: Promise<unknown>[] = [];
+    if (this.runtimeOn) extras.push(this.enableRuntime(true));
+    if (this.networkOn || options?.network) extras.push(this.enableNetwork(true));
+    if (this.awake || options?.awake || this.state.opened.has(this.targetId)) extras.push(this.keepAwake());
+    if (extras.length > 0) {
+      const done = await Promise.allSettled(extras);
+      for (const outcome of done) if (outcome.status === "rejected") throw outcome.reason;
     }
+    if (this.needsRestore) await this.restoreSetup();
+    const viewport = earlyViewport !== null ? await earlyViewport : await fetchViewport();
+    if (this.crashed) throw new BrowseError(CRASHED, null, "tab_crashed");
+    if (this.session === null || (pending !== null && this.sessionId !== pending)) throw new BrowseError(DETACHED, null, "tab_detached");
     this.input.bind(viewport);
     this.needsEnable = false;
   }
@@ -397,6 +423,7 @@ export class Page {
 
   markCrashed(): void {
     this.crashed = true;
+    this.mutationEpoch += 1;
     this.worlds.clear();
     for (const call of this.calls) call.abort(new Cancelled());
   }
@@ -445,6 +472,7 @@ export class Page {
     const dropped = new AbortController();
     this.calls.add(dropped);
     const unknown = Boolean(options.inputEvent || options.mutation || isMutation(method));
+    if (unknown) this.mutationEpoch += 1;
     const outer = currentSignal();
     const signal = outer === null ? dropped.signal : AbortSignal.any([outer, dropped.signal]);
     try {
@@ -468,7 +496,7 @@ export class Page {
         throw new BrowseError(DETACHED, null, "tab_detached");
       }
       if (error instanceof CdpTimeout) {
-        this.unansweredAt = monotonic();
+        if (options.markBusy !== false) this.unansweredAt = monotonic();
         if (unknown) throw new OutcomeUnknown(`\`${method}\``, `Ardia didn't answer ${method} in ${formatG(timeout)}s after it was sent`);
         throw new PageBusy(method, timeout, BUSY_WHY(BUSY_PROBE));
       }
@@ -481,6 +509,7 @@ export class Page {
 
   framesChanged(): void {
     this.frameEvents += 1;
+    this.mutationEpoch += 1;
     this.framesFreshUntil = 0;
   }
 
@@ -598,6 +627,7 @@ export class Page {
           arguments: args.map((arg) => (arg instanceof Element ? { objectId: arg.objectId } : { value: arg })),
           returnByValue: byValue,
           awaitPromise: options.awaitPromise ?? true,
+          ...(options.objectGroup ? { objectGroup: options.objectGroup } : {}),
         };
         result = await this.send("Runtime.callFunctionOn", params, {
           timeout: options.timeout ?? 30,
@@ -784,9 +814,16 @@ export class Page {
   }
 
   forgetWorlds(session: string | null, context: number | null = null): void {
+    if (session === this.session && (context === null || !this.ownWorld(session, context))) {
+      this.pageScriptLoader = null;
+      this.pageScriptId = null;
+    }
     for (const [frame, world] of [...this.worlds]) {
       if (this.sessionFor(frame) !== session) continue;
-      if (context === null || world[1] === context) this.worlds.delete(frame);
+      if (context === null || world[1] === context) {
+        this.worlds.delete(frame);
+        this.mutationEpoch += 1;
+      }
     }
   }
 
@@ -800,6 +837,7 @@ export class Page {
     if (method === "Target.attachedToTarget" || method === "Target.detachedFromTarget") {
       if (this.session !== null) oopif.childEvent(this, this.session, method, params);
     } else if (method === "Page.lifecycleEvent") {
+      this.mutationEpoch += 1;
       const frame = String(params["frameId"]);
       const loader = typeof params["loaderId"] === "string" ? params["loaderId"] : null;
       const name = String(params["name"]);
@@ -819,6 +857,8 @@ export class Page {
         if (!raw["parentId"]) {
           this.crashed = false;
           this.mainFrame = frameId;
+          this.pageScriptLoader = null;
+          this.pageScriptId = null;
           this.url = this.frames.get(frameId)?.url ?? "";
           this.navigations += 1;
           this.state.noteNavigated(this.targetId, this.url);
@@ -838,12 +878,14 @@ export class Page {
       this.frames.delete(frameId);
       this.worlds.delete(frameId);
     } else if (method === "Page.javascriptDialogOpening") {
+      this.mutationEpoch += 1;
       this.dialogEvents += 1;
       this.dialog = { ...params };
       if (this.state.autoDialog && (params["type"] === "alert" || params["type"] === "beforeunload")) {
         this.send("Page.handleJavaScriptDialog", { accept: true }).catch(() => {});
       }
     } else if (method === "Page.javascriptDialogClosed") {
+      this.mutationEpoch += 1;
       this.dialogEvents += 1;
       this.dialog = null;
     } else if (method === "Input.dragIntercepted") {
@@ -859,6 +901,7 @@ export class Page {
     } else if (method === "Runtime.exceptionThrown") {
       this.errors.add(errorEntry(params));
     } else if (method.startsWith("Network.") && this.networkOn) {
+      if (method === "Network.loadingFinished" || method === "Network.responseReceived") this.mutationEpoch += 1;
       this.network.onEvent(method, params);
     }
     this.runtimeContextEvent(this.session, method, params);

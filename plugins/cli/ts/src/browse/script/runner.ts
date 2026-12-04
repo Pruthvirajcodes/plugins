@@ -175,6 +175,12 @@ export function startRunner(link: RunnerLink): void {
   const refuseImport = () => {
     throw contextError("import() isn't available in scripts: they have no modules, files or network; use read(urls) for pages and return data");
   };
+  let precompiledPrelude: ((bridge: unknown, config: string) => Inbound) | null = null;
+  try {
+    precompiledPrelude = new vm.Script(PRELUDE, { filename: PRELUDE_URL, importModuleDynamically: refuseImport as never }).runInContext(context) as (bridge: unknown, config: string) => Inbound;
+  } catch {
+    precompiledPrelude = null;
+  }
   link.onMessage((message) => {
     if (message.type === "reply") {
       if (typeof message.id === "number" && typeof message.answer === "string") deliver("reply", message.id, message.answer);
@@ -206,7 +212,10 @@ export function startRunner(link: RunnerLink): void {
     if (!again) {
       replMode = message.repl === true;
       try {
-        const install = new vm.Script(PRELUDE, { filename: PRELUDE_URL, importModuleDynamically: refuseImport as never }).runInContext(context) as (bridge: unknown, config: string) => Inbound;
+        const install =
+          precompiledPrelude ??
+          (new vm.Script(PRELUDE, { filename: PRELUDE_URL, importModuleDynamically: refuseImport as never }).runInContext(context) as (bridge: unknown, config: string) => Inbound);
+        precompiledPrelude = null;
         inbound = install(bridge, JSON.stringify({ source: SOURCE_URL, readBatch: message.readBatch, stateLimit: message.stateLimit, argsLimit: ARGS_LIMIT, state: message.state, repl: replMode }));
       } catch {
         fail("the script's API didn't start", "Error", null, null);

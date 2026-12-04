@@ -19,7 +19,8 @@ import {
   writeAllFd,
 } from "./browse/paths.ts";
 import { renameAt, sizeAt } from "./libc.ts";
-import { type NotesRequest, pageSite, trustedSite } from "./notes.ts";
+import { MAX_NOTE, type NotesRequest, pageSite, refuseApproval, trustedSite } from "./notes.ts";
+export { MAX_NOTE, refuseApproval };
 import { codePoints } from "./pystr.ts";
 import { pyStrip, splitlines } from "./pylib/str.ts";
 import { createHash } from "node:crypto";
@@ -34,7 +35,6 @@ export type NoteState = { status: NoteStatus; digest: string; uses: string[]; ap
 export type Approver = (site: string, text: string) => boolean;
 
 export const DIR_NAME = "Notes";
-export const MAX_NOTE = 8 * 1024;
 export const HEADER_LIMIT = 1000;
 const O_NONBLOCK = 0x0004;
 
@@ -258,14 +258,6 @@ export function listing(folder: number): NoteRow[] {
     rows.push({ site, bytes: sizeAt(folder, entry), modified: localMinute(info.mtime), status });
   }
   return rows;
-}
-
-export function refuseApproval(): never {
-  throw new BrowseError(
-    "Approving site notes needs you at a terminal: run `ardia notes approve <site>` yourself and answer the prompt",
-    null,
-    "needs_user",
-  );
 }
 
 export function runRequest(root: string, request: NotesRequest, pageUrl: string | null, approve: Approver = refuseApproval): Result {

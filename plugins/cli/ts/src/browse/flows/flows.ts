@@ -12,6 +12,7 @@ import type { Ctx } from "../commands/ctx.ts";
 import { register } from "../commands/index.ts";
 import { type Flags, normalizeUrl, parse } from "../commands/parse.ts";
 import { BrowseError, Usage } from "../daemon-errors.ts";
+import { LOCAL_FLOW } from "../local.ts";
 import { pyValue, Result } from "../daemon/render.ts";
 import * as flowurl from "../flowurl.ts";
 import { count, flag } from "../metrics.ts";
@@ -891,7 +892,7 @@ export function runLocal(root: string, args: string[], pageUrl: string | null = 
 }
 
 export function runsLocally(args: string[]): boolean {
-  return ["list", "show", "rm", "remove", "delete", "heal"].includes(args[0] ?? "list");
+  return LOCAL_FLOW.includes(args[0] ?? "list");
 }
 
 function readPatch(file: string): unknown {

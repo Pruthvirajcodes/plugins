@@ -7,6 +7,11 @@ type Tabs = { readonly pages?: ReadonlyMap<string, unknown> };
 type Marked = { fields: Set<number>; all: boolean };
 
 const documents = new WeakMap<object, Map<string, Marked>>();
+const versions = new WeakMap<object, number>();
+
+export function secretVersion(state: object): number {
+  return versions.get(state) ?? 0;
+}
 
 export function documentKey(target: string, frame: string | null, loader: string | null): string {
   return JSON.stringify([target, frame, loader ?? ""]);
@@ -36,14 +41,21 @@ export function markSecret(state: object, page: Live, frame: string | null, load
   if (marked.fields.size >= SECRET_FIELDS_PER_DOCUMENT) {
     marked.all = true;
     marked.fields.clear();
+    versions.set(state, (versions.get(state) ?? 0) + 1);
     return;
   }
   marked.fields.add(backend);
+  versions.set(state, (versions.get(state) ?? 0) + 1);
 }
 
 export function isSecret(state: object, page: Live, frame: string | null, loader: string | null, backend: number): boolean {
   const marked = pruned(state, page)?.get(documentKey(page.targetId, frame, loader));
   return marked !== undefined && (marked.all || marked.fields.has(backend));
+}
+
+export function hasDocumentSecrets(state: object, page: Live, frame: string | null, loader: string | null): boolean {
+  const marked = pruned(state, page)?.get(documentKey(page.targetId, frame, loader));
+  return marked !== undefined && (marked.all || marked.fields.size > 0);
 }
 
 export function masked(value: string): string {

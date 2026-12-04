@@ -11,7 +11,7 @@ import { flag } from "../metrics.ts";
 import { detachedError, type Page, quiet } from "../state/page.ts";
 import { appTabError, appTabTarget, closeAppTab, openProfileTab } from "../state/apptabs.ts";
 import { type State, targetScope } from "../state/state.ts";
-import { monotonic, waitUntil } from "../state/wait.ts";
+import { monotonic, waitPageEvents } from "../state/wait.ts";
 import { afterSameDocument, beforeNavigating } from "../read/settle.ts";
 import { arrival, attach, settled } from "../changes/observe.ts";
 import { type Ctx } from "./ctx.ts";
@@ -38,6 +38,8 @@ export async function pageTitle(page: Page): Promise<string> {
   }
 }
 
+const LOAD_EVENTS = new Set(["Page.lifecycleEvent", "Page.loadEventFired", "Page.domContentEventFired", "Page.frameNavigated"]);
+
 export async function waitForLoad(page: Page, loader: string | null, timeout: number, until = "load"): Promise<void> {
   const event = ({ load: "load", domcontentloaded: "DOMContentLoaded", networkidle: "networkIdle" } as Record<string, string>)[until] ?? until;
   const ready = async () => {
@@ -58,7 +60,23 @@ export async function waitForLoad(page: Page, loader: string | null, timeout: nu
     }
     return false;
   };
-  await waitUntil(ready, timeout, 0.05, `the page to reach ${until}`);
+  await waitPageEvents(page, LOAD_EVENTS, ready, timeout, 0.05, `the page to reach ${until}`, (method, params) => {
+    if (method === "Page.lifecycleEvent") {
+      const frameId = typeof params["frameId"] === "string" ? params["frameId"] : null;
+      const name = typeof params["name"] === "string" ? params["name"] : null;
+      const eventLoader = typeof params["loaderId"] === "string" ? params["loaderId"] : null;
+      if (frameId !== null && page.mainFrame !== null && frameId !== page.mainFrame) return false;
+      if (loader !== null && eventLoader !== null && eventLoader !== loader) return false;
+      return name === event;
+    }
+    if (method === "Page.loadEventFired") return event === "load";
+    if (method === "Page.domContentEventFired") return event === "DOMContentLoaded";
+    if (method === "Page.frameNavigated") {
+      const frame = params["frame"];
+      return frame !== null && typeof frame === "object" && !(frame as Record<string, unknown>)["parentId"];
+    }
+    return false;
+  });
 }
 
 async function showsContent(page: Page, loader: string): Promise<boolean> {

@@ -236,9 +236,18 @@ export async function fastRead(
     if (md && isMarkdown(md[1], md[2])) return done({ content: md[2], method: "markdown", source: md[3], finalUrl: final, title: "", tried, contentType: "text/markdown" }, options);
   }
   tried.push("llms_txt");
+  const candidates = llmsCandidates(final);
+  const settleProbe = (promise: Promise<Fetched | null>): Promise<{ value: Fetched | null; error?: unknown }> =>
+    promise.then(
+      (value) => ({ value }),
+      (error: unknown) => ({ value: null, error }),
+    );
+  const llmsProbes = candidates.map((candidate) => settleProbe(quiet(fetcher, candidate, timeout, "text/plain, text/markdown", guard)));
   let llms: [string, string] | null = null;
-  for (const candidate of llmsCandidates(final)) {
-    const got = await quiet(fetcher, candidate, timeout, "text/plain, text/markdown", guard);
+  for (const probePromise of llmsProbes) {
+    const res = await probePromise;
+    if (res.error !== undefined) throw res.error;
+    const got = res.value;
     if (got && got[2] && !got[2].slice(0, 500).toLowerCase().includes("<html")) {
       llms = [got[3], got[2]];
       break;

@@ -105,8 +105,10 @@ export async function pairedCapture<T extends { refs: readonly Ref[] }>(page: Pa
     const loader = page.loader(page.mainFrame);
     await watched(page, WATCH_START);
     const taken = await take();
-    const quads = await quadsOf(page, taken.refs);
-    const metrics = await page.send("Page.getLayoutMetrics");
+    const [quads, metrics] = await Promise.all([
+      quadsOf(page, taken.refs),
+      page.send("Page.getLayoutMetrics"),
+    ]);
     const viewport = record(metrics["cssVisualViewport"]);
     const png = await capturePng(page, false);
     const stable = (await watched(page, WATCH_END)) && page.loader(page.mainFrame) === loader;

@@ -1,18 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { daemonEnvironment } from "../src/browse/daemon/spawn.ts";
 import { Found, Usage } from "../src/browse/args.ts";
-import { checkEnvEndpoint, type Endpoint, endpointChoice, endpointKey, splitUrl } from "../src/browse/request.ts";
+import { checkEnvEndpoint, type Endpoint, endpointChoice, endpointKey, wsKey } from "../src/browse/request.ts";
 import type { JsonObject, Value } from "../src/json.ts";
 
 const ROOT = "/tmp/ardia-root";
 const WS = "ws://127.0.0.1:9333/devtools/browser/abc?token=T0KENT0KENT0KEN";
 const CDP = "ws://127.0.0.1:1/devtools/browser/q?token=T0KENT0KENT0KEN";
 const NO_FLAGS: Endpoint = { ws: undefined, port: undefined, dataDir: undefined };
-
-function wsKey(url: string): string {
-  const parts = splitUrl(url);
-  return `ws:${parts.scheme}://${parts.netloc}${parts.path}`;
-}
 
 function reachedKey(endpoint: Endpoint, environment: NodeJS.ProcessEnv): string {
   const config: JsonObject = new Map<string, Value>([["ws", endpoint.ws ?? null], ["port", endpoint.port ?? null]]);

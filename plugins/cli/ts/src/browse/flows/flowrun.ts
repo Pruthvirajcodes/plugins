@@ -1,6 +1,7 @@
 import { type Value } from "../../json.ts";
 import { plainParams, pyLoads } from "../cdp/params.ts";
 import { borrowedTab } from "../commands/borrowed.ts";
+import { captureOf } from "../capture/store.ts";
 import { waitForLoad } from "../commands/core.ts";
 import type { Ctx } from "../commands/ctx.ts";
 import { BrowseError, Gated, OutcomeUnknown, Usage } from "../daemon-errors.ts";
@@ -157,10 +158,45 @@ async function pageTier(ctx: Ctx, flow: Json, values: Record<string, string>, ur
   const current = state.current ? (state.pages.get(state.current) ?? null) : null;
   const opened: string[] = [];
   try {
-    const own = current !== null && state.opened.has(current.targetId) && borrowedTab(state) !== current.targetId;
-    let page: Page;
-    if (own && current.sessionId && [target, home].includes(originOf(current.url) as string)) page = current;
-    else {
+    const borrowed = borrowedTab(state);
+    const attached = state.attached;
+    const capture = captureOf(state);
+    const tabIdleClean = (candidate: Page): boolean => {
+      const id = candidate.targetId;
+      if (candidate.dialog !== null || !candidate.mainFrame) return false;
+      if (candidate.inFlight) return false;
+      if (state.claims?.has(id, "route") || state.claims?.has(id, "har") || state.claims?.has(id, "tracing")) return false;
+      if (capture.routes.length > 0 || capture.har?.target === id || capture.tracing?.target === id) return false;
+      return true;
+    };
+    const sameOriginOwn = (candidate: Page | null): candidate is Page =>
+      candidate !== null &&
+      state.opened.has(candidate.targetId) &&
+      borrowed !== candidate.targetId &&
+      attached !== candidate.targetId &&
+      Boolean(candidate.sessionId) &&
+      !candidate.crashed &&
+      tabIdleClean(candidate) &&
+      [target, home].includes(originOf(candidate.url) as string);
+    let page: Page | null = sameOriginOwn(current) ? current : null;
+    if (page === null) {
+      for (const candidate of state.pages.values()) {
+        if (sameOriginOwn(candidate)) {
+          page = candidate;
+          break;
+        }
+      }
+    }
+    if (page !== null && page !== current) {
+      try {
+        const liveHref = await page.call("() => location.href", [], { frame: page.mainFrame, read: true, timeout: 5 });
+        const liveOrigin = typeof liveHref === "string" ? originOf(liveHref) : null;
+        if (liveOrigin === null || ![target, home].includes(liveOrigin)) page = null;
+      } catch {
+        page = null;
+      }
+    }
+    if (page === null) {
       await temptabs.sweep(state);
       page = await reader.open(ctx, opened);
       await reader.goto(ctx, page, start, Math.max(deadline - monotonic(), 1.0));

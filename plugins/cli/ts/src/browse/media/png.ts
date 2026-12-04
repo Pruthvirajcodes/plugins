@@ -1,8 +1,12 @@
 import { crc32 as zlibCrc32, deflateSync, inflateSync } from "node:zlib";
+import { NativePngRefused, pngCompareNative, pngPackRgbaNative, pngUnfilterNative } from "../../libc.ts";
 import { roundTo } from "../../pylib/format.ts";
 import { BrowseError } from "../daemon-errors.ts";
 
 const SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+export type PngLimits = { readonly inputBytes: number; readonly decodedBytes: number };
+export const PNG_LIMITS: PngLimits = { inputBytes: 256 * 1024 * 1024, decodedBytes: 1024 * 1024 * 1024 };
+const MAX_CHUNK_LENGTH = 0x7fffffff;
 
 export class PngCorrupt extends Error {}
 
@@ -18,7 +22,7 @@ function chunkType(data: Uint8Array, at: number): string {
   return String.fromCharCode(data[at] as number, data[at + 1] as number, data[at + 2] as number, data[at + 3] as number);
 }
 
-function readHeader(data: Uint8Array): { width: number; height: number; depth: number; colorType: number; interlace: number; idat: Uint8Array[] } {
+function readHeader(data: Uint8Array, limits: PngLimits): { width: number; height: number; depth: number; colorType: number; interlace: number; idat: Uint8Array[] } {
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
   let offset = 8;
   let header: [number, number, number, number, number] | undefined;
@@ -26,9 +30,12 @@ function readHeader(data: Uint8Array): { width: number; height: number; depth: n
   while (offset < data.length) {
     if (offset + 8 > data.length) throw new PngCorrupt("unpack requires a buffer of 8 bytes");
     const length = view.getUint32(offset);
+    if (length > MAX_CHUNK_LENGTH) throw new PngCorrupt(`chunk length ${length} is out of range`);
     const kind = chunkType(data, offset + 4);
-    const body = data.subarray(offset + 8, Math.min(data.length, offset + 8 + length));
-    offset += 12 + length;
+    const end = offset + 8 + length;
+    if (end + 4 > data.length) throw new PngCorrupt(`${kind} chunk runs past the end of the file`);
+    const body = data.subarray(offset + 8, end);
+    offset = end + 4;
     if (kind === "IHDR") {
       if (body.length !== 13) throw new PngCorrupt("unpack requires a buffer of 13 bytes");
       const head = new DataView(body.buffer, body.byteOffset, 13);
@@ -39,6 +46,10 @@ function readHeader(data: Uint8Array): { width: number; height: number; depth: n
   if (header === undefined || header[2] !== 8 || (header[3] !== 2 && header[3] !== 6) || header[4]) {
     throw new BrowseError("Only 8-bit RGB or RGBA non-interlaced PNGs are supported");
   }
+  const [width, height] = header;
+  if (width <= 0 || height <= 0 || width > MAX_CHUNK_LENGTH || height > MAX_CHUNK_LENGTH) throw new PngCorrupt(`image size ${width}x${height} is out of range`);
+  const channels = header[3] === 6 ? 4 : 3;
+  if (width * height * 4 > limits.decodedBytes || height * (width * channels + 1) > limits.decodedBytes) throw new BrowseError(`PNG image ${width}x${height} is too large to decode`);
   return { width: header[0], height: header[1], depth: header[2], colorType: header[3], interlace: header[4], idat };
 }
 
@@ -76,17 +87,32 @@ function unfilter(kind: number, line: Uint8Array, previous: Uint8Array, line32: 
   }
 }
 
-export function decodePng(data: Uint8Array): Image {
+function nativeOrRefuse<T>(run: () => T | null, refuse: (error: NativePngRefused) => Error): T | null {
+  try {
+    return run();
+  } catch (error) {
+    if (error instanceof NativePngRefused) throw refuse(error);
+    throw error;
+  }
+}
+
+export function decodePng(data: Uint8Array, limits: PngLimits = PNG_LIMITS): Image {
   for (let index = 0; index < 8; index += 1) if (data[index] !== SIGNATURE[index]) throw new BrowseError("Not a PNG image");
-  const { width, height, colorType, idat } = readHeader(data);
+  if (data.length > limits.inputBytes) throw new BrowseError("PNG file is too large to decode");
+  const { width, height, colorType, idat } = readHeader(data, limits);
   const channels = colorType === 6 ? 4 : 3;
+  const stride = width * channels;
+  const inflatedLimit = height * (stride + 1);
   let raw: Uint8Array;
   try {
-    raw = inflateSync(Buffer.concat(idat));
+    raw = inflateSync(Buffer.concat(idat), { maxOutputLength: Math.max(1, inflatedLimit) });
   } catch (error) {
+    if ((error as { code?: unknown }).code === "ERR_BUFFER_TOO_LARGE") throw new PngCorrupt("image data inflates past its declared size");
     throw new PngCorrupt(`Error while decompressing data: ${(error as Error).message}`);
   }
-  const stride = width * channels;
+  if (height > 0 && raw.length < inflatedLimit) throw new PngCorrupt("truncated row");
+  const nativeOut = nativeOrRefuse(() => pngUnfilterNative(raw, width, height, channels), (error) => new PngCorrupt(error.message));
+  if (nativeOut !== null) return new Image(width, height, nativeOut);
   const padded = (stride + 3) & ~3;
   let lineBuffer = new ArrayBuffer(padded);
   let previousBuffer = new ArrayBuffer(padded);
@@ -131,8 +157,11 @@ function chunk(kind: string, body: Uint8Array): Uint8Array {
 
 export function encodePng(image: Image): Uint8Array {
   const stride = image.width * 4;
-  const rows = new Uint8Array((stride + 1) * image.height);
-  for (let y = 0; y < image.height; y += 1) rows.set(image.pixels.subarray(y * stride, (y + 1) * stride), y * (stride + 1) + 1);
+  let rows = nativeOrRefuse(() => pngPackRgbaNative(image.pixels, image.width, image.height), (error) => new BrowseError(error.message));
+  if (rows === null) {
+    rows = new Uint8Array((stride + 1) * image.height);
+    for (let y = 0; y < image.height; y += 1) rows.set(image.pixels.subarray(y * stride, (y + 1) * stride), y * (stride + 1) + 1);
+  }
   const header = new Uint8Array(13);
   const view = new DataView(header.buffer);
   view.setUint32(0, image.width);
@@ -150,11 +179,20 @@ export function comparePixels(a: Image, b: Image, threshold: number): { result: 
     return { result: { match: false, reason: `size differs: ${a.width}x${a.height} vs ${b.width}x${b.height}`, diffPixels: null, totalPixels: b.width * b.height }, diff: null };
   }
   const limit = (threshold * 441.67) ** 2;
-  const diff = new Image(a.width, a.height, new Uint8Array(a.width * a.height * 4));
+  const count = a.width * a.height;
+  const nativeLimit = Number.isNaN(limit) || limit === Number.POSITIVE_INFINITY ? Number.MAX_VALUE : limit === Number.NEGATIVE_INFINITY ? -1 : limit;
+  const nativeCompared = nativeOrRefuse(() => pngCompareNative(a.pixels, b.pixels, a.width, a.height, nativeLimit), (error) => new BrowseError(error.message));
+  if (nativeCompared !== null) {
+    const [changed, diffPixels] = nativeCompared;
+    return {
+      result: { match: changed === 0, diffPixels: changed, totalPixels: count, diffPercent: roundTo((changed * 100) / count, 3) },
+      diff: new Image(a.width, a.height, diffPixels),
+    };
+  }
+  const diff = new Image(a.width, a.height, new Uint8Array(count * 4));
   const out32 = new Uint32Array(diff.pixels.buffer);
   const pa = a.pixels;
   const pb = b.pixels;
-  const count = a.width * a.height;
   let changed = 0;
   for (let p = 0, i = 0; p < count; p += 1, i += 4) {
     const r = pb[i] as number;

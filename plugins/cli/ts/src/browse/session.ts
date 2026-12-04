@@ -8,7 +8,7 @@ import { close, type Dir, O_CREAT, O_RDONLY, O_RDWR, openPrivate, openPrivateFil
 import { BrowseError, PythonCrash } from "./errors.ts";
 import { osCrash } from "../crash.ts";
 import { pythonOsError } from "../printable.ts";
-import { flock, socketInfoAt, strerror } from "../libc.ts";
+import { flock, libcLoaded, processBasicInfo, socketInfoAt, strerror } from "../libc.ts";
 
 export const DIR_NAME = "Browse";
 const { ELOOP, ENOTDIR, ENOENT } = constants.errno;
@@ -136,9 +136,30 @@ function procRows(): Map<number, ProcessRow> | null {
   return rows;
 }
 
+function nativeRows(): Map<number, ProcessRow> | null {
+  if (process.platform !== "darwin" || !libcLoaded()) return null;
+  const rows = new Map<number, ProcessRow>();
+  let pid = process.ppid;
+  for (let step = 0; step < MAX_WALK && pid > 1; step += 1) {
+    let basic: { ppid: number; started: string; name: string } | null;
+    try {
+      basic = processBasicInfo(pid);
+    } catch {
+      return null;
+    }
+    if (basic === null) return null;
+    rows.set(pid, { pid, ppid: basic.ppid, started: basic.started, name: basic.name });
+    if (basic.ppid === pid) break;
+    pid = basic.ppid;
+  }
+  return rows;
+}
+
 export function processRows(): Map<number, ProcessRow> {
   const fromProc = procRows();
   if (fromProc !== null) return fromProc;
+  const fromNative = nativeRows();
+  if (fromNative !== null) return fromNative;
   const done = spawnSync("/bin/ps", ["-A", "-o", "pid=,ppid=,lstart=,comm="], { encoding: "utf8", timeout: 5000, env: { ...process.env, LC_ALL: "C" } });
   return done.error === undefined && typeof done.stdout === "string" ? parsePs(done.stdout) : new Map();
 }

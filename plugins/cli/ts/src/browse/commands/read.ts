@@ -11,6 +11,8 @@ import type { Element, Page } from "../state/page.ts";
 import { frameOffset } from "../state/offsets.ts";
 import * as pierce from "../state/pierce.ts";
 import { record } from "../state/records.ts";
+import { parseRef } from "../state/refs.ts";
+import { hasDocumentSecrets, isSecret, masked } from "../state/secrets.ts";
 import { flag } from "../metrics.ts";
 import { navigate, pageTitle } from "./core.ts";
 import type { Ctx } from "./ctx.ts";
@@ -37,6 +39,11 @@ export const mediaHooks: {
 };
 
 const TEXT_OF = "(el) => (el.innerText != null ? el.innerText : el.textContent || '').trim()";
+const BULK_VALUES = `(s) => ardiaBrowse.queryAll(s).slice(0, 1000).map(${pierce.MASKED_VALUE_EXPR})`;
+const BULK_VALUE_ELEMENTS = "(s) => ardiaBrowse.queryAll(s).slice(0, 1000)";
+const VALUES_OF_ELEMENTS = `(...els) => els.map(${pierce.MASKED_VALUE_EXPR})`;
+const BULK_ATTRS = "(s, n) => ardiaBrowse.queryAll(s).slice(0, 1000).map((el) => el.getAttribute(n))";
+const BULK_BOXES = "(s) => ardiaBrowse.queryAll(s).slice(0, 1000).map((el) => ardiaBrowse.rect(el))";
 
 function intOption(value: unknown): number | null {
   return value !== undefined && value !== null ? pyIntArg(String(value)) : null;
@@ -48,7 +55,7 @@ function boxText(value: number): string {
 
 export async function cmdGet(ctx: Ctx, argv: string[]): Promise<Result> {
   const [options, given] = parse(argv, SELECTOR_FLAG, SELECTOR_ALIAS);
-  const args = withSelector(options, given, 1, given[0] === "attr" || given[0] === "attribute" ? 1 : 0);
+  const args = withSelector(options, given, 1, given[0] === "attr" || given[0] === "attribute" || given[0] === "attrs" ? 1 : 0);
   need(args, 1, "get text|html|value|attr|title|url|count|box|styles|cdp-url [selector]");
   if (args[0] === "attribute") {
     args[0] = "attr";
@@ -88,6 +95,84 @@ export async function cmdGet(ctx: Ctx, argv: string[]): Promise<Result> {
     let texts = Array.isArray(raw) ? raw.map((item) => String(item ?? "")) : [];
     if (texts.length === 0) texts = await pierce.textsAll(page, frame, args[1] as string);
     return new Result({ texts, selector: args[1] }, texts.join("\n"), true);
+  }
+  if (what === "attrs") {
+    need(args, 3, "get attrs <selector> <name>");
+    const sel = args[1] as string;
+    const name = args[2] as string;
+    let attrs: (string | null)[];
+    if (parseRef(sel)) {
+      const [owner, el] = await resolve(ctx, sel);
+      const val = await owner.call("(el, n) => el.getAttribute(n)", [el, name], { frame: el.frame, read: true });
+      attrs = [val === null || val === undefined ? null : String(val)];
+    } else {
+      const frame = frameOrMain(ctx, page);
+      const raw = await page.call(BULK_ATTRS, [sel, name], { frame, read: true });
+      attrs = Array.isArray(raw) ? raw.map((item) => (item === null || item === undefined ? null : String(item))) : [];
+      if (attrs.length === 0) attrs = await pierce.attrsAll(page, frame, sel, name);
+    }
+    return new Result({ attrs, attribute: name, selector: sel }, attrs.map((v) => v ?? "").join("\n"), true);
+  }
+  if (what === "values") {
+    need(args, 2, "get values <selector>");
+    const sel = args[1] as string;
+    let values: (string | null)[];
+    if (parseRef(sel)) {
+      const [owner, el] = await resolve(ctx, sel);
+      const raw = await owner.call(pierce.MASKED_VALUE_EXPR, [el], { frame: el.frame, read: true });
+      let val = raw === null || raw === undefined ? null : String(raw);
+      if (val !== null && (!(Number.isSafeInteger(el.backendId) && el.backendId > 0) || isSecret(ctx.state, owner, el.frame, owner.loader(el.frame), el.backendId))) val = masked(val);
+      values = [val];
+    } else {
+      const frame = frameOrMain(ctx, page);
+      const loader = page.loader(frame);
+      if (hasDocumentSecrets(ctx.state, page, frame, loader)) {
+        const remote = await page.call(BULK_VALUE_ELEMENTS, [sel], { frame, byValue: false, read: true });
+        let els = await page.elementsFrom(remote, frame, "field", 1000);
+        if (els.length === 0) els = await pierce.queryAll(page, frame, sel, 1000);
+        if (els.length === 0) {
+          values = [];
+        } else {
+          const raw = await page.call(VALUES_OF_ELEMENTS, els, { frame, read: true });
+          const list = Array.isArray(raw) ? raw : [];
+          values = els.map((el, idx) => {
+            const item = list[idx];
+            if (item === null || item === undefined) return null;
+            const val = String(item);
+            if (!(Number.isSafeInteger(el.backendId) && el.backendId > 0) || isSecret(ctx.state, page, frame, loader, el.backendId)) return masked(val);
+            return val;
+          });
+        }
+      } else {
+        const raw = await page.call(BULK_VALUES, [sel], { frame, read: true });
+        values = Array.isArray(raw) ? raw.map((item) => (item === null || item === undefined ? null : String(item))) : [];
+        if (values.length === 0) values = await pierce.valuesAll(page, frame, sel);
+      }
+    }
+    return new Result({ values, selector: sel }, values.map((v) => v ?? "").join("\n"), true);
+  }
+  if (what === "boxes") {
+    need(args, 2, "get boxes <selector>");
+    const sel = args[1] as string;
+    let boxes: { x: number; y: number; width: number; height: number }[];
+    if (parseRef(sel)) {
+      const [owner, el] = await resolve(ctx, sel);
+      const [rawRect, [ox, oy]] = await Promise.all([owner.call("(el) => ardiaBrowse.rect(el)", [el], { frame: el.frame, read: true }), frameOffset(owner, el.frame)]);
+      const r = record(rawRect);
+      boxes = [{ x: (Number(r["x"]) || 0) + ox, y: (Number(r["y"]) || 0) + oy, width: Number(r["width"]) || 0, height: Number(r["height"]) || 0 }];
+    } else {
+      const frame = frameOrMain(ctx, page);
+      const [raw, [ox, oy]] = await Promise.all([page.call(BULK_BOXES, [sel], { frame, read: true }), frameOffset(page, frame)]);
+      let rects = Array.isArray(raw)
+        ? raw.map((item) => {
+            const r = record(item);
+            return { x: Number(r["x"]) || 0, y: Number(r["y"]) || 0, width: Number(r["width"]) || 0, height: Number(r["height"]) || 0 };
+          })
+        : [];
+      if (rects.length === 0) rects = await pierce.boxesAll(page, frame, sel);
+      boxes = rects.map((r) => ({ x: (r["x"] ?? 0) + ox, y: (r["y"] ?? 0) + oy, width: r["width"] ?? 0, height: r["height"] ?? 0 }));
+    }
+    return new Result({ boxes, selector: sel }, boxes.map((b) => `${boxText(b.x)},${boxText(b.y)} ${boxText(b.width)}x${boxText(b.height)}`).join("\n"), true);
   }
   need(args, 2, `get ${what} <selector>`);
   let element: Element;

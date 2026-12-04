@@ -1,3 +1,4 @@
+import { hasHelpFlag } from "./args.ts";
 import { ALIASES } from "./tables.ts";
 
 export type Kind = "bool" | "value" | "multi";
@@ -104,7 +105,7 @@ const VERSION_WORDS = ["--version", "-V"];
 
 function answeredByTheClient(rest: readonly string[]): boolean {
   if (rest.length === 0 || HELP_WORDS.includes(rest[0] as string) || VERSION_WORDS.includes(rest[0] as string)) return true;
-  return rest.slice(1).some((word) => word === "--help" || word === "-h");
+  return hasHelpFlag(rest);
 }
 
 export function pluginVerdict(rest: readonly string[]): Verdict {

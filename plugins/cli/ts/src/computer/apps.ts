@@ -1,4 +1,4 @@
-import { accessSync, chmodSync, closeSync, constants, mkdirSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { rollbackOnStop, stopPoint } from "../after-update.ts";
 import { dumps, type JsonObject, type Value } from "../json.ts";
@@ -44,7 +44,33 @@ export function saveRecord(record: JsonObject): void {
   renameSync(staging, path);
 }
 
+const codeHashCache = new Map<string, { sig: string; hash: string | null }>();
+
+function appSignature(app: string): string | null {
+  const binary = join(app, APP_BINARY);
+  const paths = [app, join(app, "Contents", "Info.plist"), join(app, "Contents", "_CodeSignature", "CodeResources"), binary];
+  const parts: string[] = [tools.codesign];
+  for (const target of paths) {
+    try {
+      const linfo = lstatSync(target);
+      parts.push(`${linfo.dev}:${linfo.ino}:${linfo.ctimeMs}:${linfo.size}`);
+      if (target === binary && linfo.isSymbolicLink()) {
+        const sinfo = statSync(target);
+        parts.push(`${sinfo.dev}:${sinfo.ino}:${sinfo.ctimeMs}:${sinfo.size}`);
+      }
+    } catch {
+      return null;
+    }
+  }
+  return parts.join("|");
+}
+
 export async function codeHash(app: string): Promise<string | null> {
+  const sig = appSignature(app);
+  if (sig !== null) {
+    const cached = codeHashCache.get(app);
+    if (cached !== undefined && cached.sig === sig) return cached.hash;
+  }
   const argv = [tools.codesign, "-dvvv", app];
   let stderr: string;
   try {
@@ -54,7 +80,9 @@ export async function codeHash(app: string): Promise<string | null> {
     throw new Inconclusive(`couldn't read the code hash of ${app}: ${subprocessText(argv, error, 30)}`);
   }
   const found = /^CDHash=([0-9a-f]+)$/m.exec(stderr);
-  return found === null ? null : (found[1] as string);
+  const hash = found === null ? null : (found[1] as string);
+  if (sig !== null) codeHashCache.set(app, { sig, hash });
+  return hash;
 }
 
 function committed(record: JsonObject): boolean {

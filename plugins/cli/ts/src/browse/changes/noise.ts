@@ -65,13 +65,62 @@ export const WATCH_REACTION_SOURCE = `(given, id, expiry) => {
       if (inner && inner.documentElement) watch.observer.observe(inner.documentElement, options);
     } catch (error) {}
   }
+  const hasInlineAttr = (node) => {
+    if (!node || !node.hasAttribute) return false;
+    for (const prop of ["oninput", "onbeforeinput", "onkeyup", "onkeydown", "onkeypress", "onchange", "onsearch", "onfocus", "onfocusin", "onpointerdown", "onmousedown", "onclick"]) {
+      if (node.hasAttribute(prop)) return true;
+    }
+    return false;
+  };
+  let wired = Boolean(
+    results.length
+    || field.getAttribute("aria-controls")
+    || field.getAttribute("aria-owns")
+    || field.getAttribute("aria-autocomplete")
+    || field.getAttribute("aria-haspopup")
+    || field.hasAttribute("aria-expanded")
+    || field.getAttribute("list")
+    || (field.getAttribute("role") || "").toLowerCase() === "combobox"
+  );
+  if (!wired) {
+    const visited = new Set();
+    let cur = field;
+    while (cur && visited.size < 256 && !visited.has(cur)) {
+      visited.add(cur);
+      if (hasInlineAttr(cur)) {
+        wired = true;
+        break;
+      }
+      if (cur.assignedSlot) cur = cur.assignedSlot;
+      else if (cur.parentNode) cur = cur.parentNode;
+      else if (cur.host) cur = cur.host;
+      else cur = null;
+    }
+  }
   expire();
   globalThis.${QUIET_WATCH} = watch;
-  return true;
+  return wired ? true : "check";
 }`;
 
 export const WATCH_REACTION = `(el, id, expiry) => (${WATCH_REACTION_SOURCE})(el, id, expiry)`;
 export const WATCH_REACTION_FOCUSED = `(id, expiry) => (${WATCH_REACTION_SOURCE})(null, id, expiry)`;
+
+export const REACTION_PATH = `(id) => {
+  const watch = globalThis.${QUIET_WATCH};
+  if (!watch || watch.id !== id || !watch.field) return null;
+  const out = [];
+  const seen = new Set();
+  let cur = watch.field;
+  while (cur && out.length < 256 && !seen.has(cur)) {
+    seen.add(cur);
+    out.push(cur);
+    if (cur.assignedSlot) cur = cur.assignedSlot;
+    else if (cur.parentNode) cur = cur.parentNode;
+    else if (cur.host) cur = cur.host;
+    else cur = null;
+  }
+  return out;
+}`;
 
 export const REACTION_STATE = `(id) => {
   const watch = globalThis.${QUIET_WATCH};

@@ -46,6 +46,7 @@ export type Spawned = {
   readonly child: ChildProcess;
   readonly written: Promise<void>;
   exited(): boolean;
+  failure?(): Error | null;
 };
 
 export function spawnDaemon(dir: number, key: string, config: JsonObject, choice: DaemonChoice): Spawned {
@@ -59,11 +60,15 @@ export function spawnDaemon(dir: number, key: string, config: JsonObject, choice
     closeFd(log);
   }
   let exited = false;
+  let failure: Error | null = null;
   child.once("exit", () => {
     exited = true;
   });
-  child.once("error", () => {
-    exited = true;
+  child.once("error", (error) => {
+    if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
+      exited = true;
+      failure = error;
+    }
   });
   const written = new Promise<void>((resolve) => {
     const stdin = child.stdin;
@@ -75,7 +80,7 @@ export function spawnDaemon(dir: number, key: string, config: JsonObject, choice
     stdin.end(utf8(dumps(prepared.config, "spaced")), () => resolve());
   });
   child.unref();
-  return { child, written, exited: () => exited };
+  return { child, written, exited: () => exited, failure: () => failure };
 }
 
 export function logTail(dir: number, key: string): string {
@@ -114,6 +119,8 @@ export async function awaitDaemon<T>(dir: number, key: string, spawned: Spawned,
     if (spawned.exited()) {
       const late = await connect();
       if (late !== null) return late;
+      const failed = spawned.failure?.() ?? null;
+      if (failed !== null) throw new DaemonDidNotStart(`the ardia browse daemon couldn't be started: ${(failed as NodeJS.ErrnoException).code ?? failed.name}: ${failed.message}`);
       if (!lockHeld(`${key}.lock`, dir)) throw new DaemonDidNotStart(`the ardia browse daemon exited before it listened: ${logTail(dir, key) || "no output"}`);
     }
     await new Promise((resolve) => setTimeout(resolve, pollDelay(performance.now() - started)));

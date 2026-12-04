@@ -185,9 +185,11 @@ export function rootOf(endpoint: Endpoint): string {
   return dataRoot(endpoint.dataDir);
 }
 
-function wsKey(url: string): string {
+export function wsKey(url: string): string {
   const parts = splitUrl(url);
-  return `ws:${parts.scheme}://${parts.netloc}${parts.path}`;
+  const host = parts.netloc.slice(parts.netloc.lastIndexOf("@") + 1);
+  const whole = createHash("sha256").update(`${parts.scheme}://${parts.netloc}${parts.path}${parts.query ? `?${parts.query}` : ""}`, "utf8").digest("hex").slice(0, 32);
+  return `ws:${parts.scheme}://${host}${parts.path}#${whole}`;
 }
 
 export function endpointKey(endpoint: Endpoint, root: string, environment: NodeJS.ProcessEnv = process.env): string {

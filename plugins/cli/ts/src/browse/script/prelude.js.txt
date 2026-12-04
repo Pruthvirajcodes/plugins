@@ -147,7 +147,7 @@
     const id = nextId++;
     const targetKey = typeof payload.target === "string" && payload.target ? payload.target : null;
     let bumped = false;
-    if (op === "evaluate" || op === "$eval" || op === "$$eval" || op === "sleep") {
+    if (op === "evaluate" || op === "$eval" || op === "$$eval" || op === "sleep" || op === "fillForm") {
       bumpReceipt(targetKey, id);
       bumped = true;
     } else if (op === "call" && Array.isArray(payload.argv) && payload.argv.length > 0) {
@@ -162,7 +162,7 @@
     }
     syncState(false);
     return new Promise((resolve, reject) => {
-      waiting.set(id, { resolve, reject, origin, argv: payload.argv || (op === "sleep" ? null : ["eval"]), bound: targetKey, bumped });
+      waiting.set(id, { resolve, reject, origin, argv: payload.argv || (op === "sleep" ? null : op === "fillForm" ? ["fill"] : ["eval"]), bound: targetKey, bumped });
       let body;
       try {
         body = JSON.stringify({ id, op, line, ...payload });
@@ -210,6 +210,10 @@
   const browse = (...argv) => request("call", { argv: argv.flat().map(String) });
   const text = (answer) => answer.text;
   const data = (key) => (answer) => (answer.data || {})[key];
+  const unpackBox = (answer) => {
+    const d = answer && plainObject(answer.data) ? answer.data : null;
+    return !d ? null : plainObject(d.box) ? d.box : typeof d.width === "number" ? d : null;
+  };
   const flags = (options, table) => {
     const out = [];
     for (const [key, flag] of Object.entries(table)) {
@@ -747,7 +751,14 @@
       fillForm: async (entries) => {
         const pairs = Array.isArray(entries) ? entries : Object.entries(entries || {});
         bumpReceipt(target);
-        for (const [sel, val] of pairs) await pCall(["fill", selStr(sel, "page.fillForm()"), String(val)], undefined);
+        if (pairs.length === 0) return 0;
+        if (pairs.length === 1) {
+          const [sel, val] = pairs[0];
+          await pCall(["fill", selStr(sel, "page.fillForm()"), String(val)], undefined);
+          return 1;
+        }
+        const flat = pairs.map(([sel, val]) => [selStr(sel, "page.fillForm()"), String(val)]);
+        await request("fillForm", bind({ entries: flat })).then(track);
         return pairs.length;
       },
       click: (selector, options) => runAct(["click", selStr(selector, "page.click()"), ...flags(options, { newTab: "--new-tab", button: "--button", within: "--within" }), ...positionFlag(options)], options),
@@ -769,21 +780,51 @@
         if (items.length > 0 && plainObject(items[items.length - 1]) && !("label" in items[items.length - 1]) && !("value" in items[items.length - 1]) && !("index" in items[items.length - 1])) {
           options = items.pop();
         }
+        const flatItems = items.flat();
+        const indexSlots = [];
+        for (let pos = 0; pos < flatItems.length; pos++) {
+          const item = flatItems[pos];
+          if (plainObject(item) && item.index !== undefined && item.index !== null) {
+            const idx = Number(item.index);
+            if (!Number.isInteger(idx) || idx < 0) throw new RangeError(`selectOption({ index }) requires a non-negative integer, got ${item.index}`);
+            indexSlots.push([pos, idx]);
+          }
+        }
+        const resolvedIndices = new Map();
+        if (indexSlots.length === 1) {
+          const [pos, idx] = indexSlots[0];
+          const picked = await pApi.$eval(sel, (el, i) => {
+            if (!el || !el.options || i < 0 || i >= el.options.length) return null;
+            const opt = el.options[i];
+            return opt.value !== "" ? opt.value : opt.textContent.trim();
+          }, idx);
+          if (picked === null || picked === undefined) throw new RangeError(`Option index ${idx} out of range for ${sel}`);
+          resolvedIndices.set(pos, String(picked));
+        } else if (indexSlots.length > 1) {
+          const wanted = indexSlots.map(([, idx]) => idx);
+          const picked = await pApi.$eval(sel, (el, indices) => {
+            if (!el || !el.options) return indices.map(() => null);
+            return indices.map((i) => {
+              if (i < 0 || i >= el.options.length) return null;
+              const opt = el.options[i];
+              return opt.value !== "" ? opt.value : opt.textContent.trim();
+            });
+          }, wanted);
+          for (let j = 0; j < indexSlots.length; j++) {
+            const [pos, idx] = indexSlots[j];
+            const val = Array.isArray(picked) ? picked[j] : null;
+            if (val === null || val === undefined) throw new RangeError(`Option index ${idx} out of range for ${sel}`);
+            resolvedIndices.set(pos, String(val));
+          }
+        }
         const values = [];
-        for (const item of items.flat()) {
+        for (let pos = 0; pos < flatItems.length; pos++) {
+          if (resolvedIndices.has(pos)) {
+            values.push(resolvedIndices.get(pos));
+            continue;
+          }
+          const item = flatItems[pos];
           if (plainObject(item)) {
-            if (item.index !== undefined && item.index !== null) {
-              const idx = Number(item.index);
-              if (!Number.isInteger(idx) || idx < 0) throw new RangeError(`selectOption({ index }) requires a non-negative integer, got ${item.index}`);
-              const picked = await pApi.$eval(sel, (el, i) => {
-                if (!el || !el.options || i < 0 || i >= el.options.length) return null;
-                const opt = el.options[i];
-                return opt.value !== "" ? opt.value : opt.textContent.trim();
-              }, idx);
-              if (picked === null) throw new RangeError(`Option index ${idx} out of range for ${sel}`);
-              values.push(String(picked));
-              continue;
-            }
             if (item.label !== undefined && item.label !== null) {
               values.push(String(item.label));
               continue;
@@ -846,12 +887,12 @@
       attr: (selector, name) => pBrowse("get", "attr", selStr(selector, "page.attr()"), name).then(data("value")),
       count: (selector) => pBrowse("get", "count", selStr(selector, "page.count()")).then(data("count")),
       visible: (selector) => pBrowse("is", "visible", selStr(selector, "page.visible()")).then(data("visible")),
-      box: (selector) => pBrowse("get", "box", selStr(selector, "page.box()")).then(data("box")),
-      boundingBox: (selector) => pBrowse("get", "box", selStr(selector, "page.boundingBox()")).then(data("box")),
+      box: (selector) => pBrowse("get", "box", selStr(selector, "page.box()")).then(unpackBox),
+      boundingBox: (selector) => pBrowse("get", "box", selStr(selector, "page.boundingBox()")).then(unpackBox),
       url: urlValue,
       title: () => pBrowse("get", "title").then(data("title")),
       snapshot: (options) => pBrowse("snapshot", ...(typeof options === "string" || Array.isArray(options) ? words(options)
-        : flags(options, { interactive: "-i", compact: "-c", depth: "-d", selector: "-s", urls: "-u", diff: "--diff", all: "--all" }))).then(text),
+        : flags(options, { interactive: "-i", compact: "-c", depth: "-d", selector: "-s", urls: "-u", diff: "--diff", all: "--all", cached: "--cached" }))).then(text),
       links: (pattern) => pBrowse("read", "--links", pattern == null ? "" : String(pattern), "--list").then(data("links"),
         (error) => { if (error.code === "no_links") return []; throw error; }),
       wait: pWait,
@@ -874,8 +915,25 @@
       goBack: () => pBrowse("back").then(data("url")),
       goForward: () => pBrowse("forward").then(data("url")),
       waitForSelector: (selector, options) => pBrowse("wait", selStr(selector, "page.waitForSelector()"), ...flags(options, { state: "--state", timeout: "--timeout" })).then(text),
+      waitForText: (selector, expected, options) => {
+        const sel = selStr(selector, "page.waitForText()");
+        const opts = plainObject(options) ? options : {};
+        const selArgs = sel.startsWith("-") ? ["--", sel] : [sel];
+        if (expected instanceof RegExp) {
+          return pBrowse("wait", `--regex=${expected.source}`, `--flags=${expected.flags}`, ...flags(opts, { timeout: "--timeout" }), ...selArgs).then(text);
+        }
+        if (typeof expected === "string") {
+          return pBrowse("wait", `--text=${expected}`, ...(opts.exact === true ? ["--exact"] : []), ...flags(opts, { timeout: "--timeout" }), ...selArgs).then(text);
+        }
+        throw new TypeError("waitForText() takes a string or RegExp");
+      },
       waitForURL: (url, options) => pBrowse("wait", "--url", String(url), ...flags(options, { timeout: "--timeout" })).then(text),
       waitForLoadState: (state, options) => pBrowse("wait", "--load", String(state || "load"), ...flags(options, { timeout: "--timeout" })).then(text),
+      allTexts: (selector) => makeLocator(selStr(selector, "page.allTexts()")).allTexts(),
+      allAttrs: (selector, name) => makeLocator(selStr(selector, "page.allAttrs()")).allAttrs(name),
+      allAttributes: (selector, name) => makeLocator(selStr(selector, "page.allAttributes()")).allAttrs(name),
+      allValues: (selector) => makeLocator(selStr(selector, "page.allValues()")).allValues(),
+      allBoxes: (selector) => makeLocator(selStr(selector, "page.allBoxes()")).allBoxes(),
     };
     const makeLocator = (selector) => {
       const loc = {
@@ -923,6 +981,7 @@
         evaluateAll: (fn, ...args) => pApi.$$eval(selector, fn, ...args),
         screenshot: (options) => pApi.screenshot({ ...(typeof options === "string" ? { out: options } : plainObject(options) ? options : {}), selector }),
         waitFor: (options) => pApi.waitForSelector(selector, { state: (options && options.state) || undefined, timeout: (options && options.timeout) || undefined }),
+        waitForText: (expected, options) => pApi.waitForText(selector, expected, options),
         nth: (index) => makeLocator(chained(selector, nthOf(index, "locator.nth()"))),
         first: () => makeLocator(chained(selector, "nth=0")),
         last: () => makeLocator(chained(selector, "nth=-1")),
@@ -949,11 +1008,45 @@
           for (let index = 0; index < total; index++) out.push(await pApi.innerText(chained(selector, `nth=${index}`)));
           return out;
         },
+        allAttrs: async (name) => {
+          if (typeof name !== "string" || !name) throw new TypeError("allAttrs() takes an attribute name");
+          const argTail = selector.startsWith("-") || name.startsWith("-") ? ["--", selector, name] : [selector, name];
+          try {
+            const answer = await pBrowse("get", "attrs", ...argTail);
+            if (answer && plainObject(answer.data) && Array.isArray(answer.data.attrs)) return answer.data.attrs;
+          } catch (e) {
+            if (e && e.code !== "usage" && e.code !== "unknown_command") throw e;
+          }
+          const total = Number(await pApi.count(selector)) || 0;
+          const out = [];
+          for (let index = 0; index < total; index++) out.push(await pApi.attr(chained(selector, `nth=${index}`), name));
+          return out;
+        },
+        allValues: async () => {
+          const argTail = selector.startsWith("-") ? ["--", selector] : [selector];
+          const answer = await pBrowse("get", "values", ...argTail);
+          if (answer && plainObject(answer.data) && Array.isArray(answer.data.values)) return answer.data.values;
+          return [];
+        },
+        allBoxes: async () => {
+          const argTail = selector.startsWith("-") ? ["--", selector] : [selector];
+          try {
+            const answer = await pBrowse("get", "boxes", ...argTail);
+            if (answer && plainObject(answer.data) && Array.isArray(answer.data.boxes)) return answer.data.boxes;
+          } catch (e) {
+            if (e && e.code !== "usage" && e.code !== "unknown_command") throw e;
+          }
+          const total = Number(await pApi.count(selector)) || 0;
+          const out = [];
+          for (let index = 0; index < total; index++) out.push(await pApi.box(chained(selector, `nth=${index}`)));
+          return out;
+        },
         toString: () => selector,
         toJSON: () => selector,
       };
       loc.allInnerTexts = loc.allTexts;
       loc.allTextContents = loc.allTexts;
+      loc.allAttributes = loc.allAttrs;
       Object.freeze(loc);
       locators.add(loc);
       return loc;
@@ -1144,9 +1237,160 @@
         options = typeof options === "string" ? { out: options } : plainObject(options) ? options : {};
         const region = Array.isArray(options.region) ? options.region.join(",") : plainObject(options.region) ? [options.region.x, options.region.y, options.region.width, options.region.height].join(",") : options.region;
         const given = { ...options, region, out: options.out ?? options.path, full: options.full ?? options.fullPage };
-        const answer = await pBrowse("screenshot", ...flags(given, { selector: "-s", full: "--full", out: "--out", annotate: "--annotate", marks: "--marks", region: "--region", scale: "--scale", withSnapshot: "--with-snapshot" }));
+        const answer = await pBrowse("screenshot", ...flags(given, { selector: "-s", full: "--full", out: "--out", annotate: "--annotate", marks: "--marks", region: "--region", scale: "--scale", withSnapshot: "--with-snapshot", format: "--screenshot-format", quality: "--screenshot-quality" }));
         if (options.inline === true) await display(answer.data);
         return answer.data;
+      },
+      runPlan: async (steps, options) => {
+        if (!Array.isArray(steps)) throw new TypeError("page.runPlan() takes an array of step objects");
+        options = plainObject(options) ? options : {};
+        const stopOnError = options.stopOnError !== false;
+        const planStart = Date.now();
+        const results = [];
+        let ok = true;
+        for (let idx = 0; idx < steps.length; idx += 1) {
+          const step = steps[idx];
+          if (!plainObject(step)) throw new TypeError(`page.runPlan(): step ${idx} must be an object`);
+          const action = String(step.action || step.op || "").trim();
+          const stepStart = Date.now();
+          let value;
+          try {
+            if (action === "click") value = await pApi.click(step.selector ?? step.target, step.options);
+            else if (action === "fill") value = await pApi.fill(step.selector ?? step.target, step.value ?? "", step.options);
+            else if (action === "fillForm") value = await pApi.fillForm(step.fields ?? step.entries, step.options);
+            else if (action === "select") value = await pApi.select(step.selector ?? step.target, step.value, ...(plainObject(step.options) ? [step.options] : []));
+            else if (action === "check") value = await pApi.check(step.selector ?? step.target, step.options);
+            else if (action === "uncheck") value = await pApi.uncheck(step.selector ?? step.target, step.options);
+            else if (action === "press") {
+              const targetSel = step.selector ?? step.target;
+              const pressOpts = plainObject(step.options) ? [step.options] : [];
+              value = targetSel !== undefined && targetSel !== null
+                ? await pApi.press(targetSel, step.key, ...pressOpts)
+                : await pApi.press(step.key, ...pressOpts);
+            }
+            else if (action === "hover") value = await pApi.hover(step.selector ?? step.target, ...(plainObject(step.options) ? [step.options] : []));
+            else if (action === "goto") value = await pApi.goto(step.url, step.options);
+            else if (action === "wait") value = await pApi.wait(step.target ?? step.selector ?? step.ms, step.options);
+            else if (action === "assertText") value = await assertText(step.text ?? step.expect, step.options);
+            else if (action === "snapshot") value = await pApi.snapshot(step.options ?? { interactive: true });
+            else if (action === "read") value = await pApi.read(step.options);
+            else if (action === "query") value = await pApi.query(step.selector, step.options);
+            else if (action === "evaluate") value = await pApi.evaluate(step.fn ?? step.expression, ...(Array.isArray(step.args) ? step.args : []));
+            else if (action === "sleep") value = await sleep(Number(step.ms) || 0);
+            else throw new TypeError(`page.runPlan(): unknown step action "${action}"`);
+            if (step.expect !== undefined && action !== "assertText") {
+              await assertText(step.expect, plainObject(step.expectOptions) ? step.expectOptions : undefined);
+            }
+            results.push({ index: idx, action, ok: true, ms: Date.now() - stepStart, ...(value !== undefined ? { value } : {}) });
+          } catch (error) {
+            const message = error && typeof error === "object" && "message" in error ? String(error.message) : String(error);
+            results.push({ index: idx, action, ok: false, ms: Date.now() - stepStart, error: message });
+            if (!step.optional) {
+              ok = false;
+              if (stopOnError) break;
+            }
+          }
+        }
+        return { ok, completed: results.filter((r) => r.ok).length, total: steps.length, ms: Date.now() - planStart, steps: results };
+      },
+      paginateAll: async (options) => {
+        options = plainObject(options) ? options : {};
+        if (options.maxPages !== undefined) {
+          const parsedMax = Number(options.maxPages);
+          if (!Number.isFinite(parsedMax) || parsedMax < 1) throw new TypeError("page.paginateAll(): maxPages must be at least 1");
+        }
+        const maxPages = Math.max(1, Math.min(100, Math.trunc(options.maxPages === undefined ? 10 : Number(options.maxPages))));
+        const waitMs = Math.max(0, Math.min(30_000, Number(options.waitMs) || 0));
+        const changeTimeoutMs = Math.max(0, Math.min(30_000, options.changeTimeoutMs === undefined ? 2000 : Number(options.changeTimeoutMs) || 0));
+        const extract = options.extract;
+        const nextSpec = options.next;
+        if (!extract) throw new TypeError("page.paginateAll() requires an extract selector, { selector, fields }, or function");
+        if (!nextSpec) throw new TypeError("page.paginateAll() requires a next selector or { role, name }");
+        const dedupeBy = options.dedupeBy;
+        const seen = new Set();
+        const items = [];
+        let pages = 0;
+        let lastSig = null;
+        let lastHadRows = false;
+        let stoppedBecause = "max_pages";
+        const readRows = async () => {
+          if (typeof extract === "function") return await extract(proxy, pages);
+          if (typeof extract === "string") return await pApi.query(extract);
+          if (plainObject(extract)) return await pApi.query(extract.selector, extract);
+          throw new TypeError("page.paginateAll(): extract must be a selector, { selector, fields }, or function");
+        };
+        const locateNext = () => {
+          if (typeof nextSpec === "string") return makeLocator(nextSpec);
+          if (plainObject(nextSpec) && nextSpec.role) return getBy.role(nextSpec.role, nextSpec);
+          if (plainObject(nextSpec) && nextSpec.text) return getBy.text(nextSpec.text, nextSpec);
+          throw new TypeError("page.paginateAll(): next must be a selector, { role, name }, or { text }");
+        };
+        for (let p = 0; p < maxPages; p += 1) {
+          if (options.waitForSelector) await pApi.wait(options.waitForSelector);
+          let rows = await readRows();
+          let list = Array.isArray(rows) ? rows : rows == null ? [] : [rows];
+          let sig = JSON.stringify(list);
+          const transientEmpty = lastSig !== null && list.length === 0 && lastHadRows;
+          if (lastSig !== null && (sig === lastSig || transientEmpty) && changeTimeoutMs > 0) {
+            const deadline = Date.now() + changeTimeoutMs;
+            let delay = 50;
+            while (Date.now() < deadline) {
+              await sleep(Math.min(delay, Math.max(10, deadline - Date.now())));
+              delay = Math.min(delay * 2, 200);
+              rows = await readRows();
+              list = Array.isArray(rows) ? rows : rows == null ? [] : [rows];
+              sig = JSON.stringify(list);
+              if (sig !== lastSig && (list.length > 0 || !lastHadRows)) break;
+            }
+          }
+          if (lastSig !== null && sig === lastSig) {
+            stoppedBecause = "unchanged";
+            break;
+          }
+          lastSig = sig;
+          lastHadRows = list.length > 0;
+          pages += 1;
+          for (const row of list) {
+            if (dedupeBy) {
+              let hasKey = true;
+              let rawKey;
+              if (typeof dedupeBy === "function") {
+                rawKey = dedupeBy(row);
+                hasKey = rawKey !== undefined;
+              } else if (row && typeof row === "object" && Object.prototype.hasOwnProperty.call(row, dedupeBy) && row[dedupeBy] !== undefined) {
+                rawKey = row[dedupeBy];
+              } else {
+                hasKey = false;
+              }
+              if (hasKey) {
+                const key = `${typeof rawKey}:${String(rawKey)}`;
+                if (seen.has(key)) continue;
+                seen.add(key);
+              }
+            }
+            items.push(row);
+          }
+          if (p + 1 >= maxPages) break;
+          const nextLoc = locateNext();
+          const count = await nextLoc.count();
+          if (count === 0) {
+            stoppedBecause = "no_next";
+            break;
+          }
+          const visible = await nextLoc.first().isVisible();
+          if (!visible) {
+            stoppedBecause = "next_hidden";
+            break;
+          }
+          const enabled = await nextLoc.first().isEnabled();
+          if (!enabled) {
+            stoppedBecause = "next_disabled";
+            break;
+          }
+          await nextLoc.first().click();
+          if (waitMs > 0) await sleep(waitMs);
+        }
+        return { pages, items, count: items.length, stoppedBecause };
       },
     });
     if (tracker) {

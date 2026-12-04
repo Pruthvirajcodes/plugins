@@ -1,4 +1,6 @@
+import { Cancelled } from "../cdp/cancel.ts";
 import { noteShown, remember } from "../changes/views.ts";
+import { BrowseError, CdpError, ConnectionLost } from "../daemon-errors.ts";
 import type { Page } from "../state/page.ts";
 import { quiet } from "../state/page.ts";
 import type { Ref } from "../state/refs.ts";
@@ -16,7 +18,7 @@ import { type Node, walk } from "./tree.ts";
 export const MAX_CLUES = 24;
 
 export type TakeOptions = { interactive?: boolean; compact?: boolean; depth?: number | null; selector?: string | null; urls?: boolean; cursor?: boolean };
-export type ShootOptions = TakeOptions & { modal?: boolean; visible?: boolean; tidy?: boolean; lean?: boolean };
+export type ShootOptions = TakeOptions & { modal?: boolean; visible?: boolean; tidy?: boolean; lean?: boolean; cached?: boolean };
 export type Line = { text: string; level: number; ref: string | null; node: Node | null; tier: Tier };
 export type Shot = {
   nodes: Node[];
@@ -43,17 +45,33 @@ export async function take(state: State, page: Page, options: TakeOptions = {}):
 }
 
 async function linkAll(page: Page, nodes: readonly Node[]): Promise<void> {
-  const frames = [...new Set([...walk(nodes)].map((node) => node.frame as string))];
-  for (const used of frames) await linkUrls(page, [...walk(nodes)].filter((node) => node.frame === used), used);
+  const byFrame = new Map<string, Node[]>();
+  for (const node of walk(nodes)) {
+    const used = node.frame as string;
+    let list = byFrame.get(used);
+    if (list === undefined) {
+      list = [];
+      byFrame.set(used, list);
+    }
+    list.push(node);
+  }
+  await settledAll([...byFrame].map(([used, list]) => linkUrls(page, list, used)));
+}
+
+const CLUES_BATCH = `(...els) => { const one = ${CLUE_OF}; return els.map((el) => { try { return one(el); } catch { return {}; } }); }`;
+
+function parseClue(raw: unknown): Clue {
+  if (raw === null || typeof raw !== "object") return {};
+  const found = record(raw);
+  const text = (value: unknown) => (typeof value === "string" ? value : null);
+  return { testid: text(found["testid"]), icon: text(found["icon"]), alt: text(found["alt"]) };
 }
 
 async function clueOf(page: Page, node: Node): Promise<Clue> {
   try {
     const element = await page.resolveBackend(node.backend as number, node.frame as string, "control");
     if (element === null) return {};
-    const found = record(await page.call(CLUE_OF, [element], { frame: node.frame, read: true }));
-    const text = (value: unknown) => (typeof value === "string" ? value : null);
-    return { testid: text(found["testid"]), icon: text(found["icon"]), alt: text(found["alt"]) };
+    return parseClue(await page.call(CLUE_OF, [element], { frame: node.frame, read: true }));
   } catch (error) {
     if (quiet(error)) return {};
     throw error;
@@ -67,7 +85,49 @@ export async function disambiguators(page: Page, shown: readonly Node[], interac
   const near = labelsForRepeats(shown, interactiveRows(shown));
   const wanted = ambiguous.filter(({ node, nameless }) => node.backend !== null && (nameless || !near.has(node))).slice(0, MAX_CLUES);
   const clues = new Map<Node, Clue>();
-  await settledAll(wanted.map(async ({ node }) => clues.set(node, await clueOf(page, node))));
+  const byFrame = new Map<string, Node[]>();
+  for (const { node } of wanted) {
+    const frame = node.frame as string;
+    let list = byFrame.get(frame);
+    if (list === undefined) {
+      list = [];
+      byFrame.set(frame, list);
+    }
+    list.push(node);
+  }
+  await settledAll(
+    [...byFrame].map(async ([frame, list]) => {
+      if (list.length === 1) {
+        const node = list[0]!;
+        clues.set(node, await clueOf(page, node));
+        return;
+      }
+      const resolved = new Array<{ node: Node; element: NonNullable<Awaited<ReturnType<Page["resolveBackend"]>>> } | null>(list.length).fill(null);
+      await settledAll(
+        list.map(async (node, index) => {
+          try {
+            const element = await page.resolveBackend(node.backend as number, frame, "control");
+            if (element !== null) resolved[index] = { node, element };
+          } catch (error) {
+            if (!quiet(error)) throw error;
+          }
+        }),
+      );
+      const present = resolved.filter((item): item is NonNullable<typeof item> => item !== null);
+      if (present.length === 0) return;
+      try {
+        const found = await page.call(CLUES_BATCH, present.map((item) => item.element), { frame, read: true });
+        if (Array.isArray(found)) {
+          present.forEach((item, index) => clues.set(item.node, parseClue(found[index])));
+          return;
+        }
+      } catch (error) {
+        if (error instanceof ConnectionLost || error instanceof Cancelled) throw error;
+        if ((error instanceof BrowseError && error.code === "timeout") || (error instanceof CdpError && /timed out|timeout|busy/iu.test(error.cdpMessage))) return;
+      }
+      await settledAll(present.map(async (item) => clues.set(item.node, await clueOf(page, item.node))));
+    }),
+  );
   for (const { node, nameless } of ambiguous) {
     const note = noteOf(clues.get(node) ?? {}, nameless, near.get(node) ?? null);
     if (note === null) continue;
@@ -78,8 +138,8 @@ export async function disambiguators(page: Page, shown: readonly Node[], interac
 }
 
 export async function shoot(state: State, page: Page, options: ShootOptions = {}): Promise<Shot> {
-  const { interactive = false, compact = false, depth = null, selector = null, urls = false, cursor = true, modal = false, visible = false, tidy = false, lean = false } = options;
-  const nodes = await collect(state, page, selector, cursor, { modal: modal && !selector, visible });
+  const { interactive = false, compact = false, depth = null, selector = null, urls = false, cursor = true, modal = false, visible = false, tidy = false, lean = false, cached = false } = options;
+  const nodes = await collect(state, page, selector, cursor, { modal: modal && !selector, visible, cached });
   if (urls) await linkAll(page, nodes);
   const info = collectedInfo.get(nodes) ?? null;
   const trimmed: Trimmed = { lines: 0 };

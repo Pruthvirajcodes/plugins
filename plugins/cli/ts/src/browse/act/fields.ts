@@ -2,7 +2,7 @@ import { formatG } from "../../pylib/format.ts";
 import { joinedWords, pyLen, reprText } from "../../pylib/str.ts";
 import { casefold } from "../../pylib/unicode.ts";
 import { sleep } from "../cdp/cancel.ts";
-import { BrowseError, CdpError, ConnectionLost } from "../daemon-errors.ts";
+import { BrowseError, CdpError, ConnectionLost, OutcomeUnknown } from "../daemon-errors.ts";
 import { FORMATS, normalize, SET_DIRECTLY, SET_VALUE } from "../fields.ts";
 import { inputOf } from "../input/input.ts";
 import {
@@ -14,7 +14,9 @@ import {
   ACTIONS_CELL_OF,
   ACTIONS_CELL_REVEAL,
   ACTIONS_CELL_START,
+  ACTIONS_FOCUSED_FIELD,
   ACTIONS_HOLDS_TEXT,
+  ACTIONS_INPUT_WATCH,
   ACTIONS_REPLACEMENT,
   ACTIONS_SETTLED_FRAMES,
 } from "../js/index.ts";
@@ -22,11 +24,11 @@ import { add, flag } from "../metrics.ts";
 import { Element, type Page } from "../state/page.ts";
 import { nativeText } from "../state/tabtools.ts";
 import { monotonic } from "../state/wait.ts";
-import { asRecord, expectInput, poll, POLL, pollTimes, textInserted } from "./common.ts";
+import { asRecord, type Counts, expectInput, poll, POLL, pollTimes, type Postcondition, textInserted } from "./common.ts";
 import { checkedFrom, CHECK_STATE, HOLDS_FOCUS, matchOptions, OPTION_ROWS, type OptionRow, OVERLAY_INPUT, splitFinal } from "./choices.ts";
-import { heldPastTyped, latchSecret, type Readback, readField, secretField, settleReadback } from "./readback.ts";
+import { heldPastTyped, latchSecret, type Readback, readField, SECRET_PROBE, secretField, settleReadback } from "./readback.ts";
 import { click, scrollIntoView, targetPoint, waitEnabled } from "./pointer.ts";
-import { masked } from "../state/secrets.ts";
+import { isSecret, markSecret, masked } from "../state/secrets.ts";
 
 export const SUGGESTION_TIMEOUT = 4.0;
 export const SUGGESTION_HINT_WAIT = 1.2;
@@ -47,8 +49,13 @@ const NOT_EDITABLE_FACTS = `(el) => ({ role: (el.getAttribute("role") || el.tagN
 export type Item = { text: string; exact?: string[]; pieces?: string[] };
 export type Guard = (() => Promise<void>) | null;
 export type Stored = string | Record<string, unknown> | null;
+export type TargetGuard = { assert: (facts: Record<string, unknown>) => void; followsOverlay: boolean };
 
-export const FIELD_FACTS = "(el) => Object.assign(ardiaBrowse.info(el), { kind: ardiaBrowse.comboKind(el), shown: document.visibilityState !== 'hidden' })";
+export const FIELD_FACTS =
+  "(el) => Object.assign(ardiaBrowse.info(el), { kind: ardiaBrowse.comboKind(el), shown: document.visibilityState !== 'hidden', filter: ardiaBrowse.filterField(el), ident: { id: el.getAttribute('id') || '', name: el.getAttribute('name') || '', placeholder: el.getAttribute('placeholder') || '', ariaLabel: el.getAttribute('aria-label') || '', title: el.getAttribute('title') || '' } })";
+
+export const FIELD_FACTS_WITH_IDENT =
+  "(el) => { const root = el.getRootNode && el.getRootNode(); const scope = root && typeof root.querySelectorAll === 'function' ? root : document; const roots = globalThis.__ardiaRootIds || (globalThis.__ardiaRootIds = new WeakMap()); let rootId = scope === document ? 'doc' : roots.get(scope); if (!rootId) { rootId = 'r' + (globalThis.__ardiaRootSeq = (globalThis.__ardiaRootSeq || 0) + 1); roots.set(scope, rootId); } const id = el.getAttribute('id') || ''; const name = el.getAttribute('name') || ''; const countAttr = (attr, val) => { if (!val) return 0; let n = 0; const nodes = scope.querySelectorAll('[' + attr + ']'); for (let i = 0; i < nodes.length; i += 1) { if (nodes[i].getAttribute(attr) === val) { n += 1; if (n > 1) break; } } return n; }; return Object.assign(ardiaBrowse.info(el), { kind: ardiaBrowse.comboKind(el), shown: document.visibilityState !== 'hidden', filter: ardiaBrowse.filterField(el), ident: { id, name, placeholder: el.getAttribute('placeholder') || '', ariaLabel: el.getAttribute('aria-label') || '', title: el.getAttribute('title') || '', uniqueId: countAttr('id', id) === 1, uniqueName: countAttr('name', name) === 1, rootId } }); }";
 
 export async function fieldFacts(page: Page, element: Element): Promise<Record<string, unknown>> {
   const facts = asRecord(await page.call(FIELD_FACTS, [element], { frame: element.frame, read: true }));
@@ -56,8 +63,21 @@ export async function fieldFacts(page: Page, element: Element): Promise<Record<s
   return facts;
 }
 
+export async function fieldFactsWithIdent(page: Page, element: Element): Promise<Record<string, unknown>> {
+  const facts = asRecord(await page.call(FIELD_FACTS_WITH_IDENT, [element], { frame: element.frame, read: true }));
+  if (facts["shown"]) page.shownAt = monotonic();
+  return facts;
+}
+
 async function info(page: Page, element: Element): Promise<Record<string, unknown>> {
   return asRecord(await page.call("(el) => ardiaBrowse.info(el)", [element], { frame: element.frame }));
+}
+
+async function followedFacts(page: Page, element: Element, target: TargetGuard | null): Promise<Record<string, unknown>> {
+  if (target === null || target.followsOverlay) return info(page, element);
+  const facts = await fieldFactsWithIdent(page, element);
+  target.assert(facts);
+  return facts;
 }
 
 export async function focusField(page: Page, element: Element, facts: Record<string, unknown>, humanize: boolean, tolerateDetach = false): Promise<void> {
@@ -192,7 +212,64 @@ export async function trimAutofillSuffix(page: Page, element: Element, expected:
   return "trimmed";
 }
 
-export async function fill(page: Page, given: Element, text: string, humanize: boolean, guard: Guard = null, known: Record<string, unknown> | null = null): Promise<Filled> {
+async function readBackAfterFill(page: Page, element: Element, text: string, facts: Record<string, unknown>, secret: boolean): Promise<Readback> {
+  let read = await readField(page, element, secret);
+  if (!secret && facts["kind"] !== "typeahead" && heldPastTyped(read, text) && (await trimAutofillSuffix(page, element, text)) !== "skipped") {
+    read = await readField(page, element, secret);
+  }
+  return settleReadback(read, text);
+}
+
+async function fillStandard(
+  page: Page,
+  given: Element,
+  text: string,
+  humanize: boolean,
+  guard: Guard,
+  initialFacts: Record<string, unknown>,
+  initialRetargeted: boolean,
+  initialSecret: boolean,
+  target: TargetGuard | null = null,
+): Promise<Filled> {
+  let element = given;
+  let facts = initialFacts;
+  let secret = initialSecret;
+  const loader = page.loader(element.frame);
+  await focusField(page, element, facts, humanize, true);
+  let replaced: boolean;
+  [element, replaced] = await settleFocus(page, element, loader);
+  if (replaced && secret) markSecret(page.state, page, element.frame, loader, element.backendId);
+  if (replaced && target !== null) {
+    facts = await fieldFactsWithIdent(page, element);
+    secret ||= secretField(facts);
+    target.assert(facts);
+  }
+  const followed = await overlayInput(page, element);
+  if (followed !== null) {
+    flag("fill_followed_focus", true);
+    element = followed;
+    replaced = true;
+    facts = await followedFacts(page, element, target);
+    secret ||= secretField(facts);
+  }
+  const retargeted = initialRetargeted || replaced;
+  secret = await latchSecret(page, element, secret);
+  await clearField(page, element, humanize);
+  if (text && insertsAtOnce(facts, humanize, guard)) await insertThenFinalKey(page, element, text);
+  else if (text) await typeInto(page, element, text, humanize, guard);
+  return [retargeted, null, text ? await readBackAfterFill(page, element, text, facts, secret) : null];
+}
+
+export async function fill(
+  page: Page,
+  given: Element,
+  text: string,
+  humanize: boolean,
+  guard: Guard = null,
+  known: Record<string, unknown> | null = null,
+  initialSecret = false,
+  target: TargetGuard | null = null,
+): Promise<Filled> {
   let element = given;
   let facts = known ?? (await info(page, element));
   if (facts["disabled"]) {
@@ -201,7 +278,7 @@ export async function fill(page: Page, given: Element, text: string, humanize: b
   }
   if (facts["tag"] === "select" && guard === null) return [false, await pickOption(page, element, text), null];
   let retargeted = false;
-  let secret = secretField(facts);
+  let secret = initialSecret || secretField(facts) || isSecret(page.state, page, given.frame, page.loader(given.frame), given.backendId);
   if (!facts["editable"] || facts["disabled"]) {
     const cell = guard === null ? await cellOf(page, element) : null;
     if (cell !== null) return [false, await fillCell(page, element, cell, text, humanize), null];
@@ -210,34 +287,259 @@ export async function fill(page: Page, given: Element, text: string, humanize: b
     flag("fill_followed_focus", true);
     element = opened;
     retargeted = true;
-    facts = await info(page, element);
+    facts = await followedFacts(page, element, target);
     secret ||= secretField(facts);
   }
   if (facts["tag"] === "input" && SET_DIRECTLY.has(String(facts["type"]))) {
     const hidden = await latchSecret(page, element, secret);
     return [retargeted, await setValue(page, element, String(facts["type"]), text, hidden), null];
   }
-  const loader = page.loader(element.frame);
-  await focusField(page, element, facts, humanize, true);
-  let replaced: boolean;
-  [element, replaced] = await settleFocus(page, element, loader);
-  const followed = await overlayInput(page, element);
-  if (followed !== null) {
-    flag("fill_followed_focus", true);
-    element = followed;
-    replaced = true;
-    facts = await info(page, element);
-    secret ||= secretField(facts);
+  if (guard === null && plainBatchField(facts, humanize)) {
+    return fillPlainFast(page, element, text, facts, retargeted, secret, target);
   }
-  retargeted = retargeted || replaced;
-  secret = await latchSecret(page, element, secret);
-  await clearField(page, element, humanize);
-  if (text && insertsAtOnce(facts, humanize, guard)) await insertThenFinalKey(page, element, text);
-  else if (text) await typeInto(page, element, text, humanize, guard);
+  return fillStandard(page, element, text, humanize, guard, facts, retargeted, secret, target);
+}
+
+const BATCH_POST_FOCUS = `(el, initialText) => {
+  if (!el || !el.isConnected) return { connected: false };
+  let overlay = false;
+  try { overlay = Boolean((${OVERLAY_INPUT})(el)); } catch {}
+  if (overlay) return { connected: true, overlay: true };
+  let holdsFocus = false;
+  try { holdsFocus = Boolean((${HOLDS_FOCUS})(el)); } catch {}
+  let secret = false;
+  try { secret = Boolean((${SECRET_PROBE})(el)); } catch {}
+  const hasValue = Boolean(el.value);
+  const counts = (${ACTIONS_INPUT_WATCH})();
+  let textReady = false;
+  if (!hasValue && initialText) {
+    try { textReady = Boolean((${ACTIONS_FOCUSED_FIELD})(initialText, false)); } catch {}
+  }
+  return { connected: true, overlay: false, holdsFocus, secret, hasValue, counts, textReady };
+}`;
+
+const BATCH_AFTER_CLEAR = `(el, initialText) => {
+  const held = (${ACTIONS_HOLDS_TEXT})(el);
+  let holdsFocus = false;
+  try { holdsFocus = Boolean((${HOLDS_FOCUS})(el)); } catch {}
+  const counts = (${ACTIONS_INPUT_WATCH})();
+  let textReady = false;
+  if (!held.text && initialText) {
+    try { textReady = Boolean((${ACTIONS_FOCUSED_FIELD})(initialText, false)); } catch {}
+  }
+  return { held, holdsFocus, counts, textReady };
+}`;
+
+const BATCH_BEFORE_FINAL = `(el, lastText) => {
+  let holdsFocus = false;
+  try { holdsFocus = Boolean((${HOLDS_FOCUS})(el)); } catch {}
+  const counts = (${ACTIONS_INPUT_WATCH})();
+  let textReady = false;
+  if (holdsFocus && lastText) {
+    try { textReady = Boolean((${ACTIONS_FOCUSED_FIELD})(lastText, false)); } catch {}
+  }
+  return { holdsFocus, counts, textReady };
+}`;
+
+function primedTextInserted(page: Page, frame: string | null, text: string, ready: boolean): Postcondition {
+  return {
+    confirmedBy: "input_confirmed_by_text",
+    prepare: async () => {},
+    landed: async () => {
+      if (!ready) return false;
+      try {
+        return Boolean(await page.call(ACTIONS_FOCUSED_FIELD, [text, true], { frame, read: true }));
+      } catch (error) {
+        if (error instanceof BrowseError && !(error instanceof ConnectionLost)) return false;
+        throw error;
+      }
+    },
+  };
+}
+
+function throwMovedFocus(element: Element, typed: string): never {
+  flag("fill_focus_moved", true);
+  if (!typed) {
+    throw new BrowseError(
+      `Focus moved off ${element.label} before any text was sent, so nothing was typed (it would have landed in another field). ` +
+        "Snapshot to see where focus went, then fill it again",
+      { sent: 0 },
+      "focus_moved",
+    );
+  }
+  throw new BrowseError(
+    `Focus had moved off ${element.label} by the last keystroke, so that keystroke wasn't sent (it would have landed in another field). ` +
+      `The text before it was sent while ${element.label} held focus, but focus may have moved while it went in, so check what ` +
+      `${element.label} holds (get value) and where focus went (snapshot) before going on`,
+    { sent: Array.from(typed).length },
+    "focus_moved",
+  );
+}
+
+function plainBatchField(facts: Record<string, unknown>, humanize: boolean): boolean {
+  if (humanize || facts["disabled"] || !facts["editable"]) return false;
+  if (facts["tag"] === "textarea") return true;
+  return facts["tag"] === "input" && INSERTED_INPUT_TYPES.has(String(facts["type"] || "text"));
+}
+
+async function fillPlainFast(
+  page: Page,
+  given: Element,
+  text: string,
+  known: Record<string, unknown>,
+  retargeted: boolean,
+  initialSecret: boolean,
+  target: TargetGuard | null = null,
+): Promise<Filled> {
+  const loader = page.loader(given.frame);
+  await focusField(page, given, known, false, true);
+  const split = text ? splitFinal(text) : null;
+  const firstChunk = !text ? "" : split === null ? text : split[0] || split[1];
+  let probe: Record<string, unknown>;
+  try {
+    probe = asRecord(await page.call(BATCH_POST_FOCUS, [given, firstChunk], { frame: given.frame }));
+  } catch (error) {
+    if (error instanceof OutcomeUnknown || error instanceof ConnectionLost || !(error instanceof BrowseError)) throw error;
+    return fillStandard(page, given, text, false, null, known, retargeted, initialSecret, target);
+  }
+  if (!probe["connected"] || probe["overlay"]) {
+    let element = given;
+    let replaced = false;
+    let facts = known;
+    let secret = initialSecret || secretField(facts);
+    if (!probe["connected"]) [element, replaced] = await settleFocus(page, element, loader);
+    if (replaced && secret) markSecret(page.state, page, element.frame, loader, element.backendId);
+    if (replaced && target !== null) {
+      facts = await fieldFactsWithIdent(page, element);
+      secret ||= secretField(facts);
+      target.assert(facts);
+    }
+    const followed = await overlayInput(page, element);
+    if (followed !== null) {
+      flag("fill_followed_focus", true);
+      element = followed;
+      replaced = true;
+      facts = await followedFacts(page, element, target);
+      secret ||= secretField(facts);
+    }
+    secret = await latchSecret(page, element, secret);
+    await clearField(page, element, false);
+    if (text && insertsAtOnce(facts, false, null)) await insertThenFinalKey(page, element, text);
+    else if (text) await typeInto(page, element, text, false, null);
+    return [retargeted || replaced, null, text ? await readBackAfterFill(page, element, text, facts, secret) : null];
+  }
+  const secret = initialSecret || secretField(known) || probe["secret"] === true || isSecret(page.state, page, given.frame, loader, given.backendId);
+  if (secret) markSecret(page.state, page, given.frame, loader, given.backendId);
+  const needsFocus = Boolean(probe["hasValue"]) || Boolean(text);
+  if (needsFocus && probe["holdsFocus"] !== true) throwMovedFocus(given, "");
+  let primed = asRecord(probe["counts"]) as Counts;
+  let textReady = probe["textReady"] === true;
+  const input = inputOf(page);
+  const frame = given.frame || page.mainFrame;
+  if (probe["hasValue"]) {
+    await expectInput(
+      page,
+      given.frame,
+      () =>
+        input.gesture("clear", async () => {
+          await refuseMovedFocus(page, given, "");
+          await input.pressCombo("Meta+a", false, false, false, false);
+        }),
+      { keydown: 2 },
+      "Select all",
+      given,
+      primed,
+    );
+    await expectInput(
+      page,
+      given.frame,
+      () =>
+        input.gesture("clear", async () => {
+          await refuseMovedFocus(page, given, "");
+          await input.pressCombo("Backspace", false, false, false, false);
+        }),
+      { keydown: 1 },
+      "Backspace",
+      given,
+    );
+    const afterClear = asRecord(await page.call(BATCH_AFTER_CLEAR, [given, firstChunk], { frame: given.frame }));
+    const held = asRecord(afterClear["held"]);
+    if (held["text"]) throw new BrowseError(`Couldn't clear ${given.label}; it still holds text`);
+    if (held["chrome"]) flag("fill_cleared_beside_chrome", true);
+    if (text && afterClear["holdsFocus"] !== true) throwMovedFocus(given, "");
+    primed = asRecord(afterClear["counts"]) as Counts;
+    textReady = afterClear["textReady"] === true;
+  }
   if (!text) return [retargeted, null, null];
-  let read = await readField(page, element, secret);
-  if (!secret && facts["kind"] !== "typeahead" && heldPastTyped(read, text) && (await trimAutofillSuffix(page, element, text)) !== "skipped") read = await readField(page, element, secret);
-  return [retargeted, null, settleReadback(read, text)];
+  if (split === null) {
+    flag("fill_inserted_text", true);
+    await expectInput(
+      page,
+      given.frame,
+      () =>
+        input.gesture("fill", async () => {
+          await refuseMovedFocus(page, given, "");
+          return page.send("Input.insertText", { text }, { inputEvent: true });
+        }),
+      { "beforeinput|input": 1 },
+      "The text insert",
+      given,
+      primed,
+      primedTextInserted(page, frame, text, textReady),
+    );
+    return [retargeted, null, await readBackAfterFill(page, given, text, known, secret)];
+  }
+  const [head, last] = split;
+  const keyboard = input.keyboard();
+  if (head) {
+    flag("fill_inserted_text", true);
+    await expectInput(
+      page,
+      given.frame,
+      () =>
+        input.gesture("fill", async () => {
+          await refuseMovedFocus(page, given, "");
+          return page.send("Input.insertText", { text: head }, { inputEvent: true });
+        }),
+      { "beforeinput|input": 1 },
+      "The text insert",
+      given,
+      primed,
+      primedTextInserted(page, frame, head, textReady),
+    );
+    let beforeFinal: Record<string, unknown>;
+    try {
+      beforeFinal = asRecord(await page.call(BATCH_BEFORE_FINAL, [given, last], { frame: given.frame }));
+    } catch (error) {
+      if (error instanceof OutcomeUnknown || error instanceof ConnectionLost || !(error instanceof BrowseError)) throw error;
+      throw new BrowseError(`Couldn't watch this frame for input, so the last keystroke wasn't sent (${error.message})`, null, "input_unconfirmable");
+    }
+    if (beforeFinal["holdsFocus"] !== true) throwMovedFocus(given, head);
+    primed = asRecord(beforeFinal["counts"]) as Counts;
+    textReady = beforeFinal["textReady"] === true;
+  }
+  flag("fill_final_key", true);
+  await expectInput(
+    page,
+    given.frame,
+    () =>
+      input.gesture("fill", async () => {
+        await refuseMovedFocus(page, given, head);
+        await page.requireVisible();
+        await keyboard.typeText(last, false, false);
+      }),
+    { keydown: 1, keyup: 1 },
+    "The last keystroke",
+    given,
+    primed,
+    primedTextInserted(page, frame, last, textReady),
+  );
+  return [retargeted, null, await readBackAfterFill(page, given, text, known, secret)];
+}
+
+export async function fillBatchField(page: Page, given: Element, text: string, humanize: boolean, known: Record<string, unknown>, target: TargetGuard | null = null): Promise<boolean> {
+  const [retargeted] = await fill(page, given, text, humanize, null, known, false, target);
+  return retargeted;
 }
 
 export function insertsAtOnce(facts: Record<string, unknown>, humanize: boolean, guard: Guard): boolean {
@@ -376,22 +678,7 @@ export async function refuseMovedFocus(page: Page, element: Element, typed: stri
     held = false;
   }
   if (held === true) return;
-  flag("fill_focus_moved", true);
-  if (!typed) {
-    throw new BrowseError(
-      `Focus moved off ${element.label} before any text was sent, so nothing was typed (it would have landed in another field). ` +
-        "Snapshot to see where focus went, then fill it again",
-      { sent: 0 },
-      "focus_moved",
-    );
-  }
-  throw new BrowseError(
-    `Focus had moved off ${element.label} by the last keystroke, so that keystroke wasn't sent (it would have landed in another field). ` +
-      `The text before it was sent while ${element.label} held focus, but focus may have moved while it went in, so check what ` +
-      `${element.label} holds (get value) and where focus went (snapshot) before going on`,
-    { sent: Array.from(typed).length },
-    "focus_moved",
-  );
+  throwMovedFocus(element, typed);
 }
 
 export async function insertThenFinalKey(page: Page, element: Element, text: string): Promise<void> {
@@ -655,8 +942,18 @@ export async function settledSuggestions(page: Page, element: Element, timeout: 
       const [options, items] = await suggestionsNow(page, element);
       if (exactPick(value, items) !== null) return [options, items, false];
     }
-    if (monotonic() >= deadline) return [...(await suggestionsNow(page, element)), false];
-    await sleep(0.1);
+    const left = deadline - monotonic();
+    if (left <= 0) return [...(await suggestionsNow(page, element)), false];
+    let step = 0.1;
+    if (!watch.busy) {
+      const hasChange = watch.changed > 0 && watch.changed >= watch.since;
+      const refTime = hasChange ? watch.changed : value !== null ? Math.max(watch.changed, watch.since) : null;
+      if (refTime !== null && Number.isFinite(watch.now) && Number.isFinite(refTime)) {
+        const remaining = SUGGESTION_SETTLE - (watch.now - refTime) / 1000;
+        if (remaining > 0) step = Math.min(0.1, Math.max(remaining + 0.003, 0.015));
+      }
+    }
+    await sleep(Math.min(step, left));
   }
 }
 

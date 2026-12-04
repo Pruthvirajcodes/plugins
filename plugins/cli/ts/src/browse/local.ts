@@ -3,22 +3,18 @@ import { createHash } from "node:crypto";
 import { closeSync, openSync, readSync, realpathSync, writeSync } from "node:fs";
 import { isatty } from "node:tty";
 import { dumps, type Value } from "../json.ts";
-import { MAX_NOTE, refuseApproval, runRequest } from "../notes-files.ts";
-import { untrustedText } from "./untrusted.ts";
-import { parseArgs as parseNotes } from "../notes.ts";
-import { loads } from "../pyjson.ts";
+import { MAX_NOTE, parseArgs as parseNotes, refuseApproval } from "../notes.ts";
 import { pyStr } from "../pylib/plain.ts";
-import { add as addPlugin, find as findPlugin, pluginRunResult, registry, remove as removePlugin, runPlugin } from "./auth/providers.ts";
-import { listing, loadMeta, publicMeta, remove as removeProfile, save as saveProfile, totpCode } from "./auth/vault.ts";
 import { parse } from "./commands/parse.ts";
 import { Usage } from "./daemon-errors.ts";
 import { Result } from "./daemon/render.ts";
-import { runLocal as runFlowLocal, runsLocally as flowRunsLocally } from "./flows/flows.ts";
 import { browseDir, checkName, closeFd, listNames, lockHeld, readPrivateJson } from "./paths.ts";
-import { ALIASES as READ_ALIASES, flags as readFlags, MAX_STDIN, readLocal, readsStdin, runsLocally as readRunsLocally, singleFetch } from "./read/pages.ts";
-import { run as fetchRun } from "./read/fetch.ts";
+import { ALIASES as READ_ALIASES, flags as readFlags, MAX_STDIN, readsStdin, runsLocally as readRunsLocally, singleFetch } from "./read/args.ts";
+import { worktreeRoot } from "./session.ts";
+import { untrustedText } from "./untrusted.ts";
 
 export const LOCAL_AUTH = ["save", "list", "show", "delete", "totp"];
+export const LOCAL_FLOW = ["list", "show", "rm", "remove", "delete", "heal"];
 const MAX_SCRIPT_SOURCE = 256 * 1024;
 
 export type LiveSession = Record<string, Value> & { key: string; session: string };
@@ -131,20 +127,20 @@ export function readStdinNote(): string {
   return text;
 }
 
-const GIT = process.platform === "darwin" ? "/usr/bin/git" : "git";
-
 export function sessionId(args: string[], cwd: string): string {
   const [options] = parse(args, { "--scope": "value", "--prefix": "value" });
   const scope = (options["scope"] as string | undefined) || "cwd";
-  let base = cwd;
+  let real: string;
   if (scope === "worktree") {
-    const done = spawnSync(GIT, ["rev-parse", "--show-toplevel"], { cwd, encoding: "utf8", timeout: 10_000 });
-    base = (done.error === undefined && typeof done.stdout === "string" ? done.stdout.trim() : "") || cwd;
-  } else if (scope !== "cwd") throw new Usage("--scope takes cwd or worktree");
-  let real = base;
-  try {
-    real = realpathSync(base);
-  } catch {}
+    real = worktreeRoot(cwd);
+  } else if (scope === "cwd") {
+    real = cwd;
+    try {
+      real = realpathSync(cwd);
+    } catch {}
+  } else {
+    throw new Usage("--scope takes cwd or worktree");
+  }
   const digest = createHash("sha256").update(real, "utf8").digest("hex").slice(0, 8);
   return checkName("A session id", `${(options["prefix"] as string | undefined) || "s"}-${digest}`);
 }
@@ -166,8 +162,17 @@ export function liveSessions(root: string): LiveSession[] {
   }
 }
 
-function inlineCode(text: string): boolean {
-  return ![".js", ".mjs", ".ts"].some((suffix) => text.endsWith(suffix)) && [" ", ";", "(", "=", "\n"].some((mark) => text.includes(mark));
+const SCRIPT_SUFFIX = /\.(?:js|mjs|cjs|ts)$/u;
+const EXPR_MARKS = [" ", ";", "(", "=", "\n", "+", "*", "{", "[", "`", "'", '"'];
+const REGEX_LITERAL = /^\/[^/\n]+\/[dgimsuvy]*$/u;
+const NUMBER_DIV = /^\d+(?:\.\d+)?\/\d+(?:\.\d+)?$/u;
+const INLINE_READ_ERRORS = new Set(["ENOENT", "ENAMETOOLONG", "ENOTDIR", "EISDIR"]);
+
+function inlineCode(text: string, repl: boolean): boolean {
+  if (SCRIPT_SUFFIX.test(text)) return false;
+  if (EXPR_MARKS.some((mark) => text.includes(mark))) return true;
+  if (REGEX_LITERAL.test(text) || NUMBER_DIV.test(text)) return true;
+  return repl && !text.includes("/") && !text.includes("$") ? true : repl && /^\$out\d+$/u.test(text);
 }
 
 export function scriptSource(args: string[], cwd: string, expand: (path: string) => string): string {
@@ -215,10 +220,14 @@ export function scriptSource(args: string[], cwd: string, expand: (path: string)
       throw new Usage(`Can't read ${fileArg}: ${strerror(error)}`);
     }
   } else if (first !== undefined && first !== "-") {
+    const repl = Boolean(options["repl"]);
     try {
       source = readFilePath(first);
     } catch (error) {
-      if (!inlineCode(first)) throw new Usage(`Can't read ${first}: ${strerror(error)}`);
+      const code = (error as NodeJS.ErrnoException).code;
+      if ((code !== undefined && !INLINE_READ_ERRORS.has(code)) || !inlineCode(first, repl)) {
+        throw new Usage(`Can't read ${first}: ${strerror(error)}`);
+      }
       source = first;
     }
   } else if (first !== undefined || options["stdin"] || !isatty(0)) source = readStdin(MAX_SCRIPT_SOURCE + 1);
@@ -240,6 +249,7 @@ function profileLine(row: Record<string, unknown>): string {
 }
 
 async function auth(root: string, args: string[]): Promise<Result> {
+  const { listing, loadMeta, publicMeta, remove: removeProfile, save: saveProfile, totpCode } = await import("./auth/vault.ts");
   const action = args[0] ?? "list";
   if (action === "save") {
     const [parsed, positional] = parse(args.slice(1), {
@@ -284,6 +294,7 @@ async function auth(root: string, args: string[]): Promise<Result> {
 }
 
 async function plugin(root: string, args: string[]): Promise<Result> {
+  const { add: addPlugin, find: findPlugin, pluginRunResult, registry, remove: removePlugin, runPlugin } = await import("./auth/providers.ts");
   const action = args[0] ?? "list";
   if (action === "add") {
     const [parsed, positional] = parse(args.slice(1), { "--name": "value", "--capability": "multi" });
@@ -308,7 +319,7 @@ async function plugin(root: string, args: string[]): Promise<Result> {
   if (action === "run") {
     const [parsed, positional] = parse(args.slice(1), { "--payload": "value" });
     if (positional.length < 2) throw new Usage("Usage: ardia browse plugin run <name> <type> [--payload json]");
-    const payload = parsed["payload"] ? loads(parsed["payload"] as string) : new Map();
+    const payload = parsed["payload"] ? (await import("../pyjson.ts")).loads(parsed["payload"] as string) : new Map();
     const shown = pluginRunResult(await runPlugin(root, positional[0] as string, positional[1] as string, payload));
     return new Result(shown.data, shown.text);
   }
@@ -326,7 +337,7 @@ function toValue(value: unknown): Value {
 export function servesHere(command: string, args: string[]): boolean {
   if (command === "auth") return LOCAL_AUTH.includes(args[0] ?? "list");
   if (command === "notes") return !notesNeedPage(args);
-  if (command === "flow") return flowRunsLocally(args);
+  if (command === "flow") return LOCAL_FLOW.includes(args[0] ?? "list");
   if (command === "plugin") return true;
   if (command === "read") return readRunsHere(args);
   if (command === "session") return args[0] === "id" || args[0] === "list";
@@ -336,16 +347,16 @@ export function servesHere(command: string, args: string[]): boolean {
 export async function runLocal(command: string, args: string[], root: string, options: Record<string, unknown>, cwd: string): Promise<Result | null> {
   if (command === "auth") return auth(root, args);
   if (command === "plugin") return plugin(root, args);
-  if (command === "flow") return runFlowLocal(root, args);
+  if (command === "flow") return (await import("./flows/flows.ts")).runLocal(root, args);
   if (command === "notes") {
     const request = parseNotes(args);
     if (request.text === "-") request.text = readStdinNote();
-    return runRequest(root, request, null, approveOnTerminal);
+    return (await import("../notes-files.ts")).runRequest(root, request, null, approveOnTerminal);
   }
   if (command === "read") {
     const [parsed, positional] = parse(args, readFlags(), READ_ALIASES);
-    if (singleFetch(parsed as never, positional)) return fetchRun(positional[0] as string, parsed as never, options as never);
-    return readLocal(parsed as never, positional, readStdinUrls(args), options as never);
+    if (singleFetch(parsed as never, positional)) return (await import("./read/fetch.ts")).run(positional[0] as string, parsed as never, options as never);
+    return (await import("./read/pages.ts")).readLocal(parsed as never, positional, readStdinUrls(args), options as never);
   }
   if (command === "session") {
     if (args[0] === "id") {

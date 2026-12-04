@@ -1,17 +1,52 @@
 () => {
+  const mutKey = "__ardiaReadSettleMut";
+  let mut = globalThis[mutKey];
+  if (!mut) {
+    const state = { count: 0, timer: 0 };
+    try {
+      const obs = new MutationObserver(() => { state.count += 1; });
+      if (document.documentElement) obs.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
+      state.obs = obs;
+      state.stop = () => {
+        try { obs.disconnect(); } catch {}
+        try { delete globalThis[mutKey]; } catch {}
+      };
+    } catch {}
+    Object.defineProperty(globalThis, mutKey, { value: state, configurable: true });
+    mut = state;
+  }
+  if (mut.timer) clearTimeout(mut.timer);
+  mut.timer = setTimeout(() => { mut.stop && mut.stop(); }, 5000);
   const text = document.body ? document.body.innerText || "" : "";
   let hash = 0;
   for (let index = 0; index < text.length; index++) hash = (hash * 31 + text.charCodeAt(index)) | 0;
-  let shadowNodes = 0, shadowText = 0;
-  const walk = (root) => {
+  let shadowNodes = 0, shadowText = 0, hasInlineHandler = false;
+  const walk = (root, topLevel) => {
     for (const el of root.querySelectorAll("*")) {
+      if (topLevel && !hasInlineHandler && el.attributes) {
+        for (const attr of Array.from(el.attributes)) {
+          if (attr.name.length > 2 && attr.name.slice(0, 2).toLowerCase() === "on") {
+            hasInlineHandler = true;
+            break;
+          }
+        }
+      }
       if (!el.shadowRoot) continue;
       shadowNodes += el.shadowRoot.querySelectorAll("*").length;
       shadowText += (el.shadowRoot.textContent || "").length;
-      walk(el.shadowRoot);
+      walk(el.shadowRoot, false);
     }
   };
-  walk(document);
+  walk(document, true);
   const busy = /(^|\n)\s*loading(\.\.\.|…)?\s*(\n|$)/i.test(text) || !!document.querySelector("[aria-busy=true]");
-  return [document.readyState, text.length + ":" + hash + ":" + shadowNodes + ":" + shadowText, busy];
+  const hasExecScript = Array.from(document.querySelectorAll("script")).some((s) => {
+    const t = (s.getAttribute("type") || "").trim().toLowerCase();
+    return t !== "application/ld+json" && t !== "application/json";
+  });
+  const hasScriptResource = typeof performance !== "undefined" && typeof performance.getEntriesByType === "function"
+    && performance.getEntriesByType("resource").some((e) => e.initiatorType === "script");
+  const hasAnimation = typeof document.getAnimations === "function" && document.getAnimations().length > 0;
+  const staticDoc = text.trim().length > 0 && shadowNodes === 0 && !hasInlineHandler && !hasExecScript && !hasScriptResource && !hasAnimation
+    && !document.querySelector("iframe, frame, object, embed, meta[http-equiv='refresh' i]");
+  return [document.readyState, text.length + ":" + hash + ":" + shadowNodes + ":" + shadowText, busy, staticDoc, mut.count];
 }

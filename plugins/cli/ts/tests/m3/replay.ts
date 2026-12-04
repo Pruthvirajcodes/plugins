@@ -389,10 +389,12 @@ export class ReplayConn {
           return;
         }
         this.hooks.batch(() => {
-          const end = Math.min(this.outgoing.length, at + HOIST_WINDOW);
-          for (let index = at + 1; index < end; index += 1) {
+          let reach = HOIST_WINDOW;
+          for (let index = at + 1; index < this.outgoing.length && reach > 0; index += 1) {
             const item = this.outgoing[index];
-            if (item && !this.dropped(item) && item.respondsTo?.consumed) {
+            if (!item || this.dropped(item)) continue;
+            reach -= 1;
+            if (item.respondsTo?.consumed) {
               this.hooks.note("hoisted", item.respondsTo.form);
               this.emit(item);
             }

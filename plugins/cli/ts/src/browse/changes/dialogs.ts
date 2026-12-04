@@ -1,13 +1,13 @@
 import { headPoints } from "../../pylib/str.ts";
 import { redact } from "../../redact.ts";
-import { currentSignal, later, sleep, withSignal } from "../cdp/cancel.ts";
+import { checkCancelled, currentSignal, later, withSignal } from "../cdp/cancel.ts";
 import { BrowseError, ConnectionLost } from "../daemon-errors.ts";
 import { add, flag } from "../metrics.ts";
 import type { Page } from "../state/page.ts";
 import type { Json } from "../state/records.ts";
 import { parseRef } from "../state/refs.ts";
 import { activeTarget, type Listener, type State } from "../state/state.ts";
-import { monotonic } from "../state/wait.ts";
+import { monotonic, waitWake } from "../state/wait.ts";
 
 export const AUTO_HANDLED = new Set(["alert", "beforeunload"]);
 export const AUTO_GRACE = 0.3;
@@ -63,8 +63,25 @@ export async function refuseIfDialog(page: Page, action: string): Promise<void> 
   if (dialog === null) return;
   if (autoHandled(page.state, dialog["type"])) {
     const deadline = monotonic() + AUTO_GRACE;
-    while (blocking(page) !== null && monotonic() < deadline) await sleep(DIALOG_POLL);
-    dialog = blocking(page);
+    const listeners = page.state.listeners;
+    while (dialog !== null && autoHandled(page.state, dialog["type"])) {
+      checkCancelled(currentSignal());
+      const left = deadline - monotonic();
+      if (left <= 0) break;
+      await waitWake(Math.min(DIALOG_POLL, left), (wake) => {
+        if (!Array.isArray(listeners)) return () => {};
+        const onEvent: Listener = (eventPage, method) => {
+          if (eventPage === page && method === "Page.javascriptDialogClosed") wake();
+        };
+        listeners.push(onEvent);
+        return () => {
+          const at = listeners.indexOf(onEvent);
+          if (at >= 0) listeners.splice(at, 1);
+        };
+      });
+      checkCancelled(currentSignal());
+      dialog = blocking(page);
+    }
     if (dialog === null) return;
   }
   noteBlocked();

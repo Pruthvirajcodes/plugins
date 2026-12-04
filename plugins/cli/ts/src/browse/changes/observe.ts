@@ -1,22 +1,24 @@
 import { pyLen, pyStrip } from "../../pylib/str.ts";
 import { redact } from "../../redact.ts";
-import { Cancelled, later, shield, sleep, untilCancelled } from "../cdp/cancel.ts";
+import { Cancelled, checkCancelled, currentSignal, later, shield, sleep, untilCancelled, withSignal } from "../cdp/cancel.ts";
 import type { Ctx } from "../commands/ctx.ts";
 import { parse } from "../commands/parse.ts";
 import { BrowseError, CdpError, ConnectionLost, Gated, Usage } from "../daemon-errors.ts";
 import { refusedRetry } from "../act/retry.ts";
 import { raceDialog, ReceiptWatch, refuseIfDialog } from "./dialogs.ts";
-import { REACTION_STATE, reactionExpiry, UNWATCH_REACTION, WATCH_REACTION, WATCH_REACTION_FOCUSED } from "./noise.ts";
+import { REACTION_PATH, REACTION_STATE, reactionExpiry, UNWATCH_REACTION, WATCH_REACTION, WATCH_REACTION_FOCUSED } from "./noise.ts";
+import { fetching } from "../read/settle.ts";
 import { budget, throttleOf } from "./throttle.ts";
 import { Result } from "../daemon/render.ts";
 import { CHANGES_TEXT_JS } from "../js/index.ts";
 import { clock, count, flag, spent } from "../metrics.ts";
 import { type Node, walk } from "../snapshot/tree.ts";
+import { controlSocket, socketProblem } from "../state/apptabs.ts";
 import { Element, type Page } from "../state/page.ts";
 import type { Json } from "../state/records.ts";
 import { Refs } from "../state/refs.ts";
 import { activeTarget, type Listener, type State } from "../state/state.ts";
-import { monotonic } from "../state/wait.ts";
+import { monotonic, waitWake } from "../state/wait.ts";
 import { tokenHex } from "../tokens.ts";
 import { backendsOf } from "../snapshot/collect.ts";
 import { capture, readableType, type WatchLike } from "../flows/flowlog.ts";
@@ -42,6 +44,7 @@ function adoptRefs(state: State, page: Page, nodes: Node[]): void {
 
 export const SETTLE_LIMIT = 1.5;
 export const REACTION_WINDOW = 0.6;
+export const UNWIRED_REACTION_WINDOW = 0.025;
 export const REACTION_QUIET = 0.15;
 export const REACTION_LIMIT = 1.5;
 export const REACTION_CALL_TIMEOUT = 1.0;
@@ -90,7 +93,9 @@ export function within<T>(work: Promise<T>, seconds: number): Promise<T> {
   const timer = new Promise<never>((_, reject) => {
     stop = later(seconds * 1000, () => reject(new TimedOut()));
   });
-  return untilCancelled(Promise.race([work, timer])).finally(stop);
+  const raced = Promise.race([work, timer]);
+  raced.catch(() => {});
+  return untilCancelled(raced).finally(stop);
 }
 
 type RequestRecord = {
@@ -116,6 +121,8 @@ function dict(value: unknown): Json {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Json) : {};
 }
 
+export const activeWatch = new WeakMap<Page, NetworkWatch>();
+
 export class NetworkWatch {
   enabledHere = false;
   watching = false;
@@ -128,11 +135,28 @@ export class NetworkWatch {
   navigationError: string | null = null;
   readonly limit: number;
   readonly stale: number;
+  private readonly wakeWaiters = new Set<() => void>();
   readonly listener: Listener = (eventPage, method, params) => this.onEvent(eventPage, method, params);
 
   constructor(readonly page: Page) {
     this.limit = budget(page, SETTLE_LIMIT);
     this.stale = (this.limit / SETTLE_LIMIT) * STALE_REQUEST;
+  }
+
+  private notify(): void {
+    if (this.wakeWaiters.size === 0) return;
+    const waiters = [...this.wakeWaiters];
+    this.wakeWaiters.clear();
+    for (const wake of waiters) wake();
+  }
+
+  private waitOrWake(seconds: number): Promise<void> {
+    return waitWake(seconds, (onWake) => {
+      this.wakeWaiters.add(onWake);
+      return () => {
+        this.wakeWaiters.delete(onWake);
+      };
+    });
   }
 
   private touch(entry: RequestRecord): void {
@@ -200,6 +224,7 @@ export class NetworkWatch {
       this.touch(entry);
       const redirect = dict(params["redirectResponse"]);
       if (params["redirectResponse"] && redirect["status"] !== undefined && redirect["status"] !== null) entry.statuses.push(redirect["status"]);
+      this.notify();
     } else {
       const entry = this.records.get(requestId);
       if (entry === undefined) return;
@@ -209,8 +234,11 @@ export class NetworkWatch {
         if (response["status"] !== undefined && response["status"] !== null) entry.statuses.push(response["status"]);
         entry.mime = String(response["mimeType"] || "");
         entry.answered = true;
-      } else if (method === "Network.loadingFinished") entry.done = true;
-      else if (method === "Network.loadingFailed") {
+        this.notify();
+      } else if (method === "Network.loadingFinished") {
+        entry.done = true;
+        this.notify();
+      } else if (method === "Network.loadingFailed") {
         entry.done = true;
         entry.failed = params["canceled"] ? "canceled" : [...String(params["errorText"] || "failed")].slice(0, 200).join("");
         const navigationFailed = entry.type === "Document" && !params["canceled"] && (entry.frame === null || entry.frame === this.page.mainFrame);
@@ -218,12 +246,14 @@ export class NetworkWatch {
           this.navigationError = entry.failed;
           flag("navigation_net_error", true);
         }
+        this.notify();
       }
     }
   }
 
   async start(): Promise<void> {
     this.page.state.listeners.push(this.listener);
+    activeWatch.set(this.page, this);
     this.watching = true;
     this.lastEvent = monotonic();
     if (this.page.networkOn || this.page.networkWatched) {
@@ -270,17 +300,21 @@ export class NetworkWatch {
     const started = monotonic();
     const deadline = started + this.limit;
     const own = () => this.order.slice(from).some((id) => !this.records.get(id)?.background);
-    const quiet = () => monotonic() - Math.max(this.lastEvent, started) >= (own() ? QUIET : FIRST_QUIET);
-    const mine = () => !quiet() || this.order.slice(from).some((id) => {
-      const entry = this.records.get(id);
-      if (entry === undefined || entry.done || entry.background || LONG_LIVED.has(entry.type) || this.swept(entry, monotonic())) return false;
-      return !entry.answered || (entry.method === "GET" && BODY_TYPES.has(entry.type) && readableType(entry) !== null);
-    });
-    while (mine()) {
-      if (monotonic() >= deadline) return false;
-      await sleep(POLL);
+    for (;;) {
+      const now = monotonic();
+      const quietFor = own() ? QUIET : FIRST_QUIET;
+      const since = now - Math.max(this.lastEvent, started);
+      const pending = this.order.slice(from).some((id) => {
+        const entry = this.records.get(id);
+        if (entry === undefined || entry.done || entry.background || LONG_LIVED.has(entry.type) || this.swept(entry, now)) return false;
+        return !entry.answered || (entry.method === "GET" && BODY_TYPES.has(entry.type) && readableType(entry) !== null);
+      });
+      if (!pending && since >= quietFor) return true;
+      if (now >= deadline) return false;
+      const left = deadline - now;
+      const waitFor = pending ? Math.min(POLL, left) : Math.min(Math.max(quietFor - since, 0.002), left);
+      await this.waitOrWake(waitFor);
     }
-    return true;
   }
 
   async settle(pageBusy: (() => Promise<boolean>) | null = null, fast = false): Promise<boolean> {
@@ -292,22 +326,32 @@ export class NetworkWatch {
     for (;;) {
       const now = monotonic();
       const quiet = this.foreground() || this.ignored > 0 ? waitQuiet : firstQuiet;
-      let waiting = this.watching && (this.busy() || now - Math.max(this.lastEvent, started) < quiet);
-      if (!waiting && pageBusy !== null) waiting = await pageBusy();
+      const busy = this.watching && this.busy();
+      const since = now - Math.max(this.lastEvent, started);
+      let waiting = this.watching && (busy || since < quiet);
+      if (!waiting && pageBusy !== null) {
+        const beforeBusy = this.lastEvent;
+        waiting = await pageBusy();
+        if (!waiting && this.watching && (this.busy() || this.lastEvent > beforeBusy)) waiting = true;
+      }
       if (!waiting) {
         if (this.ignored > 0) flag("settle_ignored_background", true);
         return true;
       }
       if (now >= deadline) return false;
-      await sleep(step);
+      const left = deadline - now;
+      const waitFor = busy ? Math.min(step, left) : since < quiet ? Math.min(Math.max(quiet - since, 0.002), left) : Math.min(step, left);
+      await this.waitOrWake(waitFor);
     }
   }
 
   async stop(): Promise<void> {
+    if (activeWatch.get(this.page) === this) activeWatch.delete(this.page);
     const listeners = this.page.state.listeners;
     const at = listeners.indexOf(this.listener);
     if (at >= 0) listeners.splice(at, 1);
     this.watching = false;
+    this.notify();
     if (!this.enabledHere) return;
     this.enabledHere = false;
     if (this.page.networkOn || this.page.sessionId === null) return;
@@ -356,8 +400,26 @@ export async function navigationBusy(page: Page, navigations: number): Promise<b
 }
 
 export type Reaction = [Element | null, string | null];
-type Pending = { page: Page; frame: string; id: string };
+type Pending = { page: Page; frame: string; id: string; checkListeners: boolean; sawFetch: boolean; stopFetchWatch: () => void };
 const pendingReactions = new WeakMap<State, Map<string, Pending>>();
+
+const REACTION_EVENTS = new Set([
+  "input",
+  "beforeinput",
+  "keydown",
+  "keyup",
+  "keypress",
+  "change",
+  "search",
+  "compositionend",
+  "textInput",
+  "focus",
+  "focusin",
+  "pointerdown",
+  "mousedown",
+  "click",
+]);
+const RELEASE_TIMEOUT = 0.25;
 
 function reactionsOf(state: State): Map<string, Pending> {
   let map = pendingReactions.get(state);
@@ -370,6 +432,254 @@ function reactionsOf(state: State): Map<string, Pending> {
 
 async function reactionCall(page: Page, expression: string, args: unknown[], frame: string | null, timeout: number): Promise<unknown> {
   return within(page.call(expression, args, { frame, read: true, timeout }), timeout);
+}
+
+async function settledValues<T>(work: readonly Promise<T>[]): Promise<T[]> {
+  const outcomes = await Promise.allSettled(work);
+  const values: T[] = [];
+  for (const outcome of outcomes) {
+    if (outcome.status === "rejected") throw outcome.reason;
+    values.push(outcome.value);
+  }
+  return values;
+}
+
+export type PageScriptSupport = { known: "unknown" | "supported" | "unsupported"; inflight: number; unanswered: number };
+
+const PAGE_SCRIPT_SUPPORT = new WeakMap<object, PageScriptSupport>();
+const PAGE_SCRIPT_PROBE_TIMEOUT = 0.5;
+const PAGE_SCRIPT_UNANSWERED_LIMIT = 2;
+export const PAGE_SCRIPT_MAX_INFLIGHT = 2;
+
+export function pageScriptSupport(page: Page): PageScriptSupport {
+  const key: object = page.browser ?? page.state;
+  let found = PAGE_SCRIPT_SUPPORT.get(key);
+  if (found === undefined) {
+    found = { known: "unknown", inflight: 0, unanswered: 0 };
+    PAGE_SCRIPT_SUPPORT.set(key, found);
+  }
+  return found;
+}
+
+function engineLacksPageScript(error: unknown): boolean {
+  return (error instanceof CdpError && error.cdpCode === -32601) || error instanceof Gated;
+}
+
+async function pageScriptIdOf(page: Page, loader: string | null, navBefore: number, deadline: number): Promise<string | null> {
+  if (page.pageScriptUnsupported) return null;
+  if (loader !== null && page.pageScriptLoader === loader && page.pageScriptId !== null) return page.pageScriptId;
+  const support = pageScriptSupport(page);
+  if (support.known === "unsupported") {
+    page.pageScriptUnsupported = true;
+    return null;
+  }
+  if (support.inflight >= (support.known === "supported" ? PAGE_SCRIPT_MAX_INFLIGHT : 1)) return null;
+  const sock = controlSocket(page.state);
+  if (sock === null || socketProblem(sock) !== null) return null;
+  const budgetLeft = deadline - monotonic();
+  if (budgetLeft < 0.1) return null;
+  const wait = Math.min(PAGE_SCRIPT_PROBE_TIMEOUT, budgetLeft);
+  support.inflight += 1;
+  const sending = page.send("Ardia.pageScriptId", {}, { timeout: wait, markBusy: false });
+  sending.then(
+    () => {
+      support.inflight -= 1;
+    },
+    () => {
+      support.inflight -= 1;
+    },
+  );
+  try {
+    const res = dict(await within(sending, wait));
+    support.known = "supported";
+    support.unanswered = 0;
+    const currentLoader = typeof page.loader === "function" ? page.loader(page.mainFrame) : null;
+    if (page.navigations !== navBefore || (loader !== null && currentLoader !== loader)) return null;
+    const id = typeof res["scriptId"] === "string" && res["scriptId"] ? res["scriptId"] : null;
+    if (loader !== null && id !== null) {
+      page.pageScriptLoader = loader;
+      page.pageScriptId = id;
+    }
+    return id;
+  } catch (error) {
+    if (error instanceof ConnectionLost || error instanceof Cancelled) throw error;
+    if (engineLacksPageScript(error)) {
+      support.known = "unsupported";
+      page.pageScriptUnsupported = true;
+    } else if (support.known === "unknown" && !(error instanceof CdpError)) {
+      support.unanswered += 1;
+      if (support.unanswered >= PAGE_SCRIPT_UNANSWERED_LIMIT) {
+        support.known = "unsupported";
+        page.pageScriptUnsupported = true;
+      }
+    }
+    return null;
+  }
+}
+
+async function hasReactionListener(page: Page, frame: string | null, watchId: string, deadline: number): Promise<boolean> {
+  const outer = currentSignal();
+  checkCancelled(outer);
+  if (frame !== null && page.mainFrame !== null && frame !== page.mainFrame) return true;
+  const session = page.sessionFor(frame);
+  const objectGroup = `ardia-react-${watchId}-${tokenHex(3)}`;
+  const left = () => deadline - monotonic();
+  const initialLeft = left();
+  if (initialLeft <= 0) return true;
+  const controller = new AbortController();
+  let timedOut = false;
+  const onOuterAbort = () => controller.abort();
+  outer?.addEventListener("abort", onOuterAbort, { once: true });
+  const stopDeadline = later(initialLeft * 1000, () => {
+    timedOut = true;
+    controller.abort();
+  });
+  let groupUsed = false;
+  let inflight: Promise<unknown> | null = null;
+  const track = <T>(work: Promise<T>): Promise<T> => {
+    work.catch(() => {});
+    inflight = work;
+    return work;
+  };
+  const releaseGroup = () =>
+    shield(async () => {
+      try {
+        await within(page.send("Runtime.releaseObjectGroup", { objectGroup }, { session, timeout: RELEASE_TIMEOUT }), RELEASE_TIMEOUT);
+      } catch {}
+    });
+  try {
+    return await withSignal(controller.signal, async () => {
+      const budget0 = left();
+      if (budget0 <= 0) return true;
+      groupUsed = true;
+      const loaderBefore = typeof page.loader === "function" ? page.loader(page.mainFrame) : null;
+      const navBefore = page.navigations;
+      let pageScriptDone = false;
+      let pageScriptValue: string | null = null;
+      let pageScriptError: unknown = null;
+      const pageScriptWork = pageScriptIdOf(page, loaderBefore, navBefore, deadline).then(
+        (id) => {
+          pageScriptDone = true;
+          pageScriptValue = id;
+        },
+        (error) => {
+          pageScriptDone = true;
+          pageScriptError = error;
+        },
+      );
+      const firstWave = Promise.allSettled([
+        page.call(REACTION_PATH, [watchId], { frame, byValue: false, read: true, timeout: budget0, objectGroup }),
+        page.send("Runtime.evaluate", { expression: "window", objectGroup, silent: true }, { session, timeout: budget0 }),
+      ]);
+      const [rawRemote, rawWin] = await settledValues(
+        (await within(track(firstWave), budget0)).map((outcome) => (outcome.status === "fulfilled" ? Promise.resolve(outcome.value) : Promise.reject(outcome.reason))),
+      );
+      const remote = dict(rawRemote);
+      const arrayId = remote["objectId"];
+      if (typeof arrayId !== "string" || !arrayId) return true;
+      const winId = dict(dict(rawWin)["result"])["objectId"];
+      if (typeof winId !== "string" || !winId) return true;
+      const budget1 = left();
+      if (budget1 <= 0) return true;
+      const props = await within(
+        track(page.send("Runtime.getProperties", { objectId: arrayId, ownProperties: true }, { session, timeout: budget1 })),
+        budget1,
+      );
+      const indexed: [number, string][] = [];
+      for (const prop of Array.isArray(props["result"]) ? props["result"] : []) {
+        const entry = dict(prop);
+        const name = String(entry["name"] ?? "");
+        const objectId = dict(entry["value"])["objectId"];
+        if (/^[0-9]+$/u.test(name) && typeof objectId === "string" && objectId) indexed.push([Number(name), objectId]);
+      }
+      indexed.sort((a, b) => a[0] - b[0]);
+      if (indexed.length === 0 || indexed.length >= 256) return true;
+      const budget2 = left();
+      if (budget2 <= 0) return true;
+      const describeBatch = Promise.allSettled(
+        indexed.map(([, objectId]) => page.send("DOM.describeNode", { objectId }, { session, timeout: budget2 })),
+      );
+      const described = await settledValues(
+        (await within(track(describeBatch), budget2)).map((outcome) => (outcome.status === "fulfilled" ? Promise.resolve(outcome.value) : Promise.reject(outcome.reason))),
+      );
+      const backendIds: number[] = [];
+      for (const item of described) {
+        const bnid = dict(item["node"])["backendNodeId"];
+        if (typeof bnid !== "number" || bnid <= 0) return true;
+        backendIds.push(bnid);
+      }
+      const budget3 = left();
+      if (budget3 <= 0) return true;
+      const resolveBatch = Promise.allSettled(
+        backendIds.map((backendNodeId) => page.send("DOM.resolveNode", { backendNodeId, objectGroup }, { session, timeout: budget3 })),
+      );
+      const resolvedAll = await settledValues(
+        (await within(track(resolveBatch), budget3)).map((outcome) => (outcome.status === "fulfilled" ? Promise.resolve(outcome.value) : Promise.reject(outcome.reason))),
+      );
+      const mainIds: string[] = [];
+      for (let i = 0; i < backendIds.length; i += 1) {
+        const objectId = dict(resolvedAll[i]?.["object"])["objectId"];
+        if (typeof objectId !== "string" || !objectId) return true;
+        mainIds.push(objectId);
+      }
+      mainIds.push(winId);
+      const budget4 = left();
+      if (budget4 <= 0) return true;
+      const listenBatch = Promise.allSettled(
+        mainIds.map((objectId) => page.send("DOMDebugger.getEventListeners", { objectId, depth: 1 }, { session, timeout: budget4 })),
+      );
+      const responses = await settledValues(
+        (await within(track(listenBatch), budget4)).map((outcome) => (outcome.status === "fulfilled" ? Promise.resolve(outcome.value) : Promise.reject(outcome.reason))),
+      );
+      inflight = null;
+      if (!pageScriptDone) {
+        const waitLeft = left();
+        if (waitLeft > 0) await within(pageScriptWork, Math.min(0.05, waitLeft)).catch(() => {});
+        checkCancelled(outer);
+      }
+      if (pageScriptError instanceof ConnectionLost || pageScriptError instanceof Cancelled) throw pageScriptError;
+      const currentLoader = typeof page.loader === "function" ? page.loader(page.mainFrame) : null;
+      const sameDoc = page.navigations === navBefore && currentLoader === loaderBefore && page.sessionFor(frame) === session;
+      const internalScriptId = sameDoc && typeof pageScriptValue === "string" && pageScriptValue ? pageScriptValue : null;
+      for (const resp of responses) {
+        const listeners = resp?.["listeners"];
+        if (!Array.isArray(listeners)) return true;
+        for (const raw of listeners) {
+          const entry = dict(raw);
+          if (internalScriptId !== null && String(entry["scriptId"] || "") === internalScriptId) continue;
+          const type = String(entry["type"] || "");
+          if (REACTION_EVENTS.has(type)) return true;
+        }
+      }
+      return false;
+    });
+  } catch (error) {
+    if (error instanceof ConnectionLost) throw error;
+    if (error instanceof Cancelled) {
+      if (outer?.aborted || !timedOut) throw error;
+      return true;
+    }
+    return true;
+  } finally {
+    stopDeadline();
+    outer?.removeEventListener("abort", onOuterAbort);
+    if (groupUsed) {
+      const pendingWork = inflight as Promise<unknown> | null;
+      let settled = pendingWork === null;
+      if (pendingWork !== null) {
+        await shield(async () => {
+          try {
+            await within(pendingWork.then(() => {}, () => {}), RELEASE_TIMEOUT);
+            settled = true;
+          } catch {}
+        });
+      }
+      await releaseGroup();
+      if (!settled && pendingWork !== null) {
+        pendingWork.then(() => releaseGroup(), () => releaseGroup());
+      }
+    }
+  }
 }
 
 export async function watchReaction(state: State, page: Page, react: Reaction): Promise<void> {
@@ -390,7 +700,43 @@ export async function watchReaction(state: State, page: Page, react: Reaction): 
     if (error instanceof BrowseError || error instanceof TimedOut) return;
     throw error;
   }
-  if (started) reactionsOf(state).set(page.targetId, { page, frame: (frame || page.mainFrame) as string, id: watchId });
+  if (started) {
+    const targetFrame = (frame || page.mainFrame) as string;
+    const wiredBefore = started === "check" ? await hasReactionListener(page, targetFrame, watchId, monotonic() + REACTION_CALL_TIMEOUT) : true;
+    const map = reactionsOf(state);
+    map.get(page.targetId)?.stopFetchWatch();
+    const pending: Pending = {
+      page,
+      frame: targetFrame,
+      id: watchId,
+      checkListeners: !wiredBefore,
+      sawFetch: false,
+      stopFetchWatch: () => {},
+    };
+    const listeners = page.state?.listeners;
+    if (listeners !== undefined) {
+      let stopped = false;
+      const onNet: Listener = (eventPage, method, params) => {
+        if (eventPage !== page || method !== "Network.requestWillBeSent") return;
+        const request = dict(params["request"]);
+        const raw = String(request["url"] || "");
+        const type = String(params["type"] || "Other");
+        const reqMethod = String(request["method"] || "GET");
+        if (!background(type, raw, reqMethod, page.url)) pending.sawFetch = true;
+      };
+      const timer = setTimeout(() => pending.stopFetchWatch(), expiry + 1000);
+      if (typeof timer === "object" && "unref" in timer && typeof timer.unref === "function") timer.unref();
+      pending.stopFetchWatch = () => {
+        if (stopped) return;
+        stopped = true;
+        clearTimeout(timer);
+        const at = listeners.indexOf(onNet);
+        if (at >= 0) listeners.splice(at, 1);
+      };
+      listeners.push(onNet);
+    }
+    map.set(page.targetId, pending);
+  }
 }
 
 export function reactionWaits(name: string | null, argv: readonly string[]): boolean {
@@ -420,7 +766,9 @@ export async function settleReaction(state: State, name: string | null = null, a
   const limit = budget(page, REACTION_LIMIT);
   const deadline = monotonic() + limit + REACTION_CALL_TIMEOUT;
   try {
+    const wired = pending.sawFetch || !pending.checkListeners ? true : await hasReactionListener(page, frame, id, Math.min(deadline, monotonic() + REACTION_CALL_TIMEOUT));
     let waited = true;
+    let sawFetch = pending.sawFetch;
     while (monotonic() < deadline) {
       const budget = Math.max(Math.min(REACTION_CALL_TIMEOUT, deadline - monotonic()), 0.05);
       const watch = dict(await reactionCall(page, REACTION_STATE, [id], frame, budget));
@@ -429,22 +777,33 @@ export async function settleReaction(state: State, name: string | null = null, a
         break;
       }
       const reacted = watch["sinceLast"] !== null && watch["sinceLast"] !== undefined;
-      if (Number(watch["sinceInput"]) >= limit * 1000) break;
-      if (Number(watch["sinceInput"]) >= REACTION_WINDOW * 1000 && !watch["busy"] && (!reacted || Number(watch["sinceLast"]) >= REACTION_QUIET * 1000)) {
+      const sinceInput = Number(watch["sinceInput"]);
+      const sinceLast = reacted ? Number(watch["sinceLast"]) : 0;
+      if (pending.sawFetch || fetching(page, new Set())) sawFetch = true;
+      const windowSec = !wired && !reacted && !watch["busy"] && !sawFetch ? UNWIRED_REACTION_WINDOW : REACTION_WINDOW;
+      if (sinceInput >= limit * 1000) break;
+      if (sinceInput >= windowSec * 1000 && !watch["busy"] && (!reacted || sinceLast >= REACTION_QUIET * 1000)) {
         if (reacted) flag("waited_for_reaction", true);
         waited = false;
         break;
       }
-      await sleep(POLL * 2);
+      const needInputMs = Math.max(0, windowSec * 1000 - sinceInput);
+      const needQuietMs = reacted ? Math.max(0, REACTION_QUIET * 1000 - sinceLast) : 0;
+      const targetMs = Math.max(needInputMs, needQuietMs);
+      const waitFor = watch["busy"] || targetMs <= 0 ? POLL * 2 : Math.min(POLL * 2, Math.max(targetMs / 1000, 0.005));
+      await sleep(waitFor);
     }
     if (waited) flag("waited_for_reaction", true);
   } catch (error) {
     if (!(error instanceof BrowseError) && !(error instanceof TimedOut)) throw error;
   } finally {
-    try {
-      await reactionCall(page, UNWATCH_REACTION, [id], frame, REACTION_CALL_TIMEOUT);
-    } catch (error) {
-      if (!(error instanceof BrowseError) && !(error instanceof TimedOut)) throw error;
+    pending.stopFetchWatch();
+    if (!currentSignal()?.aborted) {
+      try {
+        await reactionCall(page, UNWATCH_REACTION, [id], frame, REACTION_CALL_TIMEOUT);
+      } catch (error) {
+        if (!(error instanceof BrowseError) && !(error instanceof TimedOut)) throw error;
+      }
     }
   }
 }
@@ -590,9 +949,10 @@ async function finishGuarded(
   batch: BatchObserve | undefined,
   captureFrom: number | null,
   receipts: ReceiptWatch,
+  afterSettle?: () => Promise<boolean>,
 ): Promise<Report> {
   try {
-    return decorate(await raceDialog(page, () => finish(ctx, page, before, watch, navigations, batch, captureFrom), actionName(ctx)), page, watch, receipts);
+    return decorate(await raceDialog(page, () => finish(ctx, page, before, watch, navigations, batch, captureFrom, afterSettle), actionName(ctx)), page, watch, receipts);
   } catch (error) {
     const why = dialogAfterwards(error);
     if (why === null) throw error;
@@ -613,12 +973,16 @@ async function finish(
   navigations: number,
   batch: BatchObserve | undefined,
   captureFrom: number | null,
+  afterSettle?: () => Promise<boolean>,
 ): Promise<Report> {
   const state = ctx.state;
   let settledNow: boolean;
   try {
     const settling = clock();
     settledNow = await watch.settle(() => navigationBusy(page, navigations));
+    if (afterSettle !== undefined && (await afterSettle())) {
+      settledNow = await watch.settle(() => navigationBusy(page, navigations));
+    }
     spent("settle_ms", settling);
     if (captureFrom !== null) await observeHooks.capture(page, lineOf(watch, captureFrom));
   } finally {
@@ -651,7 +1015,13 @@ async function finish(
   return report;
 }
 
-export async function observe<T>(ctx: Ctx, page: Page, run: () => Promise<T>, react: Reaction | null = null): Promise<[T, Report | null]> {
+export async function observe<T>(
+  ctx: Ctx,
+  page: Page,
+  run: () => Promise<T>,
+  react: Reaction | null = null,
+  afterSettle?: () => Promise<boolean>,
+): Promise<[T, Report | null]> {
   const state = ctx.state;
   const batch = batches.get(state);
   if (batch?.pending && (batch.pending.page !== page || batch.pending.session !== page.session)) batch.flushed = await flushBatch(ctx, batch);
@@ -667,7 +1037,7 @@ export async function observe<T>(ctx: Ctx, page: Page, run: () => Promise<T>, re
       return value;
     };
     try {
-      return [await raceDialog(page, () => settled(page, work, Boolean(ctx.options["settle_only"])), actionName(ctx)), null];
+      return [await raceDialog(page, () => settled(page, work, Boolean(ctx.options["settle_only"]), afterSettle), actionName(ctx)), null];
     } catch (error) {
       const why = dialogAfterwards(error);
       const done = landed as { value: T } | null;
@@ -714,7 +1084,7 @@ export async function observe<T>(ctx: Ctx, page: Page, run: () => Promise<T>, re
   }
   if (batch !== undefined) batch.pending = null;
   try {
-    return [value, await finishGuarded(ctx, page, before, watch, navigations, batch, lineStart, receipts)];
+    return [value, await finishGuarded(ctx, page, before, watch, navigations, batch, lineStart, receipts, afterSettle)];
   } catch (error) {
     receipts.stop();
     if (error instanceof ConnectionLost) {
@@ -733,7 +1103,7 @@ export async function observe<T>(ctx: Ctx, page: Page, run: () => Promise<T>, re
   }
 }
 
-export async function settled<T>(page: Page, run: () => Promise<T>, fast = false): Promise<T> {
+export async function settled<T>(page: Page, run: () => Promise<T>, fast = false, afterSettle?: () => Promise<boolean>): Promise<T> {
   const watch = new NetworkWatch(page);
   const navigations = page.navigations;
   try {
@@ -741,6 +1111,9 @@ export async function settled<T>(page: Page, run: () => Promise<T>, fast = false
     const value = await run();
     const settling = clock();
     await watch.settle(() => navigationBusy(page, navigations), fast);
+    if (afterSettle !== undefined && (await afterSettle())) {
+      await watch.settle(() => navigationBusy(page, navigations), fast);
+    }
     spent("settle_ms", settling);
     await observeHooks.capture(page, watch);
     return value;
@@ -807,12 +1180,33 @@ async function addText(ctx: Ctx, page: Page, nodes: Node[], report: Report, befo
   count("change_text_chars", text.lines.reduce((total, line) => total + pyLen(line) + 1, 0));
 }
 
+const ANCHOR_CONCURRENCY = 16;
+
+async function resolveAnchors(page: Page, anchors: readonly Node[]): Promise<Element[]> {
+  if (anchors.length === 0) return [];
+  const results = new Array<Element | null>(anchors.length).fill(null);
+  const errors = new Array<{ error: unknown } | null>(anchors.length).fill(null);
+  let next = 0;
+  let failed = false;
+  const workers = Array.from({ length: Math.min(ANCHOR_CONCURRENCY, anchors.length) }, async () => {
+    while (next < anchors.length && !failed) {
+      const index = next++;
+      const node = anchors[index]!;
+      try {
+        results[index] = await page.resolveBackend(node.backend as number, node.frame as string, "opened content");
+      } catch (error) {
+        errors[index] = { error };
+        failed = true;
+      }
+    }
+  });
+  await Promise.all(workers);
+  for (const entry of errors) if (entry !== null) throw entry.error;
+  return results.filter((element): element is Element => element !== null);
+}
+
 async function pageText(state: State, page: Page, frame: string, budget: number, anchors: readonly Node[], refs: Map<string, string>, nested = false): Promise<TextBlock | null> {
-  const elements: Element[] = [];
-  for (const node of anchors) {
-    const element = await page.resolveBackend(node.backend as number, node.frame as string, "opened content");
-    if (element !== null) elements.push(element);
-  }
+  const elements = await resolveAnchors(page, anchors);
   if (anchors.length > 0 && elements.length === 0) return null;
   const found = dict(await page.call(CHANGES_TEXT_JS, [budget, ...elements], { frame, read: true }));
   if (!found["text"]) return null;

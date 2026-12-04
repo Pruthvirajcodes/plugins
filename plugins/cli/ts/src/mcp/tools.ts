@@ -15,11 +15,11 @@ export type Size = { width: number; height: number };
 
 export type Region = { x: number; y: number; width: number; height: number };
 
-export type DisplayRef = { path: string; scale: number | null; dpr: number | null; viewport: Size | null; image: Size | null; region: Region | null; dev: string | null; ino: string | null; size: number | null };
+export type DisplayRef = { path: string; scale: number | null; dpr: number | null; viewport: Size | null; image: Size | null; region: Region | null; dev: string | null; ino: string | null; size: number | null; data?: string; mimeType?: string };
 
 export const MAX_DISPLAY_IMAGES = 4;
 
-export type DaemonAnswer = { exit: number; out: string; err: string; code: string | null; display?: DisplayRef[] };
+export type DaemonAnswer = { exit: number; out: string; err: string; code: string | null; display?: DisplayRef[]; activeTab?: TabInfo | null };
 
 export interface Daemon {
   run(request: DaemonRequest, signal?: AbortSignal, quickMs?: number): Promise<DaemonAnswer>;
