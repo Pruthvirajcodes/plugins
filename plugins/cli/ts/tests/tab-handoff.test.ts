@@ -445,5 +445,32 @@ describe("hand-offs stay whole across upgrades, stale reads and crashes", () => 
       closeFd(fd);
     }
   });
-});
 
+  test("the hand-off recipient keeps a tab whose saved record it holds when the old owner restarts on the same key before it recovers", () => {
+    const fd = browseDir(scratchDir());
+    const keyA = "6f".repeat(12);
+    const keyB = "7a".repeat(12);
+    const lockA = takeLock(`${keyA}.lock`, fd);
+    const lockB = takeLock(`${keyB}.lock`, fd);
+    try {
+      const { regA, regB } = shared(fd, keyA, keyB);
+      const dying = regA as unknown as { persistRegistry: (...args: unknown[]) => void };
+      dying.persistRegistry = () => {
+        throw new Error("the process died here");
+      };
+      expect(() => regA.reserveCloseOrHandoff("inst", "T1")).toThrow("the process died here");
+      const sameBuild = new Registry(fd, keyA, "sess-a", ownerA);
+      expect(regB.adoptOwned("inst", true)).toEqual(["T1"]);
+      const recipient = restartedState(fd, keyB, ownerB, "sess-b");
+      recipient.noteAppTabs(new Map([["T1", "app-1"]]));
+      expect(recipient.opened.has("T1")).toBe(true);
+      expect(regB.sessionTabs().get("app-1")?.target).toBe("T1");
+      expect(sameBuild.adoptOwned("inst")).toEqual([]);
+      expect(sameBuild.sessionTabs().size).toBe(0);
+    } finally {
+      closeFd(lockA);
+      closeFd(lockB);
+      closeFd(fd);
+    }
+  });
+});

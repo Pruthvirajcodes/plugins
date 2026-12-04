@@ -233,7 +233,13 @@ export class Registry {
         continue;
       }
       const holder = records.get(target);
-      if (ownerKey !== this.key || holder === undefined || holder === this.owner) continue;
+      const named = text(fields.get("owner")) || (ownerKey === this.key ? this.owner : "");
+      if (holder === undefined || holder === named) continue;
+      if (holder === this.owner) {
+        this.handOff(data, target, { key: this.key, session: this.session, owner: this.owner });
+        continue;
+      }
+      if (ownerKey !== this.key) continue;
       const next = this.liveUserOwnedBy(data, target, holder);
       if (next !== null) this.handOff(data, target, next);
       else opened.delete(target);
@@ -264,11 +270,11 @@ export class Registry {
       if (!this.sessionTabsHeld((sessions) => map(sessions.get(this.owner)).has(app))) return false;
       return this.openLocked(instance, (data) => {
         const current = table(data, "opened").get(target);
+        const named = current instanceof Map && current.size > 0 ? text(current.get("key")) : "";
         if (current instanceof Map && current.size > 0) {
-          const key = text(current.get("key"));
-          if (truthy(current.get("temporary")) || (key !== this.key && this.live(key))) return false;
+          if (truthy(current.get("temporary")) || (named !== this.key && this.live(named))) return false;
         }
-        for (const [key, entry] of table(data, "using")) {
+        for (const [key, entry] of named === this.key ? [] : table(data, "using")) {
           if (map(entry).get("target") === target && Registry.owner(key) !== this.key && this.live(key)) return false;
         }
         table(data, "opened").set(target, new Map<string, Value>([["key", this.key], ["session", this.session], ["owner", this.owner], ["at", now()]]));
