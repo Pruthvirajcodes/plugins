@@ -72,9 +72,15 @@ that is CPython 3.13 behaviour the program reproduces on purpose (`ts/src/pylib`
   included, is refused with the folder's path; `--replace` removes that one folder (a link itself, never its target)
   and installs fresh. Each folder it wrote goes into `$ARDIA_CLI_HOME/skills.json`. `ardia skills refresh` never
   adopts: it rewrites every marked folder in that list and every marked user-level folder above, prints
-  `skipped <folder>` for the rest, refuses a linked subfolder, and keeps only our folders in the list. `install.sh` runs it after
-  each upgrade, so installed copies follow the CLI. Both also install cua-driver's skill next to ours (see Computer
-  use); `--no-cua` skips it.
+  `skipped <folder>` for the rest, refuses a linked subfolder, and keeps our folders in the list plus every user-level one it
+  recorded, so `install --auto` keeps skipping a copy the user removed, or took over by deleting its marker, after later
+  updates. `install.sh` runs it after each upgrade, so installed copies follow the CLI. Both also install cua-driver's
+  skill next to ours (see Computer use); `--no-cua` skips it and records `"companions": []` in the marker. `refresh` and `install --auto` keep
+  to that: next to an existing copy they put cua-driver's skill back only where ardia's cua-driver copy is still there
+  and the marker names it (or predates the `companions` field, which also brings back a missing one), and a fresh
+  folder gets it unless another cua-driver skill is already there. Either way the marker then records the choice, so
+  `--no-cua` once, or deleting the `cua-driver` folder, keeps it out across updates. A plain `install` without
+  `--no-cua` brings it back.
 - `ardia skills status` says, for every recorded and user- or project-level copy, whether it is `current` (its stamp
   is this CLI's skill and its files still hash to it), `stale` (an older CLI wrote it, or a copy from before the stamp),
   `edited` (its files no longer match its own stamp) or `foreign` (not ardia's), and ends with the shipped version and
@@ -460,11 +466,14 @@ so one closed by clipping, collapsing, sliding off screen, `inert` or `pointer-e
 one faded to `opacity: 0` or `filter: opacity(0)`, and one whose only visible part comes after its first 200
 elements isn't seen. An open dialog hit at a point inside
 another one's box is above it. Of open dialogs that don't overlap, the one holding focus takes the click, or any of
-them when none does, and the error names the focused one or the last in the document. Only a
-`<dialog>` opened with `showModal()` and an element marked `aria-modal="true"` are recognised. These aren't, so the
-click goes through them as before: `role="dialog"` or `role="alertdialog"` without `aria-modal` (Radix, MUI 5, React
-Aria Components), a modal in a parent frame, a modal in a child iframe over a target in the parent, and a modal
-element inside a shadow root (a shadow host can itself be the modal). A menu portaled out of the dialog counts as outside it. If the element is still covered it fails with
+them when none does, and the error names the focused one or the last in the document. A
+`<dialog>` opened with `showModal()`, an element marked `aria-modal="true"`, and a `role="dialog"` or
+`role="alertdialog"` without `aria-modal` while the branch of the page holding the target is marked `aria-hidden="true"`
+or `inert` beside it (how Radix, MUI 5 and React Aria Components open a modal) are recognised; the hidden branch counts
+only when it's a sibling of a branch holding the dialog, so a carousel hiding its own off-screen slides doesn't make an
+unrelated dialog elsewhere modal, but does make one inside a neighbouring slide modal. These aren't, so the click
+goes through them as before: a modal in a parent frame,
+a modal in a child iframe over a target in the parent, and a modal element inside a shadow root (a shadow host can itself be the modal). A menu portaled out of the dialog counts as outside it. If the element is still covered it fails with
 `covered by <tag#id.class>`, and one outside the laid-out viewport with `outside_viewport` (the point and the viewport
 size). A tab with no size yet (0×0, seen on a loaded hidden test instance) is waited for up to 2 s, then given a
 1280×800 device metrics override for that command, cleared afterwards and never over the session's own `set viewport`;
@@ -1878,7 +1887,11 @@ the CDP token), checks `Host` and `Origin` exactly (localhost or 127.0.0.1 on it
   origin, so a sandboxed or opaque document at an https URL gets none.
 - **Automatic sessions.** Without `--session` or `AGENT_BROWSER_SESSION`, the session is `a-<10 hex>`, from the first
   ancestor process that isn't a shell or wrapper (its pid, start time and name: the agent or terminal that ran the
-  command) and the git worktree root. Its registry entry is the daemon's own session key (which includes the namespace
+  command), the git worktree root, and an optional caller salt (`ARDIA_AGENT_ID`, falling back to native conversation
+  or terminal-pane ids such as `CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`, `OPENCODE_SESSION_ID`,
+  `ANTIGRAVITY_CONVERSATION_ID`, `PASEO_AGENT_ID`, `TMUX_PANE`, `ZELLIJ_PANE_ID`, `WEZTERM_PANE`, `KITTY_WINDOW_ID`,
+  `ITERM_SESSION_ID`, `TERM_SESSION_ID` or `WT_SESSION` so concurrent conversations or terminal tabs sharing one
+  launcher process stay isolated). Its registry entry is the daemon's own session key (which includes the namespace
   and the endpoint), and each entry is checked for liveness by its own lock. At most 8 automatic sessions stay open
   (`Browse/.auto-sessions.json`, read and
   written under `Browse/.auto-sessions.lock`); past that the least recently used running one is closed, a session
@@ -2473,9 +2486,9 @@ with `X-Ardia-Key` (the CLI key): `kind`, `title`, `description`, `source: "cli"
 `caller.ts`; `about_command`, scrubbed and capped at 300; `recent_commands`, the last five command names this CLI home
 ran, like `browse click` or `browse fill (exit 1)`, never their arguments; `description_truncated`; `environment`) and
 `attachments`. Then it uploads each file with `PUT <endpoint>/<id>/files/<name>` and the
-`upload_token` as a Bearer token, and calls `POST <endpoint>/<id>/complete`. It prints `Sent. Reference FB-…`, the
-GitHub issue link and "You appear to us as <name>" from the service's answer, and says "Sent" only after a 2xx from
-`complete`.
+`upload_token` as a Bearer token, and calls `POST <endpoint>/<id>/complete`. It says "Sent" only after a 2xx from
+`complete`, and prints `Sent. Reference FB-…`. Then comes the GitHub issue link when the service opened one, else "No
+public issue was opened for it; the developer still has it.", and "You appear to us as <name>" when the answer has a name.
 
 `--attach FILE` (repeatable, 10 at most) takes the contract's kinds: one `.mp4` as `recording.mp4` (100 MB), one
 `.json.gz` as `trace.json.gz` (50 MB), `.ips` crash reports as `crash-<n>.ips`, and `.png`, `.jpg`, `.jpeg`, `.gif`,
@@ -2512,7 +2525,8 @@ counted or saved, and the line says so.
 (an origin alone gets `/api/feedback` added); any other value keeps reports on the Mac. The parity cases (`ts/tests/parity/cases/feedback.json`) and
 `ts/tests/feedback-network.test.ts` run it against stubs of the service.
 
-The owner reads them on dash.ardia.dev › Feedback, and each opens a GitHub issue.
+The owner reads them on dash.ardia.dev › Feedback. The service opens a public GitHub issue for a report only while its
+GitHub integration is on (ardia's `docs/feedback.md`); the sharing setting doesn't change that.
 
 Every command (but `feedback` and `star`) also leaves its name and, when it failed, its exit code in that state's
 `recent` list (five at most), for the next report's `recent_commands`. From a checkout (`0.0.0.dev0`) nothing is recorded
