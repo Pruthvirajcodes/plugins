@@ -160,7 +160,7 @@ describe("fill removes only a completion the browser's autofill added", () => {
   test("an autofilled suffix is replaced by the typed text in one page call, with input and change events and no Backspace", async () => {
     const el = fakeField({ value: "alice@example.com", selectionStart: 5, selectionEnd: 17, autofilled: true });
     const { page, sent } = trimPage(el);
-    expect(await trimAutofillSuffix(page, field, "alice")).toBe(true);
+    expect(await trimAutofillSuffix(page, field, "alice")).toBe("trimmed");
     expect(el.value).toBe("alice");
     expect(el.events).toEqual(["input", "change"]);
     expect(sent).toEqual([]);
@@ -169,7 +169,7 @@ describe("fill removes only a completion the browser's autofill added", () => {
   test("a selected suffix the site completed inline, with no autofill mark, is left alone", async () => {
     const el = fakeField({ value: "alice@example.com", selectionStart: 5, selectionEnd: 17 });
     const { page, sent } = trimPage(el);
-    expect(await trimAutofillSuffix(page, field, "alice")).toBe(false);
+    expect(await trimAutofillSuffix(page, field, "alice")).toBe("skipped");
     expect(el.value).toBe("alice@example.com");
     expect(el.events).toEqual([]);
     expect(sent).toEqual([]);
@@ -187,7 +187,7 @@ describe("fill removes only a completion the browser's autofill added", () => {
     for (const [setup, combo] of cases) {
       const el = fakeField({ value: "alice@example.com", selectionStart: 5, selectionEnd: 17, autofilled: true, ...setup });
       const { page } = trimPage(el, combo);
-      expect(await trimAutofillSuffix(page, field, "alice")).toBe(false);
+      expect(await trimAutofillSuffix(page, field, "alice")).toBe("skipped");
       expect(el.value).toBe("alice@example.com");
     }
   });
@@ -195,14 +195,14 @@ describe("fill removes only a completion the browser's autofill added", () => {
   test("a value that doesn't start with the typed text is never touched", async () => {
     const el = fakeField({ value: "(555) 123-4567", autofilled: true });
     const { page } = trimPage(el);
-    expect(await trimAutofillSuffix(page, field, "5551234567")).toBe(false);
+    expect(await trimAutofillSuffix(page, field, "5551234567")).toBe("skipped");
     expect(el.value).toBe("(555) 123-4567");
   });
 
   test("a collapsed or moved selection can't make the trim delete typed text", async () => {
     const el = fakeField({ value: "alice@example.com", selectionStart: 3, selectionEnd: 3, autofilled: true });
     const { page, sent } = trimPage(el);
-    expect(await trimAutofillSuffix(page, field, "alice")).toBe(true);
+    expect(await trimAutofillSuffix(page, field, "alice")).toBe("trimmed");
     expect(el.value).toBe("alice");
     expect(sent).toEqual([]);
   });
@@ -210,7 +210,7 @@ describe("fill removes only a completion the browser's autofill added", () => {
   test("a detached field is left alone", async () => {
     const el = fakeField({ value: "alice@example.com", autofilled: true, isConnected: false });
     const { page } = trimPage(el);
-    expect(await trimAutofillSuffix(page, field, "alice")).toBe(false);
+    expect(await trimAutofillSuffix(page, field, "alice")).toBe("skipped");
   });
 
   test("fill ends with the typed text when the browser autofills a completion after it", async () => {
@@ -231,6 +231,23 @@ describe("fill removes only a completion the browser's autofill added", () => {
     const { el, calls } = await fillText("alice", { text: "alice@example.com", autofilled: true }, {}, "typeahead");
     expect(el.value).toBe("alice@example.com");
     expect(calls.filter((fn) => fn.includes(":autofill"))).toEqual([]);
+  });
+
+  test("fill reports what the field holds after a trim the page's own input handler overrides", async () => {
+    const { el, readback } = await fillText(
+      "alice",
+      { text: "alice@example.com", autofilled: true },
+      {
+        dispatchEvent(this: FakeField, event: Event) {
+          this.events.push(event.type);
+          if (event.type === "input") this.value = "bob";
+          return true;
+        },
+      },
+    );
+    expect(el.value).toBe("bob");
+    expect(readback?.status).toBe("did_not_commit");
+    expect(readback?.held).toBe("bob");
   });
 
   test("a fill the browser doesn't complete reads the field once and makes no trim call", async () => {

@@ -150,13 +150,13 @@ async function overlayAfterOpening(page: Page, element: Element, humanize: boole
 }
 
 const TRIM_AUTOFILL = `(el, expected) => {
-  if (!el || !el.isConnected || el.tagName !== "INPUT" || typeof el.value !== "string") return false;
+  if (!el || !el.isConnected || el.tagName !== "INPUT" || typeof el.value !== "string") return "skipped";
   const role = (el.getAttribute("role") || "").toLowerCase();
   const completes = (el.getAttribute("aria-autocomplete") || "").toLowerCase();
-  if (role === "combobox" || el.hasAttribute("list") || (completes !== "" && completes !== "none")) return false;
-  if (globalThis.ardiaBrowse && ardiaBrowse.comboKind(el)) return false;
+  if (role === "combobox" || el.hasAttribute("list") || (completes !== "" && completes !== "none")) return "skipped";
+  if (globalThis.ardiaBrowse && ardiaBrowse.comboKind(el)) return "skipped";
   const held = el.value;
-  if (held.length <= expected.length || held.slice(0, expected.length).toLowerCase() !== expected.toLowerCase()) return false;
+  if (held.length <= expected.length || held.slice(0, expected.length).toLowerCase() !== expected.toLowerCase()) return "skipped";
   const marked = (selector) => {
     try {
       return el.matches(selector);
@@ -164,7 +164,7 @@ const TRIM_AUTOFILL = `(el, expected) => {
       return false;
     }
   };
-  if (!marked(":autofill") && !marked(":-webkit-autofill")) return false;
+  if (!marked(":autofill") && !marked(":-webkit-autofill")) return "skipped";
   const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
   if (setter) setter.call(el, expected);
   else el.value = expected;
@@ -173,20 +173,23 @@ const TRIM_AUTOFILL = `(el, expected) => {
   } catch {}
   el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
   el.dispatchEvent(new Event("change", { bubbles: true }));
-  return el.value === expected;
+  return el.value === expected ? "trimmed" : "changed";
 }`;
 
-export async function trimAutofillSuffix(page: Page, element: Element, expected: string): Promise<boolean> {
-  let trimmed: unknown;
+export type TrimOutcome = "skipped" | "trimmed" | "changed";
+
+export async function trimAutofillSuffix(page: Page, element: Element, expected: string): Promise<TrimOutcome> {
+  let outcome: unknown;
   try {
-    trimmed = await page.call(TRIM_AUTOFILL, [element, expected], { frame: element.frame });
+    outcome = await page.call(TRIM_AUTOFILL, [element, expected], { frame: element.frame });
   } catch (error) {
-    if (error instanceof BrowseError && !(error instanceof ConnectionLost)) return false;
+    if (error instanceof BrowseError && !(error instanceof ConnectionLost)) return "changed";
     throw error;
   }
-  if (trimmed !== true) return false;
+  if (outcome === "skipped") return "skipped";
+  if (outcome !== "trimmed") return "changed";
   flag("fill_trimmed_autofill", true);
-  return true;
+  return "trimmed";
 }
 
 export async function fill(page: Page, given: Element, text: string, humanize: boolean, guard: Guard = null, known: Record<string, unknown> | null = null): Promise<Filled> {
@@ -233,7 +236,7 @@ export async function fill(page: Page, given: Element, text: string, humanize: b
   else if (text) await typeInto(page, element, text, humanize, guard);
   if (!text) return [retargeted, null, null];
   let read = await readField(page, element, secret);
-  if (!secret && facts["kind"] !== "typeahead" && heldPastTyped(read, text) && (await trimAutofillSuffix(page, element, text))) read = await readField(page, element, secret);
+  if (!secret && facts["kind"] !== "typeahead" && heldPastTyped(read, text) && (await trimAutofillSuffix(page, element, text)) !== "skipped") read = await readField(page, element, secret);
   return [retargeted, null, settleReadback(read, text)];
 }
 
