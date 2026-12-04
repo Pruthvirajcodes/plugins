@@ -165,6 +165,8 @@ bool stdio_handle_input_line(
     bool bad_cancel = false;
     bool bad_id = false;
     bool id_too_long = false;
+    bool cancel_too_long = false;
+    bool scanned_too_long = false;
     Buf cancel_id;
     buf_init(&cancel_id);
     if (p.pos < p.len && p.s[p.pos] != '}') {
@@ -191,7 +193,7 @@ bool stdio_handle_input_line(
           is_cancel = true;
           cancel_id.len = 0;
           size_t save = p.pos;
-          if (!stdio_parse_id_token(&p, &cancel_id)) {
+          if (!stdio_parse_id_token(&p, &cancel_id, &cancel_too_long)) {
             bad_cancel = true;
             p.pos = save;
             if (!jp_skip(&p, 0)) {
@@ -209,7 +211,7 @@ bool stdio_handle_input_line(
           } else {
             caller_id.len = 0;
             size_t save = p.pos;
-            if (!stdio_parse_id_token(&p, &caller_id)) {
+            if (!stdio_parse_id_token(&p, &caller_id, &scanned_too_long)) {
               bad_id = true;
               p.pos = save;
               if (!jp_skip(&p, 0)) {
@@ -218,7 +220,7 @@ bool stdio_handle_input_line(
                 stdio_queue_err(stdout_out, NULL, 1, "usage_error", "invalid JSON line on stdin");
                 goto cleanup;
               }
-            } else if (stdio_id_too_long(&caller_id)) {
+            } else if (scanned_too_long || stdio_id_too_long(&caller_id)) {
               id_too_long = true;
               has_id = false;
               caller_id.len = 0;
@@ -342,7 +344,7 @@ bool stdio_handle_input_line(
       goto cleanup;
     }
     if (is_cancel) {
-      if (!bad_cancel && stdio_id_too_long(&cancel_id)) {
+      if (!bad_cancel && (cancel_too_long || stdio_id_too_long(&cancel_id))) {
         stdio_queue_err(stdout_out, NULL, 1, "usage_error", STDIO_ID_TOO_LONG);
       } else if (bad_cancel) {
         stdio_queue_err(stdout_out, NULL, 1, "usage_error", "cancel requires a string or integer id");

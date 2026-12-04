@@ -1,9 +1,17 @@
 #include "thin_internal.h"
 
-bool stdio_parse_id_token(JsonP *p, Buf *out) {
+bool stdio_parse_id_token(JsonP *p, Buf *out, bool *too_long) {
+  *too_long = false;
   jp_ws(p);
   if (p->pos >= p->len) return false;
   if (p->s[p->pos] == '"') {
+    JsonP scan = *p;
+    if (!jp_string(&scan, NULL, STR_RAW)) return false;
+    if (scan.pos - p->pos - 2 > (size_t)STDIO_MAX_ID_BYTES * 6) {
+      p->pos = scan.pos;
+      *too_long = true;
+      return true;
+    }
     Buf decoded;
     buf_init(&decoded);
     if (!jp_string(p, &decoded, STR_JSON_UTF8) || decoded.oom) {

@@ -767,7 +767,10 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
   const abandonUnwantedStartup = (): void => {
     if (link !== null || linkPromise === null || startup === null) return;
     for (const prep of preparingByKey.values()) if (!prep.cancelled) return;
-    startup.abort();
+    const aborted = startup;
+    startup = null;
+    linkPromise = null;
+    aborted.abort();
   };
 
   const ensureConnected = async (): Promise<Link> => {
@@ -775,23 +778,24 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
     if (linkPromise === null) {
       const controller = new AbortController();
       startup = controller;
-      linkPromise = sessionInfo
+      const pending: Promise<Link> = sessionInfo
         .connect(controller.signal)
         .finally(() => {
           if (startup === controller) startup = null;
         })
         .then((opened) => {
-          if (finishing) {
+          if (finishing || controller.signal.aborted) {
             opened.destroy();
-            throw new Error("stdio closed");
+            throw new Error(finishing ? "stdio closed" : "the startup was abandoned");
           }
           attachLink(opened);
           return opened;
         })
         .catch((error) => {
-          linkPromise = null;
+          if (linkPromise === pending) linkPromise = null;
           throw error;
         });
+      linkPromise = pending;
     }
     return linkPromise;
   };

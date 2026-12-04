@@ -84,7 +84,49 @@ async function pausedDaemon(session: string, build: string): Promise<Mock> {
   };
 }
 
-type Session = { send: (line: unknown) => Promise<void>; finish: () => Promise<{ code: number; lines: Record<string, unknown>[]; text: string }> };
+type ProbeStatus = { state: string; total: number; newline: boolean; lines: string[]; cancels: number };
+type Probe = { dir: string; status: () => ProbeStatus | null; drain: () => void };
+
+const PROBE = path.join(TS_DIR, "tests", "frames-daemon-probe.py");
+
+function sessionSocket(dir: string, session: string, build: string): string {
+  const key = crypto.createHash("sha256").update(Buffer.from(`\0token:${dir}\0${session}\0build:${build}`, "utf8")).digest("hex").slice(0, 24);
+  return path.join(dir, "Browse", `${key}.sock`);
+}
+
+async function probeDaemon(session: string, build: string, mode: "hold" | "lines", holdBytes = 0): Promise<Probe> {
+  const dir = tempDir("ardia-t208r4-");
+  fs.mkdirSync(path.join(dir, "Browse"), { mode: 0o700 });
+  const statusPath = path.join(dir, "probe-status.json");
+  const proc = Bun.spawn(["python3", PROBE, sessionSocket(dir, session, build), statusPath, mode, String(holdBytes)], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  cleanups.push(() => {
+    try {
+      proc.kill("SIGKILL");
+    } catch {}
+  });
+  const status = (): ProbeStatus | null => {
+    try {
+      return JSON.parse(fs.readFileSync(statusPath, "utf8")) as ProbeStatus;
+    } catch {
+      return null;
+    }
+  };
+  await until(() => status() !== null, 15_000, "the probe daemon to listen");
+  return {
+    dir,
+    status,
+    drain: () => {
+      proc.stdin.write("drain\n");
+      proc.stdin.flush();
+    },
+  };
+}
+
+type Session = {
+  send: (line: unknown) => Promise<void>;
+  replies: () => Record<string, unknown>[];
+  finish: () => Promise<{ code: number; lines: Record<string, unknown>[]; text: string }>;
+};
 
 function openStdio(exe: string, dir: string, session: string, build: string, env: Record<string, string> = {}): Session {
   const proc = Bun.spawn([exe, "browse", "--session", session, "stdio"], {
@@ -98,63 +140,74 @@ function openStdio(exe: string, dir: string, session: string, build: string, env
       proc.kill("SIGKILL");
     } catch {}
   });
-  const stdout = new Response(proc.stdout).text();
+  const chunks: string[] = [];
+  const decoder = new TextDecoder();
+  const reader = proc.stdout.getReader();
+  const pumped = (async () => {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return;
+      chunks.push(decoder.decode(value, { stream: true }));
+    }
+  })();
+  const parsed = () =>
+    chunks
+      .join("")
+      .split("\n")
+      .filter((raw) => raw.trim())
+      .map((raw) => JSON.parse(raw) as Record<string, unknown>);
   return {
     send: async (line) => {
       proc.stdin.write(`${typeof line === "string" ? line : JSON.stringify(line)}\n`);
       await proc.stdin.flush();
     },
+    replies: parsed,
     finish: async () => {
       await proc.stdin.end();
-      const [code, text] = await Promise.all([proc.exited, stdout]);
-      const lines = text
-        .split("\n")
-        .filter((raw) => raw.trim())
-        .map((raw) => JSON.parse(raw) as Record<string, unknown>);
-      return { code, lines, text };
+      const code = await proc.exited;
+      await pumped.catch(() => {});
+      return { code, lines: parsed(), text: chunks.join("") };
     },
   };
 }
 
 const BIG = "x".repeat(8 * 1024 * 1024);
+const HELD = 64 * 1024;
 
 describe("cancelling a request whose frame is half written never lets the daemon receive the whole frame", () => {
   for (const [label, exe] of CLIENTS) {
     test(`${label}: a cancelled half-written mutation closes its connection instead of finishing the write`, async () => {
-      const mock = await pausedDaemon("cut", "t208r3-cut");
-      const stdio = openStdio(exe, mock.dir, "cut", "t208r3-cut", { ARDIA_TEST_STDIO_DEADLINE_MS: "5000" });
+      const probe = await probeDaemon("cut", "t208r4-cut", "hold", HELD);
+      const stdio = openStdio(exe, probe.dir, "cut", "t208r4-cut", { ARDIA_TEST_STDIO_DEADLINE_MS: "30000" });
       await stdio.send({ id: "m", argv: ["click", "#buy"], stdin: BIG });
-      await until(() => mock.connections() > 0, 15_000, "the client to connect");
-      await Bun.sleep(300);
+      await until(() => probe.status()?.state === "held", 20_000, "the daemon to receive the start of the frame");
       await stdio.send({ cancel: "m" });
-      await Bun.sleep(300);
-      mock.resume();
-      await Bun.sleep(700);
+      const answered = () => stdio.replies().some((line) => line["id"] === "m");
+      await until(answered, 10_000, "the client to answer the cancelled request").catch(() => {});
+      probe.drain();
+      await until(() => probe.status()?.state === "closed", 20_000, "the client to close the connection the frame was cut on");
       const run = await stdio.finish();
-      await until(() => mock.closed() >= mock.connections(), 10_000, "the daemon to read everything the client wrote");
-      expect(mock.raw().length).toBeGreaterThan(0);
-      expect(mock.raw().includes("\n")).toBe(false);
-      expect(mock.raw().length).toBeLessThan(BIG.length);
+      const final = probe.status() as ProbeStatus;
+      expect(final.total).toBeGreaterThanOrEqual(HELD);
+      expect(final.newline).toBe(false);
+      expect(final.total).toBeLessThan(BIG.length);
       expect(run.lines.filter((line) => line["id"] === "m")).toEqual([expect.objectContaining({ ok: false, exit: 130, code: "interrupted" })]);
     });
 
     test(`${label}: a fully sent request that is cancelled and then times out sends its cancel once`, async () => {
-      const mock = await pausedDaemon("once", "t208r3-once");
-      const stdio = openStdio(exe, mock.dir, "once", "t208r3-once", { ARDIA_TEST_STDIO_DEADLINE_MS: "500" });
+      const deadline = 500;
+      const probe = await probeDaemon("once", "t208r4-once", "lines");
+      const stdio = openStdio(exe, probe.dir, "once", "t208r4-once", { ARDIA_TEST_STDIO_DEADLINE_MS: String(deadline) });
       await stdio.send({ id: "g", argv: ["get", "title"] });
-      await until(() => mock.connections() > 0, 15_000, "the client to connect");
-      await Bun.sleep(150);
+      const sentAt = performance.now();
+      await until(() => (probe.status()?.lines ?? []).some((line) => line.includes('"argv"')), 15_000, "the daemon to receive the whole request");
       await stdio.send({ cancel: "g" });
-      await Bun.sleep(1_000);
+      await until(() => stdio.replies().some((line) => line["id"] === "g"), 10_000, "the client to answer the cancelled request");
+      await until(() => performance.now() - sentAt > deadline * 3, deadline * 4, "the request's deadline to pass");
       const run = await stdio.finish();
-      mock.resume();
-      await until(() => mock.closed() >= mock.connections(), 10_000, "the daemon to read everything the client wrote");
+      await until(() => probe.status()?.state === "closed", 10_000, "the client to close its connection");
       expect(run.lines.filter((line) => line["id"] === "g").length).toBe(1);
-      const cancels = mock
-        .raw()
-        .split("\n")
-        .filter((line) => line.startsWith('{"cancel":'));
-      expect(cancels.length).toBe(1);
+      expect((probe.status() as ProbeStatus).cancels).toBe(1);
     });
 
     test(`${label}: a malformed line is refused with a null id, never echoing the id it carried`, async () => {

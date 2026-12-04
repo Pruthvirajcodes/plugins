@@ -28,7 +28,7 @@ import { closeCaptures } from "../capture/close.ts";
 import { type Caller, parseCaller } from "./announce.ts";
 import { log } from "./log.ts";
 import { canonical } from "./names.ts";
-import { type Answer, encodeAnswer, joinedBatch, MAX_REQUEST, MAX_RESPONSE, type Options, pyValue, render, replyBytes, Result, timedOut } from "./render.ts";
+import { type Answer, encodeAnswer, joinedBatch, MAX_REQUEST, MAX_RESPONSE, type Options, pyValue, render, replyBytes, replyFloorBytes, Result, timedOut } from "./render.ts";
 import { redact } from "../../redact.ts";
 import { stripLoneSurrogates } from "../untrusted.ts";
 import { parseText } from "../../json.ts";
@@ -113,6 +113,7 @@ export class Daemon {
   cleanupTimeout = CLEANUP_TIMEOUT;
   closeTimeout = CLEANUP_TIMEOUT;
   socketDrainTimeout = SOCKET_DRAIN_TIMEOUT;
+  replyLimit = MAX_RESPONSE;
   responseLimits: ResponseLimits = {
     connection: CONNECTION_RESPONSE_BUDGET,
     daemon: DAEMON_RESPONSE_BUDGET,
@@ -725,11 +726,12 @@ export class Daemon {
     }
     if (reqId !== null) fields.push(["req_id", BigInt(reqId)]);
     fields.push(["daemon", `ts/${cliVersion()}`]);
-    const estimate = replyBytes(code, out, err, fields, body ? body.length : null);
-    if (estimate > MAX_RESPONSE) return encodeAnswer(code, out, err, fields, MAX_RESPONSE, argv0, asJson, estimate);
-    if (admit !== undefined) await admit(estimate);
+    const bodyLength = body ? body.length : null;
+    const floor = replyFloorBytes(out, err, fields, bodyLength);
+    if (floor > this.replyLimit) return encodeAnswer(code, out, err, fields, this.replyLimit, argv0, asJson, floor);
+    if (admit !== undefined) await admit(Math.min(replyBytes(code, out, err, fields, bodyLength), this.replyLimit));
     if (body) fields.unshift(["body", Buffer.from(body).toString("base64")], ["body_bytes", BigInt(body.length)]);
-    return encodeAnswer(code, out, err, fields, MAX_RESPONSE, argv0, asJson);
+    return encodeAnswer(code, out, err, fields, this.replyLimit, argv0, asJson);
   }
 
   private async handlePersistent(socket: net.Socket, first: Request, initialTail: Buffer): Promise<void> {

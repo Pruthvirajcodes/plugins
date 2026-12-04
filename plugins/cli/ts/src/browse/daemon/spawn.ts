@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { dumps, type JsonObject } from "../../json.ts";
 import { utf8 } from "../../pystr.ts";
 import { EndpointError, envEndpoint } from "../endpoint.ts";
-import { closeFd, lockHeld, O_CREAT, O_RDONLY, O_WRONLY, openPrivateFile } from "../paths.ts";
+import { closeFd, entryInfo, lockHeld, O_CREAT, O_RDONLY, O_WRONLY, openPrivateFile } from "../paths.ts";
 
 export const START_TIMEOUT_MS = 15_000;
 const LOG_TAIL = 2000;
@@ -49,7 +49,10 @@ export type Spawned = {
   readonly closeReady?: () => void;
   exited(): boolean;
   failure?(): Error | null;
+  status?(): ExitStatus | null;
 };
+
+export type ExitStatus = { code: number | null; signal: NodeJS.Signals | null };
 
 export function spawnDaemon(dir: number, key: string, config: JsonObject, choice: DaemonChoice): Spawned {
   const [program, args] = choice.kind === "ts" ? [choice.program, ["daemon"]] : [choice.python, ["-I", "-c", choice.code]];
@@ -67,6 +70,7 @@ export function spawnDaemon(dir: number, key: string, config: JsonObject, choice
   }
   let exited = false;
   let failure: Error | null = null;
+  let status: ExitStatus | null = null;
   let readyClosed = false;
   let resolveReady: (() => void) | null = null;
   const readyStream = useReadyPipe ? (child.stdio[3] ?? null) : null;
@@ -95,7 +99,8 @@ export function spawnDaemon(dir: number, key: string, config: JsonObject, choice
   } else {
     finishReady();
   }
-  child.once("exit", () => {
+  child.once("exit", (code, signal) => {
+    status = { code, signal };
     exited = true;
     finishReady();
   });
@@ -116,7 +121,7 @@ export function spawnDaemon(dir: number, key: string, config: JsonObject, choice
     stdin.end(utf8(dumps(prepared.config, "spaced")), () => resolve());
   });
   child.unref();
-  return { child, written, ...(ready !== undefined ? { ready, closeReady: finishReady } : {}), exited: () => exited, failure: () => failure };
+  return { child, written, ...(ready !== undefined ? { ready, closeReady: finishReady } : {}), exited: () => exited, failure: () => failure, status: () => status };
 }
 
 export function logTail(dir: number, key: string): string {
@@ -140,6 +145,23 @@ export function logTail(dir: number, key: string): string {
   } finally {
     closeFd(fd);
   }
+}
+
+function lockFileThere(dir: number, key: string): boolean {
+  try {
+    entryInfo(dir, `${key}.lock`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function earlyExit(spawned: Spawned, dir: number, key: string): string {
+  const status = spawned.status?.() ?? null;
+  const how =
+    status === null ? "no exit status yet" : status.signal !== null ? `killed by ${status.signal}` : status.code === 0 ? "status 0, as when another process held the session lock" : `status ${status.code}`;
+  const lock = lockFileThere(dir, key) ? "the session lock file is there but nobody holds it" : "the session lock file was never made";
+  return `the ardia browse daemon exited before it listened (${how}; ${lock}): ${logTail(dir, key) || "no output"}`;
 }
 
 export function pollDelay(elapsedMs: number): number {
@@ -215,7 +237,7 @@ export async function awaitDaemon<T>(dir: number, key: string, spawned: Spawned,
         }
         const failed = spawned.failure?.() ?? null;
         if (failed !== null) throw new DaemonDidNotStart(`the ardia browse daemon couldn't be started: ${(failed as NodeJS.ErrnoException).code ?? failed.name}: ${failed.message}`);
-        if (!lockHeld(`${key}.lock`, dir)) throw new DaemonDidNotStart(`the ardia browse daemon exited before it listened: ${logTail(dir, key) || "no output"}`);
+        if (!lockHeld(`${key}.lock`, dir)) throw new DaemonDidNotStart(earlyExit(spawned, dir, key));
       }
       const remaining = left();
       if (remaining <= 0) break;

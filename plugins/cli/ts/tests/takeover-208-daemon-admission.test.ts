@@ -410,3 +410,91 @@ describe("a command word that can't be turned into text stays request-scoped", (
     expect(client.destroyed).toBe(false);
   });
 });
+
+describe("the reply size check rejects only what the encoded reply can't fit", () => {
+  test("a reply whose conservative estimate is over the limit but whose encoding fits is sent", async () => {
+    const daemon = daemonIn(scratch());
+    const out = `${"x".repeat(2000)}${"\ud800".repeat(500)}`;
+    (daemon as unknown as { execute: () => Promise<unknown> }).execute = async () => [0, out, "", null];
+    const encode = (daemon as unknown as { encodeRequest: Encoder }).encodeRequest.bind(daemon);
+    let estimate = -1;
+    daemon.replyLimit = 1 << 30;
+    const exact = (
+      await encode({ argv: ["x"], options: {} }, new AbortController(), 3, undefined, async (bytes) => {
+        estimate = bytes;
+      })
+    ).length;
+    expect(estimate).toBeGreaterThan(exact);
+    daemon.replyLimit = exact;
+    let admitted = -1;
+    const reply = await encode({ argv: ["x"], options: {} }, new AbortController(), 3, undefined, async (bytes) => {
+      admitted = bytes;
+    });
+    const answer = JSON.parse(reply.toString("utf8")) as Record<string, unknown>;
+    expect(answer["exit"]).toBe(0);
+    expect(reply.length).toBe(exact);
+    expect(admitted).toBe(exact);
+  });
+
+  test("a reply whose smallest possible encoding is over the limit is refused before any base64 is built", async () => {
+    const daemon = daemonIn(scratch());
+    daemon.replyLimit = 4096;
+    const body = new Uint8Array(4000);
+    (daemon as unknown as { execute: () => Promise<unknown> }).execute = async () => [0, "", "", body];
+    const realToString = Buffer.prototype.toString;
+    let base64Bytes = 0;
+    Buffer.prototype.toString = function (this: Buffer, encoding?: BufferEncoding, start?: number, end?: number) {
+      if (encoding === "base64") base64Bytes += this.length;
+      return realToString.call(this, encoding, start, end);
+    } as typeof Buffer.prototype.toString;
+    let admitted = -1;
+    let reply: Buffer;
+    try {
+      reply = await (daemon as unknown as { encodeRequest: Encoder }).encodeRequest({ argv: ["x"], options: {} }, new AbortController(), 9, undefined, async (bytes) => {
+        admitted = bytes;
+      });
+    } finally {
+      Buffer.prototype.toString = realToString;
+    }
+    expect(base64Bytes).toBe(0);
+    expect(admitted).toBe(-1);
+    expect(reply.length).toBeLessThanOrEqual(4096);
+    const answer = JSON.parse(reply.toString("utf8")) as Record<string, unknown>;
+    expect(String(answer["err"])).toContain("too large");
+    expect(answer["req_id"]).toBe(9);
+  });
+});
+
+describe("uncovered control replies never drop a connection holding an admitted reply", () => {
+  const limits: ResponseLimits = { connection: 1000, daemon: 120, highWater: 10_000, lowWater: 5_000, progressTimeout: 3600 };
+  const controlReply = (reqId: number) => Buffer.from(`${JSON.stringify({ exit: 1, out: "", err: "duplicate request id", code: "usage", req_id: reqId })}\n`);
+
+  test("with the daemon budget nearly full, control replies on holders and bystanders are refused and every admitted reply stays", async () => {
+    const budget = new ResponseBudget(
+      () => limits,
+      () => NO_TIMERS,
+    );
+    const signal = new AbortController().signal;
+    const holder = budget.open(stuckSocket());
+    const holderRelease = await budget.reserve(holder, 50, signal);
+    void holder.write(Buffer.alloc(50), { bytes: 50, release: holderRelease }).catch(() => {});
+    const mixed = budget.open(stuckSocket());
+    const mixedRelease = await budget.reserve(mixed, 40, signal);
+    void mixed.write(Buffer.alloc(40), { bytes: 40, release: mixedRelease }).catch(() => {});
+    void mixed.write(Buffer.alloc(20)).catch(() => {});
+    expect(budget.total).toBe(110);
+    const refusals: unknown[] = [];
+    for (const [outbound, reqId] of [[holder, 1], [mixed, 2]] as const) {
+      refusals.push(await outbound.write(controlReply(reqId)).then(() => null, (error: unknown) => error));
+    }
+    const oneShot = budget.open(stuckSocket());
+    refusals.push(await oneShot.write(Buffer.from(`${JSON.stringify({ recorded: false })}\n`)).then(() => null, (error: unknown) => error));
+    expect(refusals.every((error) => error !== null)).toBe(true);
+    expect(holder.dead).toBe(false);
+    expect(mixed.dead).toBe(false);
+    expect(holder.admittedQueued).toBe(50);
+    expect(mixed.admittedQueued).toBe(40);
+    expect(oneShot.dead).toBe(true);
+    expect(budget.total).toBe(110);
+  });
+});

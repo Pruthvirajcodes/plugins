@@ -368,6 +368,13 @@ export function replyBytes(code: number, out: string, err: string, fields: reado
   return total;
 }
 
+export function replyFloorBytes(out: string, err: string, fields: readonly [string, Value][], bodyLength: number | null = null): number {
+  let total = Buffer.byteLength(out, "utf8") + Buffer.byteLength(err, "utf8");
+  for (const [, value] of fields) if (typeof value === "string") total += Buffer.byteLength(value, "utf8");
+  if (bodyLength !== null) total += Math.ceil(bodyLength / 3) * 4;
+  return total;
+}
+
 export function encodeAnswer(
   code: number,
   out: string,

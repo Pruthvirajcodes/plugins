@@ -338,7 +338,7 @@ typedef struct {
 
 void stdio_argv_free(StdioArgv *a);
 bool stdio_str_eq(const StdioArgv *a, size_t idx, const char *lit);
-bool stdio_parse_id_token(JsonP *p, Buf *out);
+bool stdio_parse_id_token(JsonP *p, Buf *out, bool *too_long);
 bool stdio_parse_argv_array(JsonP *p, Buf *argv_json, StdioArgv *out_argv, bool *is_repl_script);
 const char *stdio_unsupported_reason(const StdioArgv *a, bool has_stdin);
 bool stdio_prepare_script_stdin(

@@ -77,6 +77,16 @@ async function sessionDaemon(dir: string, session: string, browser: FakeBrowser)
   return daemon;
 }
 
+function descriptorIs(fd: number): string {
+  try {
+    const info = fs.fstatSync(fd, { bigint: true });
+    const kind = info.isDirectory() ? "folder" : info.isSocket() ? "socket" : info.isFIFO() ? "pipe" : info.isFile() ? "file" : "other";
+    return `${kind} ${info.dev}:${info.ino}`;
+  } catch (error) {
+    return `unusable (${(error as NodeJS.ErrnoException).code ?? String(error)})`;
+  }
+}
+
 async function stdioClose(exe: string, dir: string, session: string): Promise<Record<string, unknown>> {
   const proc = Bun.spawn([exe, "browse", "--session", session, "stdio"], {
     env: { ...process.env, ARDIA_DATA_DIR: dir, ARDIA_BROWSE_BUILD: BUILD, ARDIA_TELEMETRY: "off" },
@@ -120,13 +130,19 @@ describe("a CLI tab two sessions share is handed off, then closed by the last se
       openerState.registry.noteUsing(INSTANCE, TAB);
       openerState.opened.add(TAB);
       otherState.registry.noteUsing(INSTANCE, TAB);
+      const browse = fs.statSync(path.join(dir, "Browse"), { bigint: true });
+      const held = { "sess-a": `folder ${browse.dev}:${browse.ino}`, "sess-b": `folder ${browse.dev}:${browse.ino}` };
+      const descriptors = () => ({ "sess-a": descriptorIs(opener.dirFd), "sess-b": descriptorIs(other.dirFd) });
+      expect(descriptors()).toEqual(held);
 
       const first = await stdioClose(exe, dir, "sess-a");
-      expect(first).toMatchObject({ id: "c", ok: true });
+      expect(first).toMatchObject({ id: "c", ok: true, out: "✓ Session sess-a closed (0 tabs it opened); left open: [t1], which session sess-b uses\n" });
       expect(closed).toEqual([]);
+      expect(descriptors()).toEqual(held);
 
       const second = await stdioClose(exe, dir, "sess-b");
-      expect(second).toMatchObject({ id: "c", ok: true });
+      expect(descriptors()).toEqual(held);
+      expect(second).toMatchObject({ id: "c", ok: true, out: "✓ Session sess-b closed (1 tab it opened)\n" });
       expect(closed).toEqual([TAB]);
     });
   }

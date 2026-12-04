@@ -14,6 +14,7 @@ const TS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BIN = process.env["ARDIA_T204_BIN"] ?? path.join(TS_DIR, "dist", "ardia-ts");
 const ADDON = path.join(TS_DIR, "dist", "ardia-libc.so");
 const PROBE = path.join(TS_DIR, "tests", "stdio-startup-cancel-probe.ts");
+const RESTART_PROBE = path.join(TS_DIR, "tests", "stdio-startup-restart-probe.ts");
 
 const cleanups: (() => void | Promise<void>)[] = [];
 
@@ -145,6 +146,58 @@ describe("cancelling the last request waiting on a daemon start ends that start"
     if (!aborted) throw new Error(`the daemon start was never aborted (connect log ${JSON.stringify(lines())}): ${stderr}`);
     expect(exited).toBe(true);
     expect(JSON.parse(out.trim().split("\n")[0] as string)).toMatchObject({ id: "a", ok: false, exit: 130, code: "interrupted" });
+  });
+
+  test("a request right after the cancel that abandoned a start, in the same stdin chunk, starts afresh and is answered", async () => {
+    const box = fs.realpathSync(fs.mkdtempSync(path.join("/tmp", "ardia-t208r4-")));
+    cleanups.push(() => fs.rmSync(box, { recursive: true, force: true }));
+    const marker = path.join(box, "connect.log");
+    const proc = Bun.spawn([process.execPath, RESTART_PROBE, marker], { cwd: TS_DIR, env: cleanEnv(box), stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    cleanups.push(() => {
+      try {
+        proc.kill("SIGKILL");
+      } catch {}
+    });
+    const lines = () => {
+      try {
+        return fs.readFileSync(marker, "utf8").trim().split("\n");
+      } catch {
+        return [] as string[];
+      }
+    };
+    const stdout: string[] = [];
+    const reader = proc.stdout.getReader();
+    const decoder = new TextDecoder();
+    const pump = (async () => {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) return;
+        stdout.push(decoder.decode(value, { stream: true }));
+      }
+    })();
+    const replies = () =>
+      stdout
+        .join("")
+        .split("\n")
+        .filter((line) => line.trim() !== "")
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+    proc.stdin.write(`${JSON.stringify({ id: "a", argv: ["get", "title"] })}\n`);
+    await proc.stdin.flush();
+    expect(await until(() => lines().includes("started 1"), 10_000)).toBe(true);
+    proc.stdin.write(`${JSON.stringify({ cancel: "a" })}\n${JSON.stringify({ id: "b", argv: ["get", "title"] })}\n`);
+    await proc.stdin.flush();
+    const answered = await until(() => replies().some((reply) => reply["id"] === "b"), 10_000);
+    await proc.stdin.end();
+    const exited = await Promise.race([proc.exited.then(() => true), Bun.sleep(10_000).then(() => false)]);
+    if (!exited) proc.kill("SIGKILL");
+    await pump.catch(() => {});
+    const stderr = await new Response(proc.stderr).text().catch(() => "");
+    if (!answered) throw new Error(`b was never answered (connect log ${JSON.stringify(lines())}, stdout ${JSON.stringify(stdout.join(""))}): ${stderr}`);
+    const byId = new Map(replies().map((reply) => [reply["id"], reply]));
+    expect(byId.get("a")).toMatchObject({ ok: false, exit: 130, code: "interrupted" });
+    expect(byId.get("b")).toMatchObject({ ok: true, exit: 0 });
+    expect(lines()).toEqual(["started 1", "aborted", "started 2"]);
+    expect(exited).toBe(true);
   });
 
   test("awaitDaemon with an aborted signal kills the child it spawned and fails with StartAborted", async () => {

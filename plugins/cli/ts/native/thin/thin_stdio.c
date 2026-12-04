@@ -349,10 +349,10 @@ int run_stdio_coprocess(int sock_fd, const StdioConfig *cfg) {
     }
 
     {
-      bool write_stuck = daemon_out_off < daemon_out.len;
       bool cut_off = false;
       bool cut_by_cancel = false;
       size_t expired = stdio_expire_slots(slots, &in_flight, &daemon_out, &stdout_out, now_ms(), &cut_off, &cut_by_cancel);
+      bool write_stuck = daemon_out_off < daemon_out.len;
       if (cut_off && sock_fd >= 0) {
         close(sock_fd);
         sock_fd = -1;

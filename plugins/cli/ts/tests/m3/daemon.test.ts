@@ -71,7 +71,7 @@ describe("spawn from the TS client", () => {
       const started = performance.now();
       const failure = await awaitDaemon(dir, keyOf("bad"), spawned, () => connectSession(found.data, keyOf("bad"))).catch((error: unknown) => error);
       expect(failure).toBeInstanceOf(DaemonDidNotStart);
-      expect(String((failure as Error).message)).toBe("the ardia browse daemon exited before it listened: ardia-ts daemon: key must be 24 lowercase hex digits");
+      expect(String((failure as Error).message)).toBe("the ardia browse daemon exited before it listened (status 2; the session lock file was never made): ardia-ts daemon: key must be 24 lowercase hex digits");
       expect(performance.now() - started).toBeLessThan(10_000);
     } finally {
       closeFd(dir);
