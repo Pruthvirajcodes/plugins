@@ -93,6 +93,7 @@ export class TextExtractor {
   private preBuf: string[] = [];
   private preLang = "";
   private linkHref: string | null = null;
+  private preHref: string | null = null;
   private linkBuf: string[] | null = null;
   title = "";
   private inTitle = false;
@@ -137,10 +138,14 @@ export class TextExtractor {
   private finishPre(): void {
     const code = this.preBuf.join("").replace(/^\r?\n/u, "").replace(/\r\n/gu, "\n").replace(/\n+$/u, "");
     const lang = this.preLang;
+    const href = this.preHref;
     this.preBuf = [];
     this.preLang = "";
+    this.preHref = null;
     this.preDepth = 0;
     if (!code) return;
+    const label = pyStrip(collapseSpaces(code.split("\n").find((line) => pyStrip(line) !== "") ?? ""));
+    if (href !== null && label) this.lines.push(label === href ? href : `[${label}](${href})`);
     const fence = codeFence(code);
     this.lines.push(`${fence}${lang}`, code, fence);
   }
@@ -182,6 +187,11 @@ export class TextExtractor {
       return;
     }
     if (this.readable && tag === "pre") {
+      const bareHref = this.linkBuf !== null && pyStrip(this.linkBuf.join("")) === "" ? this.linkHref : null;
+      if (bareHref !== null) {
+        this.linkBuf = null;
+        this.linkHref = null;
+      }
       if (this.rowCells !== null || this.cellBuf !== null) {
         this.finishRow();
         this.nestedTable = 0;
@@ -190,6 +200,7 @@ export class TextExtractor {
       this.preDepth = 1;
       this.preBuf = [];
       this.preLang = codeLanguage(attrs);
+      this.preHref = bareHref;
       return;
     }
     if (this.readable && tag === "a" && this.preDepth === 0) {

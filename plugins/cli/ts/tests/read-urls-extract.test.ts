@@ -61,6 +61,18 @@ describe("read-urls HTML extraction preserves fenced code blocks and links", () 
     expect(content).toContain("[See](https://docs.example/snippet)");
   });
 
+  test("a link whose whole label is a code block keeps its destination, labelled with the code's first line", () => {
+    const html = `<p>Install:</p><a href="/snippet"><pre>  npm install ardia\n  ardia browse open</pre></a><p>after</p>`;
+    const { content } = extractHtml(html, true, false, "https://docs.example/");
+    expect(content).toContain("[npm install ardia](https://docs.example/snippet)\n```\n  npm install ardia\n  ardia browse open\n```");
+    expect(content).toContain("after");
+  });
+
+  test("a code-block link to a dropped scheme keeps the code and no link", () => {
+    const { content } = extractHtml(`<a href="javascript:run()"><pre>run()</pre></a>`, true, false, "https://docs.example/");
+    expect(content).toBe("```\nrun()\n```");
+  });
+
   test("keeps code inside pre untouched by link formatting", () => {
     const html = `<pre><code class="lang-html"><a href="/a">hi</a></code></pre>`;
     const { content } = extractHtml(html, true, false, "https://docs.example/");
