@@ -58,6 +58,7 @@ export const FLAGS = new Set([
   "script_repl", "script_repl_auto_tab", "script_repl_autoclose", "script_repl_lost", "script_repl_reset", "script_repl_logs_spilled", "script_repl_value_spilled", "script_tab_detached",
   "snapshot_budget_trimmed", "snapshot_modal_scoped", "snapshot_hidden_text_dropped", "snapshot_closed_shadow", "snapshot_dom_depth_retry", "snapshot_find", "snapshot_paired", "snapshot_paired_unstable",
   "did_you_mean", "perf_crux", "logpoint_source_mapped",
+  "find_visible_text_match", "find_within", "act_within", "borrowed_nav_tracked",
   "batch_ref_healed", "batch_ref_ambiguous", "batch_ref_missing", "here", "here_read", "form", "query", "query_fields", "read_urls", "find_is", "field_label_fallback", "script_steps_shown", "snapshot_lean_trimmed", "help_in_daemon", "read_urls_deadline", "batch_ref_not_followed",
   "drag_interception_unavailable", "drag_synthetic", "edit_cell", "fill_otp", "hover_revealed", "mcp_session_registered",
   "script_display_capped", "script_display_refused", "fill_otp_profile", "snapshot_child_frames",

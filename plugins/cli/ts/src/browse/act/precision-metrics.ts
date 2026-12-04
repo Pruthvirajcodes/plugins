@@ -23,6 +23,9 @@ export const PRECISION_FLAGS: ReadonlySet<string> = new Set([
   "settle_ignored_streams",
   "settle_throttle_scaled",
   "navigation_net_error",
+  "fill_trimmed_autofill",
+  "dialog_enable_blocked",
+  "input_confirmed_by_state",
 ]);
 
 export const PRECISION_COUNTS: ReadonlySet<string> = new Set(["obstruction_refusals", "drift_refusals", "dialog_blocked_actions", "retry_refusals"]);

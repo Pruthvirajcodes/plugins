@@ -78,6 +78,14 @@ export const TS_ONLY_FLAGS: readonly string[] = [
   "script_display_refused",
   "fill_otp_profile",
   "snapshot_child_frames",
+  "dom_snapshot_used",
+  "dom_snapshot_refused",
+  "settle_ignored_background",
+  "frame_point_unconfirmed",
+  "find_visible_text_match",
+  "find_within",
+  "act_within",
+  "borrowed_nav_tracked",
 ];
 
 export const TS_ONLY_COUNTS: readonly string[] = ["batch_refs_healed", "failed_step_index", "form_fields", "query_rows", "read_urls_count", "read_urls_failed", "fill_otp_boxes", "hover_revealed_items", "script_calls", "script_concurrent_peak", "script_display_images", "snapshot_child_frame_count", "script_receipts_skipped", "script_repl_autoclosed", "script_repl_runs", "snapshot_find_matches", "snapshot_lean_lines", "snapshot_lines_dropped", "snapshot_new_lines", "snapshot_oopif_count"];

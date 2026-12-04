@@ -1162,7 +1162,7 @@ export async function click(
     "The click",
     element,
     primed,
-    clickStateChanged(page, element),
+    clickStateChanged(page, element, count),
   );
 }
 

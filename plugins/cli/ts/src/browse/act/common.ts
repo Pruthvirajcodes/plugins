@@ -49,7 +49,13 @@ export function delivered(now: Counts, before: Counts, name: string): number {
   return Math.max(...name.split("|").map((part) => Number(now[part] ?? 0) - Number(before[part] ?? 0)));
 }
 
-export type Postcondition = { prepare: () => Promise<void>; landed: (partial?: boolean) => Promise<boolean> };
+export type Postcondition = {
+  prepare: () => Promise<void>;
+  landed: (partial?: boolean) => Promise<boolean>;
+  confirmedBy: string;
+  requires?: Needs;
+  unseenOk?: boolean;
+};
 
 const CLICK_STATE_JS = `(el) => {
   if (!el || !el.isConnected) return null;
@@ -65,26 +71,35 @@ const CLICK_STATE_JS = `(el) => {
   };
 }`;
 
-export function clickStateChanged(page: Page, element: Element): Postcondition {
-  let before: Record<string, unknown> | null = null;
-  const read = async (): Promise<Record<string, unknown> | null> => {
+type ClickState = { kind: "state"; state: Record<string, unknown> } | { kind: "detached" } | { kind: "unknown" };
+
+export function clickStateChanged(page: Page, element: Element, presses = 1): Postcondition {
+  let before: ClickState = { kind: "unknown" };
+  const read = async (): Promise<ClickState> => {
+    let value: unknown;
     try {
-      const value = await page.call(CLICK_STATE_JS, [element], { frame: element.frame, read: true });
-      return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+      value = await page.call(CLICK_STATE_JS, [element], { frame: element.frame, read: true });
     } catch (error) {
-      if (error instanceof BrowseError && !(error instanceof ConnectionLost)) return null;
+      if (error instanceof BrowseError && !(error instanceof ConnectionLost)) return { kind: "unknown" };
       throw error;
     }
+    if (value === null) return { kind: "detached" };
+    return typeof value === "object" && !Array.isArray(value) ? { kind: "state", state: value as Record<string, unknown> } : { kind: "unknown" };
   };
   return {
+    confirmedBy: "input_confirmed_by_state",
+    requires: { "mousedown|pointerdown": presses },
+    unseenOk: presses === 1,
     prepare: async () => {
       before = await read();
     },
     landed: async (partial = false) => {
-      if (before === null) return false;
+      if (before.kind !== "state") return false;
+      const was = before.state;
       const after = await read();
-      if (after === null) return partial;
-      return Object.keys(before).some((key) => before![key] !== after[key]);
+      if (after.kind === "detached") return partial;
+      if (after.kind !== "state") return false;
+      return Object.keys(was).some((key) => was[key] !== after.state[key]);
     },
   };
 }
@@ -100,6 +115,7 @@ export function textInserted(page: Page, frame: string | null, text: string): Po
     }
   };
   return {
+    confirmedBy: "input_confirmed_by_text",
     prepare: async () => {
       ready = await probe(false);
     },
@@ -188,16 +204,18 @@ export async function expectInput<T>(
       return result;
     }
     const anyDelivered = names.some((name) => delivered(now, before, name) > 0);
-    if (postcondition !== null && anyDelivered && monotonic() - started >= 0.1 && (await postcondition.landed(true))) {
+    const required = postcondition === null || Object.entries(postcondition.requires ?? {}).every(([name, wanted]) => delivered(now, before, name) >= wanted);
+    if (postcondition !== null && required && anyDelivered && monotonic() - started >= 0.1 && (await postcondition.landed(true))) {
       if (delivered(now, before, "mousedown") < delivered(now, before, "pointerdown")) flag("input_mouse_events_cancelled", true);
+      flag(postcondition.confirmedBy, true);
       return result;
     }
     if (monotonic() >= deadline) {
       const listed = missing.flatMap((name) => name.split("|")).join(" or ");
       if (names.every((name) => delivered(now, before, name) === 0)) {
         if (names.some((name) => KEY_EVENTS.some((key) => name.includes(key))) && (await focusInOtherFrame(page, frame))) return result;
-        if (postcondition !== null && (await postcondition.landed(false))) {
-          flag("input_confirmed_by_text", true);
+        if (postcondition !== null && postcondition.unseenOk !== false && (await postcondition.landed(false))) {
+          flag(postcondition.confirmedBy, true);
           return result;
         }
         if (element !== null && !(await stillAttached(page, element))) {
@@ -206,8 +224,9 @@ export async function expectInput<T>(
         flagLost(needs);
         throw new BrowseError(fill(NOT_DELIVERED, { action, missing: names.join("/").replaceAll("|", "/") }), { missing }, "input_not_delivered");
       }
-      if (postcondition !== null && (await postcondition.landed(true))) {
+      if (postcondition !== null && required && (await postcondition.landed(true))) {
         if (delivered(now, before, "mousedown") < delivered(now, before, "pointerdown")) flag("input_mouse_events_cancelled", true);
+        flag(postcondition.confirmedBy, true);
         return result;
       }
       throw new OutcomeUnknown(action.toLowerCase(), fill(PARTLY_DELIVERED, { missing: listed }));
