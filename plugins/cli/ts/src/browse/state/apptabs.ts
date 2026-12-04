@@ -3,7 +3,7 @@ import net from "node:net";
 import path from "node:path";
 import { peerUid } from "../../libc.ts";
 import { LINUX, uid } from "../../paths.ts";
-import { Cancelled, currentSignal, sleep } from "../cdp/cancel.ts";
+import { Cancelled, currentSignal, sleep, untilCancelled } from "../cdp/cancel.ts";
 import { BrowseError } from "../daemon-errors.ts";
 import { announcePath, type Caller, PROTOCOL, SOCKET_FILE, wire } from "../daemon/announce.ts";
 import type { Endpoint } from "../endpoint.ts";
@@ -171,10 +171,16 @@ export function controlCall(
   });
 }
 
-export async function appCall(state: AppTabState, method: string, params: Record<string, unknown> | null, timeout = WINDOWS_TIMEOUT): Promise<unknown> {
+export async function appCall(
+  state: AppTabState,
+  method: string,
+  params: Record<string, unknown> | null,
+  timeout = WINDOWS_TIMEOUT,
+  signal: AbortSignal | null = currentSignal(),
+): Promise<unknown> {
   const file = controlSocket(state);
   if (file === null) throw new ControlRefused("unreachable", "this connection has no control socket");
-  return controlCall(file, state.caller, method, params, timeout);
+  return controlCall(file, state.caller, method, params, timeout, signal);
 }
 
 export async function appWindows(state: AppTabState, timeout = WINDOWS_TIMEOUT * 2): Promise<unknown[] | null> {
@@ -289,11 +295,28 @@ async function appTabAsleep(state: AppTabState, appTab: string, row: AppRow): Pr
   return null;
 }
 
+function openedAppTab(reply: unknown): string | null {
+  const results = record(reply)["results"];
+  const first = Array.isArray(results) ? record(results[0]) : {};
+  const tabs = first["tabs"];
+  return Array.isArray(tabs) && typeof tabs[0] === "string" && tabs[0] ? tabs[0] : null;
+}
+
 export async function openProfileTab(state: AppTabState, profile: string): Promise<string> {
   let reply: unknown;
+  const opening = appCall(state, "apply", { ops: [{ op: "open", urls: ["about:blank"], profile, activate: false }] }, WINDOWS_TIMEOUT * 2, null);
   try {
-    reply = await appCall(state, "apply", { ops: [{ op: "open", urls: ["about:blank"], profile, activate: false }] }, WINDOWS_TIMEOUT * 2);
+    reply = await untilCancelled(opening);
   } catch (error) {
+    if (error instanceof Cancelled) {
+      opening.then(
+        (late) => {
+          const appTabId = openedAppTab(late);
+          if (appTabId !== null) void closeAppTab(state, appTabId);
+        },
+        () => {},
+      );
+    }
     if (error instanceof ControlRefused) {
       if (error.code === "unreachable" || error.code === "not_connected") {
         throw new BrowseError("--profile needs a running Ardia with control enabled (not available over plain --port/--ws)", null, "policy_refused");
@@ -305,17 +328,14 @@ export async function openProfileTab(state: AppTabState, profile: string): Promi
     }
     throw error;
   }
-  const results = record(reply)["results"];
-  const first = Array.isArray(results) ? record(results[0]) : {};
-  const tabs = first["tabs"];
-  const appTabId = Array.isArray(tabs) && typeof tabs[0] === "string" && tabs[0] ? tabs[0] : null;
+  const appTabId = openedAppTab(reply);
   if (appTabId === null) throw new BrowseError(`Ardia didn't return a tab id when opening in profile ${profile}`, null, "failed");
   await appCall(state, "apply", { ops: [{ op: "tab.wake", tabs: [appTabId] }] }, WINDOWS_TIMEOUT).catch(() => null);
   return appTabId;
 }
 
 export async function closeAppTab(state: AppTabState, appTabId: string): Promise<void> {
-  await appCall(state, "apply", { ops: [{ op: "tab.close", tabs: [appTabId] }] }, WINDOWS_TIMEOUT).catch(() => null);
+  await appCall(state, "apply", { ops: [{ op: "tab.close", tabs: [appTabId] }] }, WINDOWS_TIMEOUT, null).catch(() => null);
 }
 
 export async function appTabTarget(state: AppTabState, appTab: string, options: { waitSeconds?: number; pollSeconds?: number } = {}): Promise<Found> {

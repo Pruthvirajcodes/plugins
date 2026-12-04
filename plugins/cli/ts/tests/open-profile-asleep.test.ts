@@ -7,7 +7,8 @@ import path from "node:path";
 import { splitGlobals } from "../src/browse/args.ts";
 import { dispatch } from "../src/browse/commands/all.ts";
 import { Ctx } from "../src/browse/commands/ctx.ts";
-import { appTabTarget, type AppTabState } from "../src/browse/state/apptabs.ts";
+import { Cancelled, withSignal } from "../src/browse/cdp/cancel.ts";
+import { appTabTarget, type AppTabState, closeAppTab, openProfileTab } from "../src/browse/state/apptabs.ts";
 import { State } from "../src/browse/state/state.ts";
 import { FakeBrowser } from "./m3/core-helpers.ts";
 
@@ -217,3 +218,71 @@ describe("appTabTarget distinguishes freshly opened, chrome-error, and asleep ta
     expect(windowsCalls).toBe(1);
   });
 });
+
+describe("cancelling a profile tab never orphans it", () => {
+  const closesOf = (calls: { method: string; params: Record<string, unknown> | undefined }[]) =>
+    calls.filter((call) => call.method === "apply" && (call.params?.["ops"] as Record<string, unknown>[])[0]?.["op"] === "tab.close").map((call) => (call.params?.["ops"] as Record<string, unknown>[])[0]?.["tabs"]);
+
+  test("the cleanup close still reaches Ardia when the command was already cancelled", async () => {
+    const calls: { method: string; params: Record<string, unknown> | undefined }[] = [];
+    const { dir } = await startControlServer((method, params) => {
+      calls.push({ method, params });
+      return { ok: true, results: [] };
+    });
+    const aborted = new AbortController();
+    aborted.abort();
+    await withSignal(aborted.signal, () => closeAppTab(fakeAppState(dir, new Map()), "tab-orphan"));
+    expect(closesOf(calls)).toEqual([["tab-orphan"]]);
+  });
+
+  test("a tab Ardia opens after the command was cancelled mid-request is closed when its reply arrives", async () => {
+    const calls: { method: string; params: Record<string, unknown> | undefined }[] = [];
+    let answerOpen: (() => void) | null = null;
+    const opened = new Promise<void>((resolve) => {
+      answerOpen = resolve;
+    });
+    const slow = await startSlowOpen(opened, calls);
+    const controller = new AbortController();
+    const pending = withSignal(controller.signal, () => openProfileTab(fakeAppState(slow, new Map()), "work"));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    controller.abort();
+    await expect(pending).rejects.toBeInstanceOf(Cancelled);
+    (answerOpen as unknown as () => void)();
+    for (let tries = 0; tries < 50 && closesOf(calls).length === 0; tries += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(closesOf(calls)).toEqual([["tab-late"]]);
+  });
+});
+
+async function startSlowOpen(opened: Promise<void>, calls: { method: string; params: Record<string, unknown> | undefined }[]): Promise<string> {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ardia-ctrl-")));
+  dirs.push(dir);
+  const socketPath = path.join(dir, "ArdiaControl.sock");
+  const server = net.createServer((socket) => {
+    let buf = "";
+    socket.on("error", () => {});
+    socket.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      for (let at = buf.indexOf("\n"); at >= 0; at = buf.indexOf("\n")) {
+        const line = buf.slice(0, at);
+        buf = buf.slice(at + 1);
+        const msg = JSON.parse(line) as { id: number; method: string; params?: Record<string, unknown> };
+        if (msg.method === "hello") {
+          socket.write(`${JSON.stringify({ id: msg.id, result: { app: "Ardia", version: "0.2.50", protocol: 4 } })}\n`);
+          continue;
+        }
+        calls.push({ method: msg.method, params: msg.params });
+        const op = (msg.params?.["ops"] as Record<string, unknown>[] | undefined)?.[0]?.["op"];
+        if (op === "open") {
+          void opened.then(() => {
+            if (!socket.destroyed) socket.write(`${JSON.stringify({ id: msg.id, result: { ok: true, results: [{ op: "open", tabs: ["tab-late"] }] } })}\n`);
+          });
+        } else {
+          socket.write(`${JSON.stringify({ id: msg.id, result: { ok: true, results: [] } })}\n`);
+        }
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+  servers.push(server);
+  return dir;
+}
