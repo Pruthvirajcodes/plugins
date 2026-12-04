@@ -30,6 +30,37 @@ describe("read-urls HTML extraction preserves fenced code blocks and links", () 
     expect(content).toContain("[Start](https://docs.example/ref/guide/start) | [Next](https://docs.example/next)");
   });
 
+  test("drops links whose scheme only shows after the URL parser strips tabs, newlines and controls, with or without a base", () => {
+    const hrefs = ["java&#9;script:alert(1)", "java&#10;script:alert(1)", "java\nscript:alert(1)", " JavaScript:alert(1)", "&#1;javascript:alert(1)", "vbscript:x", "data:text/html,x", "file:///etc/hosts", "blob:https://a.test/x"];
+    for (const base of ["https://docs.example/", ""]) {
+      for (const href of hrefs) {
+        const { content } = extractHtml(`<p><a href="${href}">label</a></p>`, true, false, base);
+        expect(content).toBe("label");
+      }
+    }
+  });
+
+  test("keeps web, mail and relative links, resolving relative ones only when there is a base", () => {
+    const html = `<p><a href="https://a.test/x">web</a> <a href="mailto:me@a.test">mail</a> <a href="/docs/api">rel</a></p>`;
+    expect(extractHtml(html, true, false, "https://docs.example/").content).toBe("[web](https://a.test/x) [mail](mailto:me@a.test) [rel](https://docs.example/docs/api)");
+    expect(extractHtml(html, true, false, "").content).toBe("[web](https://a.test/x) [mail](mailto:me@a.test) [rel](/docs/api)");
+  });
+
+  test("code in a table cell keeps its fence and indentation", () => {
+    const html = `<table><tr><td>Install</td><td><pre><code class="language-sh">npm i ardia\n  --save</code></pre></td></tr><tr><td>Run</td><td>ardia</td></tr></table>`;
+    const { content } = extractHtml(html, true, false, "https://docs.example/");
+    expect(content).toContain("```sh\nnpm i ardia\n  --save\n```");
+    expect(content).toContain("Install");
+    expect(content).toContain("Run | ardia");
+  });
+
+  test("code inside a link keeps its fence and indentation", () => {
+    const html = `<p><a href="/snippet">See <pre>  a = 1\n    b = 2</pre></a> after</p>`;
+    const { content } = extractHtml(html, true, false, "https://docs.example/");
+    expect(content).toContain("```\n  a = 1\n    b = 2\n```");
+    expect(content).toContain("[See](https://docs.example/snippet)");
+  });
+
   test("keeps code inside pre untouched by link formatting", () => {
     const html = `<pre><code class="lang-html"><a href="/a">hi</a></code></pre>`;
     const { content } = extractHtml(html, true, false, "https://docs.example/");

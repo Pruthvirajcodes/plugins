@@ -66,15 +66,18 @@ function codeFence(code: string): string {
   return "`".repeat(maxRun + 1);
 }
 
+const LINK_SCHEMES: ReadonlySet<string> = new Set(["http:", "https:", "mailto:", "tel:", "ftp:"]);
+
 function resolveHref(raw: string | null, baseUrl: string): string | null {
   if (raw === null) return null;
   const trimmed = pyStrip(raw);
-  if (!trimmed || trimmed.startsWith("#") || /^(?:javascript|vbscript|data):/iu.test(trimmed)) return null;
-  if (baseUrl) {
-    try {
-      return new URL(trimmed, baseUrl).href.replaceAll(")", "%29");
-    } catch {}
-  }
+  if (!trimmed || trimmed.startsWith("#")) return null;
+  let parsed: URL | null = null;
+  try {
+    parsed = baseUrl ? new URL(trimmed, baseUrl) : new URL(trimmed);
+  } catch {}
+  if (parsed !== null) return LINK_SCHEMES.has(parsed.protocol) ? parsed.href.replaceAll(")", "%29") : null;
+  if (/^[a-z][a-z0-9+.-]*:/iu.test(trimmed.replace(/[\u0000-\u0020]/gu, ""))) return null;
   return trimmed.replace(/\s+/gu, "%20").replaceAll(")", "%29");
 }
 
@@ -178,6 +181,17 @@ export class TextExtractor {
       else if (tag === "code" && !this.preLang && this.preBuf.every((part) => !pyStrip(part))) this.preLang = codeLanguage(attrs);
       return;
     }
+    if (this.readable && tag === "pre") {
+      if (this.rowCells !== null || this.cellBuf !== null) {
+        this.finishRow();
+        this.nestedTable = 0;
+      }
+      this.flush();
+      this.preDepth = 1;
+      this.preBuf = [];
+      this.preLang = codeLanguage(attrs);
+      return;
+    }
     if (this.readable && tag === "a" && this.preDepth === 0) {
       this.finishLink();
       const href = resolveHref(attrValue(attrs, "href"), this.baseUrl);
@@ -209,13 +223,6 @@ export class TextExtractor {
         if (BLOCK.has(tag) || HEADING.test(tag) || tag === "li") this.cellBuf.push(" ");
         return;
       }
-    }
-    if (this.readable && tag === "pre") {
-      this.flush();
-      this.preDepth = 1;
-      this.preBuf = [];
-      this.preLang = codeLanguage(attrs);
-      return;
     }
     if (this.readable && tag === "tr") {
       this.finishRow();
