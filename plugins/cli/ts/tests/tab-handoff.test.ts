@@ -339,6 +339,16 @@ describe("hand-offs stay whole across upgrades, stale reads and crashes", () => 
     return { regA, regB };
   }
 
+  function dieWhenNaming(registry: Registry, target: string, newOwnerKey: string): void {
+    const dying = registry as unknown as { persistRegistry: (name: string, dir: number, data: Map<string, unknown>) => void };
+    const persist = dying.persistRegistry.bind(registry);
+    dying.persistRegistry = (name, dir, data) => {
+      const owner = (data.get("opened") as Map<string, Map<string, unknown>> | undefined)?.get(target);
+      if (owner?.get("key") === newOwnerKey) throw new Error("the process died here");
+      persist(name, dir, data);
+    };
+  }
+
   function restartedState(fd: number, key: string, owner: string, session: string): State {
     const state = new State(
       { session, key, owner, browseFd: fd, dataDir: null, dataRoot: null, noAutoDialog: false, pinTab: false },
@@ -428,10 +438,7 @@ describe("hand-offs stay whole across upgrades, stale reads and crashes", () => 
     const lockB = takeLock(`${keyB}.lock`, fd);
     try {
       const { regA, regB } = shared(fd, keyA, keyB);
-      const dying = regA as unknown as { persistRegistry: (...args: unknown[]) => void };
-      dying.persistRegistry = () => {
-        throw new Error("the process died here");
-      };
+      dieWhenNaming(regA, "T1", keyB);
       expect(() => regA.reserveCloseOrHandoff("inst", "T1")).toThrow("the process died here");
       expect(regB.sessionTabs().get("app-1")?.target).toBe("T1");
       const sameBuild = new Registry(fd, keyA, "sess-a", ownerA);
@@ -446,7 +453,7 @@ describe("hand-offs stay whole across upgrades, stale reads and crashes", () => 
     }
   });
 
-  test("the hand-off recipient keeps a tab whose saved record it holds when the old owner restarts on the same key before it recovers", () => {
+  test("the hand-off recipient keeps and closes a tab whose saved record it holds when the old owner restarts on the same key before it recovers", () => {
     const fd = browseDir(scratchDir());
     const keyA = "6f".repeat(12);
     const keyB = "7a".repeat(12);
@@ -454,10 +461,7 @@ describe("hand-offs stay whole across upgrades, stale reads and crashes", () => 
     const lockB = takeLock(`${keyB}.lock`, fd);
     try {
       const { regA, regB } = shared(fd, keyA, keyB);
-      const dying = regA as unknown as { persistRegistry: (...args: unknown[]) => void };
-      dying.persistRegistry = () => {
-        throw new Error("the process died here");
-      };
+      dieWhenNaming(regA, "T1", keyB);
       expect(() => regA.reserveCloseOrHandoff("inst", "T1")).toThrow("the process died here");
       const sameBuild = new Registry(fd, keyA, "sess-a", ownerA);
       expect(regB.adoptOwned("inst", true)).toEqual(["T1"]);
@@ -465,8 +469,36 @@ describe("hand-offs stay whole across upgrades, stale reads and crashes", () => 
       recipient.noteAppTabs(new Map([["T1", "app-1"]]));
       expect(recipient.opened.has("T1")).toBe(true);
       expect(regB.sessionTabs().get("app-1")?.target).toBe("T1");
+      const closing = regB.reserveCloseOrHandoff("inst", "T1");
+      expect(closing).toEqual({ reserved: true, users: [], handedTo: null });
+      regB.finishClose("inst", "T1");
+      regB.updateSessionTabs(new Map(), ["app-1"]);
       expect(sameBuild.adoptOwned("inst")).toEqual([]);
+      expect(regB.adoptOwned("inst")).toEqual([]);
       expect(sameBuild.sessionTabs().size).toBe(0);
+      expect(regB.sessionTabs().size).toBe(0);
+    } finally {
+      closeFd(lockA);
+      closeFd(lockB);
+      closeFd(fd);
+    }
+  });
+
+  test("a session that dies while forget names the next owner leaves no stale use, so the recipient can close the tab", () => {
+    const fd = browseDir(scratchDir());
+    const keyA = "8b".repeat(12);
+    const keyB = "9c".repeat(12);
+    const lockA = takeLock(`${keyA}.lock`, fd);
+    const lockB = takeLock(`${keyB}.lock`, fd);
+    try {
+      const { regA, regB } = shared(fd, keyA, keyB);
+      dieWhenNaming(regA, "T1", keyB);
+      expect(() => regA.forget()).toThrow("the process died here");
+      const sameBuild = new Registry(fd, keyA, "sess-a", ownerA);
+      expect(regB.adoptOwned("inst", true)).toEqual(["T1"]);
+      expect(regB.reserveCloseOrHandoff("inst", "T1")).toEqual({ reserved: true, users: [], handedTo: null });
+      regB.finishClose("inst", "T1");
+      expect(sameBuild.adoptOwned("inst")).toEqual([]);
     } finally {
       closeFd(lockA);
       closeFd(lockB);

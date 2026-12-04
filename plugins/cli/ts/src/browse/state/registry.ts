@@ -646,33 +646,37 @@ export class Registry {
 
   reserveCloseOrHandoff(instance: Instance, target: string): { reserved: boolean; users: string[]; handedTo: string | null } {
     if (this.browseFd === null) return { reserved: true, users: [], handedTo: null };
-    return this.open(instance, (data) => {
-      const held = map(table(data, "closing").get(target));
-      if (this.refusal(data, target) || (held.get("key") === this.key && held.get("run") === this.run)) {
-        return { reserved: false, users: [], handedTo: null };
-      }
-      const using = table(data, "using");
-      const users: string[] = [];
-      for (const [key, entry] of using) {
-        if (Registry.owner(key) !== this.key && map(entry).get("target") === target && this.live(key)) {
-          const session = text(map(entry).get("session"));
-          if (!users.includes(session)) users.push(session);
+    this.instances.add(instance);
+    return this.locked(() => {
+      const users = this.openLocked(instance, (data): string[] | null => {
+        const held = map(table(data, "closing").get(target));
+        if (this.refusal(data, target) || (held.get("key") === this.key && held.get("run") === this.run)) return null;
+        const using = table(data, "using");
+        const others: string[] = [];
+        for (const [key, entry] of using) {
+          if (Registry.owner(key) !== this.key && map(entry).get("target") === target && this.live(key)) {
+            const session = text(map(entry).get("session"));
+            if (!others.includes(session)) others.push(session);
+          }
         }
-      }
-      if (users.length > 0) {
+        if (others.length === 0) {
+          table(data, "closing").set(target, new Map<string, Value>([["key", this.key], ["session", this.session], ["run", this.run], ["at", now()]]));
+          return others;
+        }
         for (const [key, entry] of [...using]) {
           if (Registry.owner(key) === this.key && map(entry).get("target") === target) using.delete(key);
         }
+        return others;
+      });
+      if (users === null) return { reserved: false, users: [], handedTo: null };
+      if (users.length === 0) return { reserved: true, users: [], handedTo: null };
+      const handedTo = this.openLocked(instance, (data) => {
         const next = this.nextOwner(data, target, this.key);
         const owner = table(data, "opened").get(target);
         if (next !== null && owner instanceof Map && !truthy(owner.get("temporary")) && owner.get("key") === this.key) this.handOff(data, target, next);
-        return { reserved: false, users, handedTo: next?.session ?? null };
-      }
-      table(data, "closing").set(
-        target,
-        new Map<string, Value>([["key", this.key], ["session", this.session], ["run", this.run], ["at", now()]]),
-      );
-      return { reserved: true, users: [], handedTo: null };
+        return next?.session ?? null;
+      });
+      return { reserved: false, users, handedTo };
     });
   }
 
@@ -735,17 +739,21 @@ export class Registry {
   forget(): void {
     if (this.browseFd === null) return;
     for (const instance of [...this.instances]) {
-      this.open(instance, (data) => {
-        const using = table(data, "using");
-        for (const key of [...using.keys()]) if (Registry.owner(key) === this.key) using.delete(key);
-        const opened = table(data, "opened");
-        for (const [target, owner] of [...opened]) {
-          if (map(owner).get("key") === this.key && !truthy(map(owner).get("temporary"))) {
-            const next = this.nextOwner(data, target, this.key);
-            if (next !== null) this.handOff(data, target, next);
-            else opened.delete(target);
+      this.locked(() => {
+        this.openLocked(instance, (data) => {
+          const using = table(data, "using");
+          for (const key of [...using.keys()]) if (Registry.owner(key) === this.key) using.delete(key);
+        });
+        this.openLocked(instance, (data) => {
+          const opened = table(data, "opened");
+          for (const [target, owner] of [...opened]) {
+            if (map(owner).get("key") === this.key && !truthy(map(owner).get("temporary"))) {
+              const next = this.nextOwner(data, target, this.key);
+              if (next !== null) this.handOff(data, target, next);
+              else opened.delete(target);
+            }
           }
-        }
+        });
       });
     }
   }
