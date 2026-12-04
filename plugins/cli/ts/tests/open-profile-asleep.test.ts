@@ -202,6 +202,18 @@ describe("appTabTarget distinguishes freshly opened, chrome-error, and asleep ta
     expect(found.error).toContain("still loading");
   });
 
+  test("reports timeout, not tab_asleep, when Ardia can't say whether a targetless tab is asleep", async () => {
+    const { dir } = await startControlServer((method) => {
+      if (method === "windows") return [{ id: "w-1", tabs: [{ id: "tab-unknown", targetId: null, url: "https://later.example/", title: "", active: false }] }];
+      if (method === "workspace") return { error: { code: -32601, message: "unknown method workspace" } };
+      return {};
+    });
+    const found = await appTabTarget(fakeAppState(dir, new Map()), "tab-unknown", { waitSeconds: 0.15, pollSeconds: 0.05 });
+    expect(found.code).toBe("timeout");
+    expect(found.asleep).toBeUndefined();
+    expect(found.error).toContain("ardia tabs wake tab-unknown");
+  });
+
   test("reports tab_asleep immediately without waiting when workspace says asleep: true", async () => {
     let windowsCalls = 0;
     const { dir } = await startControlServer((method) => {

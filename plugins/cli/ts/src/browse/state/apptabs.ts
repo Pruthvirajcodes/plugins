@@ -406,10 +406,10 @@ export async function appTabTarget(state: AppTabState, appTab: string, options: 
     }
     return {
       error:
-        `${appTab} is open in Ardia but its page isn't loaded (Ardia keeps background tabs asleep until they're shown), ` +
-        `so there's nothing to drive yet; wake it with \`ardia tabs wake ${appTab}\`, click it in Ardia, or \`ardia browse open <url>\` for a copy`,
-      code: "tab_asleep",
-      asleep: true,
+        `${appTab} is open in Ardia but its page hasn't attached a DevTools target, and this Ardia doesn't say whether it's asleep ` +
+        `(Ardia keeps background tabs asleep until they're shown); wake it with \`ardia tabs wake ${appTab}\`, click it in Ardia, ` +
+        "or `ardia browse open <url>` for a copy",
+      code: "timeout",
     };
   }
 }
