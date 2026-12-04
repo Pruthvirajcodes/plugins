@@ -133,7 +133,7 @@ setTimeout(() => {}, 5000);`;
     const found = fresh();
     fs.mkdirSync(found.browse, { mode: 0o700 });
     const fifo = path.join(found.root, "log.fifo");
-    expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+    expect(Bun.spawnSync(["mkfifo", fifo], { timeout: 20_000 }).exitCode).toBe(0);
     const reader = fs.openSync(fifo, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
     const writer = fs.openSync(fifo, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK);
     const block = Buffer.alloc(4096, 0x78);

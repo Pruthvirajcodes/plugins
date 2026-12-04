@@ -50,7 +50,7 @@ function localeKey(name: string): string {
 function missingLocale(kase: Case): string | undefined {
   if (process.platform !== "linux") return undefined;
   if (localeNames === undefined) {
-    const listed = spawnSync("locale", ["-a"], { encoding: "utf8" }).stdout ?? "";
+    const listed = spawnSync("locale", ["-a"], { encoding: "utf8", timeout: 20_000 }).stdout ?? "";
     localeNames = new Set(listed.split(/\s+/).filter(Boolean).map(localeKey));
   }
   for (const key of ["LC_ALL", "LC_CTYPE", "LANG"]) {

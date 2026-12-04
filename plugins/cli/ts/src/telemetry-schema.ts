@@ -5,7 +5,7 @@ import { strerror } from "./paths.ts";
 import { CODES } from "./browse/codes.ts";
 import { cliVersion } from "./version.ts";
 import { SOCKET_ERROR_CODES } from "./error-codes.ts";
-import { COMPUTER_ERROR_CODES } from "./computer/codes.ts";
+import { COMPUTER_ERROR_CODES, COMPUTER_ROUTES } from "./computer/codes.ts";
 import { EXCEPTION_SOURCES, EXCEPTION_TYPES, knownBatchStep, knownCommand, knownExceptionType, knownFlags, knownSubcommand, OTHER_NAME } from "./telemetry-names.ts";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -127,6 +127,7 @@ const SCHEMAS: Record<string, Map<string, Check>> = {
     ["flags", flagList],
     ["served_by", oneOf(SERVED_BY)],
     ["failed_step_command", closed(knownBatchStep)],
+    ["computer_route", oneOf(COMPUTER_ROUTES)],
     ...COMMON,
   ]),
   $exception: new Map([

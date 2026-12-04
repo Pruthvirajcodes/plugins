@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { write } from "node:fs";
 import { constants } from "node:os";
 import { codeOf, errnoOf } from "../paths.ts";
@@ -76,7 +76,9 @@ function signalNumber(signal: NodeJS.Signals): number {
   return (constants.signals as Record<string, number | undefined>)[signal] ?? 1;
 }
 
-export function supervise(binary: string, argv: readonly string[], env: Record<string, string>): Promise<Supervised> {
+export type SuperviseHooks = { onSpawn?: (child: ChildProcess) => void; onExit?: (code: number | null, signal: NodeJS.Signals | null) => void };
+
+export function supervise(binary: string, argv: readonly string[], env: Record<string, string>, hooks: SuperviseHooks = {}): Promise<Supervised> {
   return new Promise((resolve) => {
     const stderrTail = new Tail();
     let stdoutClosed = false;
@@ -87,6 +89,7 @@ export function supervise(binary: string, argv: readonly string[], env: Record<s
     let settled = false;
     let drainTimer: ReturnType<typeof setTimeout> | undefined;
     const child = spawn(binary, argv.slice(1), { argv0: argv[0], env, stdio: ["inherit", "pipe", "pipe"] });
+    hooks.onSpawn?.(child);
     const relay = (signal: NodeJS.Signals) => {
       stopped = true;
       try {
@@ -164,6 +167,7 @@ export function supervise(binary: string, argv: readonly string[], env: Record<s
       finish({ status: 1, stderr: "", stdoutClosed: false, spawnErrno: errno });
     });
     child.on("exit", (code, signal) => {
+      hooks.onExit?.(code, signal);
       exited = { code, signal };
       scheduleDrain();
     });
@@ -173,5 +177,38 @@ export function supervise(binary: string, argv: readonly string[], env: Record<s
       scheduleDrain();
       settleIfDone();
     });
+  });
+}
+
+export type Attached = { status: number; signal?: NodeJS.Signals; spawnErrno?: number };
+
+export function runAttached(binary: string, argv: readonly string[], env: Record<string, string>): Promise<Attached> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const handlers: [NodeJS.Signals, () => void][] = [];
+    const finish = (result: Attached) => {
+      if (settled) return;
+      settled = true;
+      for (const [signal, handler] of handlers) process.off(signal, handler);
+      resolve(result);
+    };
+    let child: ChildProcess;
+    try {
+      child = spawn(binary, argv.slice(1), { argv0: argv[0], env, stdio: "inherit" });
+    } catch (error) {
+      finish({ status: 1, spawnErrno: Math.abs((error as NodeJS.ErrnoException).errno ?? 0) || constants.errno.ENOENT });
+      return;
+    }
+    for (const signal of FORWARDED_SIGNALS) {
+      const handler = () => {
+        try {
+          child.kill(signal);
+        } catch {}
+      };
+      handlers.push([signal, handler]);
+      process.on(signal, handler);
+    }
+    child.on("error", (error) => finish({ status: 1, spawnErrno: Math.abs((error as NodeJS.ErrnoException).errno ?? 0) || constants.errno.ENOENT }));
+    child.on("exit", (code, signal) => finish({ status: code ?? 128 + signalNumber(signal ?? "SIGTERM"), ...(signal === null ? {} : { signal }) }));
   });
 }

@@ -13,11 +13,11 @@ const APPLE_SILICON = process.platform === "darwin" && process.arch === "arm64";
 const PACKS_HERE = APPLE_SILICON || (process.platform === "linux" && process.arch === "x64");
 
 function commandExists(name: string): boolean {
-  return spawnSync("/bin/sh", ["-c", `command -v ${name}`], { stdio: "ignore" }).status === 0;
+  return spawnSync("/bin/sh", ["-c", `command -v ${name}`], { stdio: "ignore", timeout: 20_000 }).status === 0;
 }
 
 function pinnedBun(): boolean {
-  const bun = spawnSync("/bin/sh", ["-c", "command -v bun || echo $HOME/.bun/bin/bun"], { encoding: "utf8" }).stdout.trim();
+  const bun = spawnSync("/bin/sh", ["-c", "command -v bun || echo $HOME/.bun/bin/bun"], { encoding: "utf8", timeout: 20_000 }).stdout.trim();
   return spawnSync(bun, ["--version"], { encoding: "utf8", timeout: 30_000 }).stdout?.trim() === PINNED_BUN;
 }
 

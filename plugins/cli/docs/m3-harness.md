@@ -22,7 +22,7 @@ from `plugins/cli/ts`.
 | Divergences | `tests/m3/harness/divergences.ts` | The designed differences between the recordings and the TypeScript daemon (below). |
 | Protocol | `tests/m3/harness/protocol.ts`, `tests/m3/protocol.schema.json` | Checks every request, answer and spawn config of a run against the schema (`docs/browse-daemon-protocol.md`). A violation is a difference. |
 | Link | `tests/m3/harness/linkrun.ts`, `tests/m3/link-driver.ts`, `link-scenarios/`, `link-transcripts/` | The same replay for the CDP link alone (slice D1). |
-| Corpus test | `tests/m3/replay-corpus.test.ts` | Runs in `bun run test` on macOS: every replayable recording not on `PENDING`, the link recordings, a changed scenario and a changed link request that must fail, a recording moved to another port block, and the protocol check over every recorded result file. |
+| Corpus test | `tests/m3/replay-corpus.test.ts` | Runs in `bun run test:replay` on macOS, by itself and at most one recording per core: every replayable recording not on `PENDING`, the link recordings, a changed scenario and a changed link request that must fail, a recording moved to another port block, and the protocol check over every recorded result file. |
 
 ## Running it
 

@@ -11,7 +11,7 @@ type Recorded = {
   liveId: number;
   response: Outgoing | null;
 };
-type Outgoing = { kind: "message" | "close"; text: string; respondsTo: Recorded | null; after: number; delay: number; code: number; sent: boolean };
+type Outgoing = { kind: "message" | "close"; text: string; respondsTo: Recorded | null; after: number; delay: number; code: number; sent: boolean; frameChange: string | null };
 type Found = { hit: Recorded } | { repeat: Recorded };
 
 export type ReplayHooks = {
@@ -33,6 +33,8 @@ const TEMP_MARKER = "about:blank#ardia-temp-";
 const PIERCE_DOCUMENT = "() => document";
 const NO_DOCUMENT = { result: { type: "object", subtype: "null", value: null } };
 const READY_STATE = "() => document.readyState";
+const FRAME_TREE = "Page.getFrameTree";
+const FRAME_CHANGES = new Set(["Page.frameNavigated", "Page.frameAttached", "Page.frameDetached", "Page.navigatedWithinDocument"]);
 const LOADED = { result: { type: "string", value: "complete" } };
 const EMPTY_DOCUMENT = { root: { nodeId: 1, backendNodeId: 1, nodeType: 9, nodeName: "#document", localName: "", nodeValue: "", childNodeCount: 0, children: [] } };
 
@@ -71,6 +73,11 @@ function loadEvidence(text: string): boolean {
   const event = parse(text);
   if (event?.method === "Page.loadEventFired") return true;
   return event?.method === "Page.lifecycleEvent" && ((event.params ?? {}) as Record<string, unknown>)["name"] === "load";
+}
+
+function frameChangeIn(text: string): string | null {
+  const event = parse(text);
+  return event?.method !== undefined && FRAME_CHANGES.has(event.method) ? event.sessionId ?? "" : null;
 }
 
 function readyStateProbe(message: Message): boolean {
@@ -140,14 +147,14 @@ export class ReplayConn {
         const id = RESPONSE_ID.exec(text)?.[1] ?? parse(text)?.id?.toString();
         const respondsTo = id === undefined ? null : byId.get(Number(id)) ?? null;
         if (respondsTo) outstanding.get(respondsTo.session)?.delete(respondsTo.id);
-        const item: Outgoing = { kind: "message", text, respondsTo, after: lastOut, delay: gap, code: 0, sent: false };
+        const item: Outgoing = { kind: "message", text, respondsTo, after: lastOut, delay: gap, code: 0, sent: false, frameChange: respondsTo ? null : frameChangeIn(text) };
         if (!respondsTo && loadEvidence(text)) this.loadedSessions.add(parse(text)?.sessionId ?? "");
         if (respondsTo) respondsTo.response = item;
         this.outgoing.push(item);
       } else if (entry.k === "close" && entry.by !== "browser") {
         daemonClosed = true;
       } else if (entry.k === "close" && entry.by === "browser" && !daemonClosed) {
-        this.outgoing.push({ kind: "close", text: "", respondsTo: null, after: lastOut, delay: gap, code: entry.code ?? 1006, sent: false });
+        this.outgoing.push({ kind: "close", text: "", respondsTo: null, after: lastOut, delay: gap, code: entry.code ?? 1006, sent: false, frameChange: null });
       }
     });
   }
@@ -274,7 +281,7 @@ export class ReplayConn {
     for (let at = start; at < list.length && at <= start + this.elastic.lookahead; at += 1) {
       const hit = this.open(list[at] ?? -1).find((request) => request.form === form);
       if (!hit) continue;
-      if (earlier && at > start && sameAnswer(earlier.response, hit.response) && !this.gatesEvents(hit)) return { repeat: earlier };
+      if (earlier && at > start && (this.framesNotThereYet(hit) || (sameAnswer(earlier.response, hit.response) && !this.gatesEvents(hit)))) return { repeat: earlier };
       for (let before = start; before < at; before += 1) {
         for (const request of this.open(list[before] ?? -1)) {
           if (!this.elastic.repeats(request.form)) continue;
@@ -290,6 +297,11 @@ export class ReplayConn {
     const same = this.requests.filter((request) => request.session === session && request.form === form && request.response);
     const repeat = [...same].reverse().find((request) => request.consumed) ?? same[0];
     return repeat ? { repeat } : null;
+  }
+
+  private framesNotThereYet(probe: Recorded): boolean {
+    if (parse(probe.form)?.method !== FRAME_TREE) return false;
+    return this.outgoing.some((item) => item.frameChange === probe.session && !item.sent && item.after < probe.index);
   }
 
   private gatesEvents(request: Recorded): boolean {

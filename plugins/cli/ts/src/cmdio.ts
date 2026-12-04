@@ -4,7 +4,7 @@ import { errnoOf } from "./paths.ts";
 import { exceptionLine, inert, jsonSafe, toStderr } from "./printable.ts";
 import { utf8 } from "./pystr.ts";
 
-export type Exec = { binary: string; argv: string[] };
+export type Exec = { binary: string; argv: string[]; env?: Record<string, string> };
 export type Flushed = { kind: "ok" } | { kind: "closed" } | { kind: "failed"; errno: number };
 
 const BROKEN_PIPE = new Set([constants.errno.EPIPE, (constants.errno as Record<string, number>).ESHUTDOWN].filter((code) => code !== undefined));
@@ -18,6 +18,7 @@ export class CommandIo {
   private pending: string[] = [];
   exec: Exec | undefined;
   errorCode: string | undefined;
+  route: string | undefined;
 
   constructor(
     readonly json = false,

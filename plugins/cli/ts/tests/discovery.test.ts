@@ -35,7 +35,7 @@ function errnoError(code: string): NodeJS.ErrnoException {
 }
 
 function rootOwnedPid(): number | undefined {
-  const listing = execFileSync("ps", ["-axo", "pid=,uid="], { encoding: "utf8" });
+  const listing = execFileSync("ps", ["-axo", "pid=,uid="], { encoding: "utf8", timeout: 20_000 });
   for (const line of listing.split("\n")) {
     const [pid, owner] = line.trim().split(/\s+/).map(Number);
     if (pid !== undefined && pid > 1 && owner === 0) return pid;

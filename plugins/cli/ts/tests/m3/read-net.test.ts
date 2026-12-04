@@ -232,8 +232,8 @@ describe("out-of-process iframes (rows 13, 21)", () => {
 });
 
 const SELF_SIGNED = (() => {
-  const dir = spawnSync("mktemp", ["-d"]).stdout.toString().trim();
-  spawnSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", `${dir}/key.pem`, "-out", `${dir}/cert.pem`, "-days", "1", "-subj", "/CN=127.0.0.1"], { stdio: "ignore" });
+  const dir = spawnSync("mktemp", ["-d"], { timeout: 20_000 }).stdout.toString().trim();
+  spawnSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", `${dir}/key.pem`, "-out", `${dir}/cert.pem`, "-days", "1", "-subj", "/CN=127.0.0.1"], { stdio: "ignore", timeout: 60_000 });
   const read = (name: string) => require("node:fs").readFileSync(`${dir}/${name}`, "utf8") as string;
   const pair = { cert: read("cert.pem"), key: read("key.pem") };
   require("node:fs").rmSync(dir, { recursive: true, force: true });

@@ -41,11 +41,14 @@ async function main(args: string[]): Promise<void> {
   }
   let scratch: string | undefined;
   const abandon = () => {
-    if (scratch !== undefined) {
-      reap(scratch);
-      rmSync(scratch, { recursive: true, force: true });
+    try {
+      if (scratch !== undefined) reap(scratch);
+    } catch (error) {
+      process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    } finally {
+      if (scratch !== undefined) rmSync(scratch, { recursive: true, force: true });
+      process.exit(3);
     }
-    process.exit(3);
   };
   process.on("SIGTERM", abandon);
   if (parent > 0) {

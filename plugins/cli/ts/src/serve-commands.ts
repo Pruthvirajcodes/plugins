@@ -21,6 +21,7 @@ async function settled(io: CommandIo, call: Call, run: () => Promise<number>, py
     finish(call, 1, python, { kind: error.kind, value: crashValue(error.kind, error.text) });
     return 1;
   }
+  if (io.route !== undefined) call.metrics.set("computer_route", io.route);
   if (io.exec !== undefined) {
     const shown = io.settle(0);
     finish(call, 0, python);

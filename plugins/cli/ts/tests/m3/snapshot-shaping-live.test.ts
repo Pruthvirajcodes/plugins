@@ -211,7 +211,7 @@ describe.skipIf(!CHROME)("snapshot shaping against headless Chrome", () => {
     let snapshot = "";
     for (let tries = 0; tries < 20 && !snapshot.includes("Frame button"); tries += 1) {
       snapshot = browse("snapshot").out;
-      if (!snapshot.includes("Frame button")) spawnSync("sleep", ["0.25"]);
+      if (!snapshot.includes("Frame button")) spawnSync("sleep", ["0.25"], { timeout: 20_000 });
     }
     expect(snapshot).toContain('StaticText "Inside closed"');
     expect(snapshot).not.toContain("Ghost text");
