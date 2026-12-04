@@ -683,7 +683,7 @@ export class State extends Refs implements temptabs.TempTabState {
       await this.refreshTargets();
       if (!this.targetInfos.has(targetId)) {
         this.forgetTarget(targetId);
-        if (!explicit && targetId === this.lostTab?.target) return this.page();
+        if (!explicit && targetId === this.lostTab?.target) return this.page(target, forDialog);
         throw new BrowseError("That tab was closed", { targetId }, "tab_gone");
       }
     }
@@ -700,8 +700,9 @@ export class State extends Refs implements temptabs.TempTabState {
       if (this.attachesInFlight.has(attached) || !this.attachedFully(attached)) {
         if ((await this.attachShared(attached)) || attachesBefore > 0) flag("reattached_after_detach", true);
       }
-      const blockedJustNow = forDialog && attached.enableBlocked && attached.attaches !== attachesBefore;
-      if (attached.needsEnable && !attached.crashed && !blockedJustNow) await attached.enablePage();
+      const justAttached = attached.attaches !== attachesBefore;
+      const dialogReady = forDialog && attached.sessionId !== null && attached.dialogEnabled === attached.sessionId && (justAttached || !attached.enableBlocked);
+      if (attached.needsEnable && !attached.crashed && !dialogReady) await attached.enablePage();
     } finally {
       attached.dialogAttach = false;
     }

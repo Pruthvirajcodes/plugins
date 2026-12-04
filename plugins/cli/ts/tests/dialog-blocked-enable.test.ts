@@ -1,4 +1,8 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
 import "./libc-loaded.ts";
 import { reactionWaits } from "../src/browse/changes/observe.ts";
 import { dispatch } from "../src/browse/commands/all.ts";
@@ -29,10 +33,10 @@ function blockedRenderer(handle: (params: Record<string, unknown>) => Answer | u
   });
 }
 
-function stateWith(browser: FakeBrowser): State {
+function stateWith(browser: FakeBrowser, dataDir = "/tmp/ardia-dialog-test"): State {
   const endpoint = { ws: "ws://fake", source: "ARDIA_PORT=9222", explicit: true, active: null, instance: "inst" };
   const state = new State(
-    { session: "s-dialog", key: "k1", owner: "k1", browseFd: null, dataDir: "/tmp/ardia-dialog-test", dataRoot: null, noAutoDialog: true, pinTab: false },
+    { session: "s-dialog", key: "k1", owner: "k1", browseFd: null, dataDir, dataRoot: null, noAutoDialog: true, pinTab: false },
     async () => endpoint,
   );
   state.browser = browser as unknown as State["browser"];
@@ -127,7 +131,7 @@ describe("dialog commands never wait on a Page.enable a modal JavaScript dialog 
     const page = state.pages.get(TARGET);
     if (page === undefined) throw new Error("no page");
     expect(page.enableBlocked).toBe(false);
-    expect(page.needsEnable).toBe(false);
+    expect(page.needsEnable).toBe(true);
     page.dialog = { type: "alert", message: "Saved" };
     await expect(run(state, ["accept"])).rejects.toThrow("No dialog is currently open");
     expect(page.dialog).toBeNull();
@@ -156,4 +160,75 @@ describe("dialog commands never wait on a Page.enable a modal JavaScript dialog 
     await expect(run(state, ["answer"])).rejects.toThrow("Usage: ardia browse dialog");
     expect(browser.methods()).toEqual([]);
   });
+
+  test("a dialog that opens just after Page.enable doesn't stall the attach on frame and lifecycle setup", async () => {
+    const browser = new TimedBrowser((method) => {
+      if (method === "Target.getTargets") return { targetInfos: [{ targetId: TARGET, type: "page", url: "https://app.test/", title: "App" }] };
+      if (method === "Page.setLifecycleEventsEnabled" || method === "Page.getFrameTree" || method === "Target.setAutoAttach" || method.startsWith("Runtime.")) {
+        return () => new Promise(() => {});
+      }
+      return undefined;
+    });
+    const state = stateWith(browser);
+    const status = await run(state, ["status"]);
+    expect(status.data).toEqual({ hasDialog: false });
+    const page = state.pages.get(TARGET);
+    if (page === undefined) throw new Error("no page");
+    page.dialog = { type: "alert", message: "Saved" };
+    expect((await run(state, ["accept"])).data).toEqual({ handled: "accept" });
+    const after = browser.methods();
+    expect(after.filter((method) => ["Page.setLifecycleEventsEnabled", "Page.getFrameTree", "Target.setAutoAttach"].includes(method))).toEqual([]);
+    expect(after.filter((method) => method === "Page.enable")).toHaveLength(1);
+  });
+
+  test("following a replaced tab keeps the dialog command's short enable wait", async () => {
+    const { dir } = await controlServer((method) => {
+      if (method === "windows") return [{ id: "w-1", tabs: [{ id: "tab-1", targetId: "T-NEW", url: "https://app.test/", title: "App", active: true }] }];
+      if (method === "workspace") return { windows: [{ id: "w-1", spaces: [{ topApps: [], pinned: [], tabs: [{ type: "tab", id: "tab-1", asleep: false }] }] }] };
+      return {};
+    });
+    const browser = blockedRenderer(() => ({}));
+    const replaced = new TimedBrowser((method, params, session) => {
+      if (method === "Target.getTargets") return { targetInfos: [{ targetId: "T-NEW", type: "page", url: "https://app.test/", title: "App" }] };
+      return browser.script(method, params, session);
+    });
+    const state = stateWith(replaced, dir);
+    state.current = "T-OLD";
+    state.targetInfos.delete(TARGET);
+    state.appTabs.set("T-OLD", "tab-1");
+    const started = performance.now();
+    const result = await run(state, ["status"]);
+    expect(performance.now() - started).toBeLessThan(DIALOG_ENABLE_WAIT * 1000);
+    expect(result.data).toEqual({ hasDialog: null, unanswered: true });
+    expect(state.current).toBe("T-NEW");
+    expect(enableTimeouts(replaced)).toEqual([DIALOG_ENABLE_WAIT]);
+  });
 });
+
+const servers: net.Server[] = [];
+const dirs: string[] = [];
+
+afterAll(() => {
+  for (const server of servers) server.close();
+  for (const dir of dirs) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+async function controlServer(handler: (method: string) => unknown): Promise<{ dir: string }> {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ardia-dialog-ctrl-")));
+  dirs.push(dir);
+  const server = net.createServer((socket) => {
+    let buffer = "";
+    socket.on("data", (chunk) => {
+      buffer += chunk.toString("utf8");
+      for (let at = buffer.indexOf("\n"); at >= 0; at = buffer.indexOf("\n")) {
+        const message = JSON.parse(buffer.slice(0, at)) as { id: number; method: string };
+        buffer = buffer.slice(at + 1);
+        const result = message.method === "hello" ? { app: "Ardia", version: "0.2.50", protocol: 4 } : handler(message.method);
+        socket.write(`${JSON.stringify({ id: message.id, result })}\n`);
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(path.join(dir, "ArdiaControl.sock"), resolve));
+  servers.push(server);
+  return { dir };
+}

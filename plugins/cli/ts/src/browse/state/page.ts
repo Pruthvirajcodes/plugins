@@ -145,6 +145,7 @@ export class Page {
   needsEnable = false;
   dialogAttach = false;
   enableBlocked = false;
+  dialogEnabled: string | null = null;
   awake = false;
   unansweredAt = 0;
   private framesFreshUntil = 0;
@@ -233,16 +234,11 @@ export class Page {
     const pending = this.attaching;
     this.needsEnable = true;
     this.enableBlocked = false;
-    if (this.dialogAttach) this.unansweredAt = 0;
-    try {
-      await this.send("Page.enable", null, this.dialogAttach ? { timeout: DIALOG_ENABLE_WAIT } : {});
-    } catch (error) {
-      if (!this.dialogAttach || !(error instanceof PageBusy)) throw error;
-      this.enableBlocked = true;
-      flag("dialog_enable_blocked", true);
-      if (pending !== null) this.publish(pending);
+    if (this.dialogAttach) {
+      await this.enableForDialog(pending);
       return;
     }
+    await this.send("Page.enable");
     await this.send("Page.setLifecycleEventsEnabled", { enabled: true });
     await oopif.autoAttach(this, this.session);
     await this.refreshFrames();
@@ -260,6 +256,19 @@ export class Page {
     }
     this.input.bind(viewport);
     this.needsEnable = false;
+  }
+
+  private async enableForDialog(pending: string | null): Promise<void> {
+    this.unansweredAt = 0;
+    try {
+      await this.send("Page.enable", null, { timeout: DIALOG_ENABLE_WAIT });
+    } catch (error) {
+      if (!(error instanceof PageBusy)) throw error;
+      this.enableBlocked = true;
+      flag("dialog_enable_blocked", true);
+    }
+    if (pending !== null) this.publish(pending);
+    this.dialogEnabled = this.sessionId;
   }
 
   async stillBusy(method: string): Promise<void> {
