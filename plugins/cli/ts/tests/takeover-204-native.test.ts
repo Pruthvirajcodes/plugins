@@ -72,12 +72,49 @@ async function strictDaemon(session: string, build: string): Promise<StrictDaemo
   return { dir, frames, connections: () => connections, poisoned: () => poisoned };
 }
 
-async function stdio(exe: string, args: string[], env: Record<string, string>, lines: string[]): Promise<{ code: number; replies: Record<string, unknown>[]; stderr: string }> {
-  const proc = Bun.spawn([exe, ...args], { env: { ...process.env, ARDIA_TELEMETRY: "off", ...env }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
-  for (const line of lines) proc.stdin.write(`${line}\n`);
-  await proc.stdin.end();
-  const [code, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-  return { code, replies: stdout.split("\n").filter((line) => line.trim()).map((line) => JSON.parse(line) as Record<string, unknown>), stderr };
+type Ran = { code: number; stdout: string; stderr: string };
+type BoundedOptions = { env?: Record<string, string | undefined>; cwd?: string; stdin?: number | "ignore"; lines?: string[]; ms?: number };
+
+async function bounded(step: string, argv: string[], options: BoundedOptions = {}): Promise<Ran> {
+  const ms = options.ms ?? 60_000;
+  const proc = Bun.spawn(argv, {
+    env: options.env ?? process.env,
+    ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+    stdin: options.lines !== undefined ? "pipe" : (options.stdin ?? "ignore"),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  let exited = false;
+  const finished = proc.exited.then((code) => {
+    exited = true;
+    return code;
+  });
+  cleanups.push(async () => {
+    if (!exited) proc.kill("SIGKILL");
+    await finished;
+  });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    proc.kill("SIGKILL");
+  }, ms);
+  try {
+    if (options.lines !== undefined) {
+      const sink = proc.stdin as import("bun").FileSink;
+      for (const line of options.lines) sink.write(`${line}\n`);
+      await sink.end();
+    }
+    const [code, stdout, stderr] = await Promise.all([finished, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+    if (timedOut) throw new Error(`${step} didn't finish in ${ms} ms; its stderr: ${stderr.slice(-2000) || "(empty)"}`);
+    return { code, stdout, stderr };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function stdio(exe: string, args: string[], env: Record<string, string>, lines: string[], step = "the stdio session"): Promise<{ code: number; replies: Record<string, unknown>[]; stderr: string }> {
+  const ran = await bounded(step, [exe, ...args], { env: { ...process.env, ARDIA_TELEMETRY: "off", ...env }, lines });
+  return { code: ran.code, replies: ran.stdout.split("\n").filter((line) => line.trim()).map((line) => JSON.parse(line) as Record<string, unknown>), stderr: ran.stderr };
 }
 
 describe.skipIf(!BUILT)("native stdio: a script file that isn't UTF-8", () => {
@@ -113,9 +150,8 @@ describe.skipIf(!BUILT)("stdio: a failed read of standard input is an error, not
       const env = { ...process.env, ARDIA_TELEMETRY: "off", ARDIA_DATA_DIR: daemon.dir, ARDIA_BROWSE_BUILD: build };
       const args = ["browse", "--session", "in", "stdio"];
       const run = async (stdin: number) => {
-        const proc = Bun.spawn([exe, ...args], { env, stdin, stdout: "pipe", stderr: "pipe" });
-        const [code, out] = await Promise.all([proc.exited, new Response(proc.stdout).text()]);
-        return { code, out };
+        const ran = await bounded(`${label} stdio with stdin fd ${stdin}`, [exe, ...args], { env, stdin });
+        return { code: ran.code, out: ran.stdout };
       };
       const devNull = fs.openSync("/dev/null", "r");
       try {
@@ -305,8 +341,8 @@ describe.skipIf(CC === null)("the native thin client's own hygiene", () => {
     const build = `t204-san-${process.pid}`;
     const daemon = await strictDaemon("san", build);
     const env = { ...process.env, ...sanitizerEnv, ARDIA_TELEMETRY: "off", ARDIA_DATA_DIR: daemon.dir, ARDIA_BROWSE_BUILD: build };
-    const oneShot = Bun.spawn([exe, "browse", "--session", "san", "--json", "get", "title"], { env, stdout: "pipe", stderr: "pipe" });
-    const [oneCode, oneOut, oneErr] = await Promise.all([oneShot.exited, new Response(oneShot.stdout).text(), new Response(oneShot.stderr).text()]);
+    const oneShot = await bounded("the sanitized one-shot get title", [exe, "browse", "--session", "san", "--json", "get", "title"], { env });
+    const [oneCode, oneOut, oneErr] = [oneShot.code, oneShot.stdout, oneShot.stderr];
     clean(oneErr);
     expect(oneCode).toBe(0);
     expect(oneOut).toContain("ok get");
@@ -318,7 +354,7 @@ describe.skipIf(CC === null)("the native thin client's own hygiene", () => {
       JSON.stringify({ id: "file", argv: ["repl", "--file", "bad.js"], cwd: source }),
       JSON.stringify(["get", "url"]),
       JSON.stringify({ id: "big", argv: ["get", "x".repeat(70000)] }),
-    ]);
+    ], "the sanitized stdio session");
     clean(session.stderr);
     expect(session.code).toBe(0);
     expect(session.replies.length).toBe(5);
@@ -350,9 +386,17 @@ describe.skipIf(!BUILT)("the native client derives the automatic session the way
     Object.assign(env, { HOME: home, ARDIA_TELEMETRY: "off", GIT_CONFIG_GLOBAL: emptyConfig, GIT_CONFIG_NOSYSTEM: "1", GIT_TEST_ASSUME_DIFFERENT_OWNER: "1" });
     const rows = processRows();
     if (!rows.has(process.pid)) {
-      const self = processBasicInfo(process.pid);
-      if (self !== null) rows.set(process.pid, { pid: process.pid, ...self });
+      if (process.platform === "darwin") {
+        const self = processBasicInfo(process.pid);
+        if (self !== null) rows.set(process.pid, { pid: process.pid, ...self });
+      } else {
+        const stat = fs.readFileSync(`/proc/${process.pid}/stat`, "utf8");
+        const close = stat.lastIndexOf(")");
+        const fields = stat.slice(close + 2).split(" ");
+        rows.set(process.pid, { pid: process.pid, ppid: Number(fields[1]), started: fields[19] ?? "", name: stat.slice(stat.indexOf("(") + 1, close) });
+      }
     }
+    expect(launcherOf(rows, process.pid)).not.toBeNull();
     const expected = autoSessionId(fs.realpathSync(sub), agentSalt(env), launcherOf(rows, process.pid));
     const build = `t204-git-${process.pid}`;
     env["ARDIA_BROWSE_BUILD"] = build;
@@ -380,9 +424,14 @@ describe.skipIf(!BUILT)("the native client derives the automatic session the way
       for (const socket of sockets) socket.destroy();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     });
-    const proc = Bun.spawn([BIN, "browse", "--port", "9996", "--data-dir", data, "get", "url"], { env, cwd: sub, stdout: "pipe", stderr: "pipe" });
-    const [code, out] = await Promise.all([proc.exited, new Response(proc.stdout).text()]);
-    expect(out).toBe("git-ok\n");
+    const isolated = scratch("ardia-t204-gitbin-");
+    fs.copyFileSync(BIN, path.join(isolated, "ardia-ts"));
+    fs.chmodSync(path.join(isolated, "ardia-ts"), 0o755);
+    fs.copyFileSync(path.join(TS_DIR, "dist", "ardia-libc.so"), path.join(isolated, "ardia-libc.so"));
+    fs.writeFileSync(path.join(isolated, "ardia-core"), "#!/bin/sh\necho \"ardia-core was asked: $*\" >&2\nexit 3\n", { mode: 0o755 });
+    const proc = Bun.spawn([path.join(isolated, "ardia-ts"), "browse", "--port", "9996", "--data-dir", data, "get", "url"], { env, cwd: sub, stdout: "pipe", stderr: "pipe" });
+    const [code, out, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+    if (out !== "git-ok\n") throw new Error(`the native client printed ${JSON.stringify(out)} (exit ${code}), so it didn't reach the session keyed ${expected}; its stderr: ${stderr}`);
     expect(code).toBe(0);
     expect(seen[0]?.["thin_client"]).toBe(true);
     expect(seen[0]?.["thin_auto"]).toBe(true);

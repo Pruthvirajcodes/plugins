@@ -54,9 +54,12 @@ if [ -n "${ARDIA_SIGNED_FROM:-}" ]; then
   grep -q "\"version\": \"$version\"" "$signed/plugin.json" || { echo "build.sh: the plugin.json in $signed doesn't carry $version" >&2; exit 1; }
   links=$(find "$signed" -type l | head -n 5)
   [ -z "$links" ] || { echo "build.sh: the signed folder has links, which Ardia refuses: $links" >&2; exit 1; }
+  stage=$(mktemp -d "${TMPDIR:-/tmp}/ardia-cli-signed.XXXXXX")
+  trap 'rm -rf "$stage"' EXIT
+  cp -pR "$signed" "$stage/cli"
   dest="$out/cli"
   rm -rf "$dest" "$tarball" "$tarball.sha256" "$out/$packed" "$out/$packed.sha256"
-  cp -pR "$signed" "$dest"
+  cp -pR "$stage/cli" "$dest"
   check_versions "$dest"
   "$here/scripts/build.sh" "$version" "$out" --from "$dest" >/dev/null
   pack_plugin

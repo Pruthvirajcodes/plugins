@@ -28,7 +28,7 @@ import { closeCaptures } from "../capture/close.ts";
 import { type Caller, parseCaller } from "./announce.ts";
 import { log } from "./log.ts";
 import { canonical } from "./names.ts";
-import { type Answer, encodeAnswer, joinedBatch, MAX_REQUEST, MAX_RESPONSE, type Options, pyValue, render, Result, timedOut } from "./render.ts";
+import { type Answer, encodeAnswer, joinedBatch, MAX_REQUEST, MAX_RESPONSE, type Options, pyValue, render, replyBytes, Result, timedOut } from "./render.ts";
 import { redact } from "../../redact.ts";
 import { stripLoneSurrogates } from "../untrusted.ts";
 import { parseText } from "../../json.ts";
@@ -93,7 +93,8 @@ export class Daemon {
   readonly dirFd: number;
   readonly key: string;
   readonly sock: string;
-  readonly lockFd: number | null;
+  lockFd: number | null;
+  private readonly lockFile: { dev: bigint; ino: bigint } | null;
   readonly state: State;
   readonly lock = new TabScheduler();
   pending = 0;
@@ -136,6 +137,7 @@ export class Daemon {
   private server: net.Server | null = null;
   private readonly persistentSockets = new Set<{ stopAccepting: () => void; drain: () => Promise<void>; destroy: () => void }>();
   private readonly callerCache = new Map<string, Caller | null>();
+  readonly producing = { read: 0, other: 0 };
   private readonly recordedThinIds = new Map<string, number>();
   private readonly outstandingThinIds = new Set<string>();
   private readonly cancelledThinIds = new Set<string>();
@@ -151,6 +153,11 @@ export class Daemon {
     } catch (error) {
       closeFd(this.dirFd);
       throw error;
+    }
+    if (this.lockFd === null) this.lockFile = null;
+    else {
+      const held = fs.fstatSync(this.lockFd, { bigint: true });
+      this.lockFile = { dev: held.dev, ino: held.ino };
     }
     this.state = new State(
       { session: config.session, key: config.key, owner: config.owner, browseFd: this.dirFd, noAutoDialog: config.noAutoDialog, pinTab: config.pinTab, dataDir: config.dataDir, dataRoot: config.dataRoot },
@@ -335,8 +342,21 @@ export class Daemon {
       log.warning("the shutdown watchdog fired while cleanup finished; waiting for it to exit");
       await new Promise(() => {});
     }
-    closeFd(this.lockFd);
+    this.releaseLock();
     return 0;
+  }
+
+  releaseLock(): void {
+    const fd = this.lockFd;
+    if (fd === null) return;
+    this.lockFd = null;
+    let still: fs.BigIntStats;
+    try {
+      still = fs.fstatSync(fd, { bigint: true });
+    } catch {
+      return;
+    }
+    if (this.lockFile !== null && still.dev === this.lockFile.dev && still.ino === this.lockFile.ino) closeFd(fd);
   }
 
   beginStop(): void {
@@ -411,8 +431,7 @@ export class Daemon {
     await this.state.disconnect();
   }
 
-  async idleTick(): Promise<void> {
-    const now = monotonic();
+  async idleTick(now: number = monotonic()): Promise<void> {
     if (this.state.lost || this.state.restarted) {
       if (this.pending === 0 || now - this.last > EXIT_GRACE) this.stopNow();
       return;
@@ -588,6 +607,19 @@ export class Daemon {
     }
   }
 
+  private enterDaemonProducer(readLane: boolean): boolean {
+    if ((readLane ? this.producing.read : this.producing.other) >= DAEMON_PRODUCERS_PER_LANE) return false;
+    if (readLane) this.producing.read += 1;
+    else this.producing.other += 1;
+    return true;
+  }
+
+  private leaveDaemonProducer(readLane: boolean): void {
+    if (readLane) this.producing.read -= 1;
+    else this.producing.other -= 1;
+    this.responses.wake();
+  }
+
   private isReadLane(request: Request): boolean {
     const argv = Array.isArray(request["argv"]) ? (request["argv"] as unknown[]) : [];
     const name = argv.length > 0 ? canonical(String(argv[0])) : "";
@@ -634,10 +666,7 @@ export class Daemon {
       }),
     );
     let [code, out, err, body] = await execute;
-    const floor = replyFloorBytes(out, err, body);
-    if (admit !== undefined && floor <= MAX_RESPONSE) await admit(floor);
     const fields: [string, Value][] = [];
-    if (body) fields.push(["body", Buffer.from(body).toString("base64")], ["body_bytes", BigInt(body.length)]);
     const extra = answerFields(metrics);
     const requestOptions = record(request["options"]);
     const asJson = Boolean(requestOptions["json"]);
@@ -696,6 +725,11 @@ export class Daemon {
     }
     if (reqId !== null) fields.push(["req_id", BigInt(reqId)]);
     fields.push(["daemon", `ts/${cliVersion()}`]);
+    const bodyLength = body ? body.length : 0;
+    const estimate = replyBytes(code, out, err, fields, bodyLength);
+    if (estimate > MAX_RESPONSE) return encodeAnswer(code, out, err, fields, MAX_RESPONSE, argv0, asJson, estimate);
+    if (admit !== undefined) await admit(estimate);
+    if (body) fields.unshift(["body", Buffer.from(body).toString("base64")], ["body_bytes", BigInt(body.length)]);
     return encodeAnswer(code, out, err, fields, MAX_RESPONSE, argv0, asJson);
   }
 
@@ -768,14 +802,15 @@ export class Daemon {
       },
       () => finish(),
     );
-    const writeSerialized = (encoded: Buffer): Promise<void> => {
-      const writing = closed ? Promise.resolve() : outbound.write(encoded);
+    const writeSerialized = (encoded: Buffer, admitted?: Admitted): Promise<void> => {
+      const writing = closed ? Promise.resolve() : outbound.write(encoded, admitted);
       writeChain = writing.catch(() => undefined);
       return writing;
     };
     const producers = { read: 0, other: 0 };
     const enterProducer = (readLane: boolean): boolean => {
       if (outbound.pressured || (readLane ? producers.read : producers.other) >= PRODUCERS_PER_LANE) return false;
+      if (!this.enterDaemonProducer(readLane)) return false;
       if (readLane) producers.read += 1;
       else producers.other += 1;
       return true;
@@ -821,22 +856,23 @@ export class Daemon {
       allStops.add(stop);
       this.pending += 1;
       this.last = monotonic();
-      const readLane = this.isReadLane(req);
-      const reservation = { release: () => {} };
+      const reservation: Admitted = { bytes: 0, release: () => {} };
       const job = (async () => {
         try {
           let encoded: Buffer;
           try {
+            const readLane = this.isReadLane(req);
             await this.responses.until(() => enterProducer(readLane), stop.signal, outbound);
             try {
               if (stop.signal.aborted) throw new Cancelled();
               encoded = await this.encodeRequest(req, stop, reqId, () => closed, async (bytes) => {
                 reservation.release = await this.responses.reserve(outbound, bytes, stop.signal);
+                reservation.bytes = bytes;
               });
             } finally {
               if (readLane) producers.read -= 1;
               else producers.other -= 1;
-              this.responses.wake();
+              this.leaveDaemonProducer(readLane);
             }
           } catch (error) {
             if (error instanceof Gone) return;
@@ -852,7 +888,7 @@ export class Daemon {
             if (cancelledIds.has(reqId)) await writeSerialized(cancelledReply(reqId));
             return;
           }
-          const writing = writeSerialized(encoded);
+          const writing = writeSerialized(encoded, reservation);
           reservation.release();
           await writing;
         } catch (error) {
@@ -999,11 +1035,21 @@ export class Daemon {
       }
       const stop = new AbortController();
       const outbound = this.responses.open(socket);
-      const reservation = { release: () => {} };
+      const reservation: Admitted = { bytes: 0, release: () => {} };
       try {
-        const execute = this.encodeRequest(request, stop, null, () => socket.destroyed || socket.writableEnded, async (bytes) => {
-          reservation.release = await this.responses.reserve(outbound, bytes, stop.signal);
-        });
+        const execute = (async () => {
+          const readLane = this.isReadLane(request);
+          await this.responses.until(() => this.enterDaemonProducer(readLane), stop.signal, outbound);
+          try {
+            if (stop.signal.aborted) throw new Cancelled();
+            return await this.encodeRequest(request, stop, null, () => socket.destroyed || socket.writableEnded, async (bytes) => {
+              reservation.release = await this.responses.reserve(outbound, bytes, stop.signal);
+              reservation.bytes = bytes;
+            });
+          } finally {
+            this.leaveDaemonProducer(readLane);
+          }
+        })();
         const task = { done: execute.catch(() => undefined), stop, startedAt: monotonic() };
         this.active.add(task);
         task.done.finally(() => this.active.delete(task));
@@ -1014,7 +1060,7 @@ export class Daemon {
           return;
         }
         if ("error" in outcome) throw outcome.error;
-        const writing = outbound.write(outcome.encoded);
+        const writing = outbound.write(outcome.encoded, reservation);
         reservation.release();
         await writing;
       } finally {
@@ -1439,12 +1485,9 @@ export function readRequest(socket: net.Socket): { line: Promise<Buffer>; gone: 
   return { line, gone: goneWithTail };
 }
 
-export function replyFloorBytes(out: string, err: string, body: Uint8Array | null | undefined): number {
-  return Buffer.byteLength(out, "utf8") + Buffer.byteLength(err, "utf8") + (body ? Math.ceil(body.length / 3) * 4 : 0) + 64;
-}
-
 export const CONNECTION_RESPONSE_BUDGET = MAX_RESPONSE + 4 * 1024 * 1024;
 export const PRODUCERS_PER_LANE = 4;
+export const DAEMON_PRODUCERS_PER_LANE = 2 * PRODUCERS_PER_LANE;
 export const DAEMON_RESPONSE_BUDGET = 2 * MAX_RESPONSE;
 export const RESPONSE_HIGH_WATER = 4 * 1024 * 1024;
 export const RESPONSE_LOW_WATER = 1024 * 1024;
@@ -1459,7 +1502,9 @@ export const REAL_TIMERS: Timers = {
   clear: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
 };
 
-type Queued = { data: Buffer; offset: number; resolve: () => void; reject: (error: unknown) => void };
+type Queued = { data: Buffer; offset: number; admitted: boolean; resolve: () => void; reject: (error: unknown) => void };
+
+export type Admitted = { bytes: number; release: () => void };
 
 export class ResponseBudget {
   total = 0;
@@ -1529,10 +1574,10 @@ export class ResponseBudget {
 
   enforce(): void {
     const limit = this.limits().daemon;
-    while (this.total > limit) {
+    while (this.total + this.reserved > limit) {
       let largest: Outbound | null = null;
-      for (const outbound of this.outbounds) if (largest === null || outbound.queued > largest.queued) largest = outbound;
-      if (largest === null || largest.queued === 0) return;
+      for (const outbound of this.outbounds) if (largest === null || outbound.queued - outbound.admittedQueued > largest.queued - largest.admittedQueued) largest = outbound;
+      if (largest === null || largest.queued - largest.admittedQueued <= 0) return;
       largest.drop();
     }
   }
@@ -1540,6 +1585,7 @@ export class ResponseBudget {
 
 export class Outbound {
   queued = 0;
+  admittedQueued = 0;
   reserved = 0;
   dead = false;
   pressured = false;
@@ -1557,19 +1603,22 @@ export class Outbound {
     socket.once("error", () => this.drop());
   }
 
-  write(data: Buffer): Promise<void> {
+  write(data: Buffer, admitted?: Admitted): Promise<void> {
     if (this.dead || this.socket.destroyed) return Promise.reject(new Gone());
     const limits = this.budget.limits();
+    const covered = admitted !== undefined && admitted.bytes >= data.length;
+    admitted?.release();
     this.queued += data.length;
+    if (covered) this.admittedQueued += data.length;
     this.budget.total += data.length;
     const written = new Promise<void>((resolve, reject) => {
-      this.waiting.push({ data, offset: 0, resolve, reject });
+      this.waiting.push({ data, offset: 0, admitted: covered, resolve, reject });
     });
     if (this.queued > limits.connection) {
       this.drop();
       return written;
     }
-    this.budget.enforce();
+    if (!covered) this.budget.enforce();
     if (this.dead) return written;
     if (!this.pressured && this.queued > limits.highWater) {
       this.pressured = true;
@@ -1585,6 +1634,7 @@ export class Outbound {
     this.dead = true;
     this.budget.total -= this.queued;
     this.queued = 0;
+    this.admittedQueued = 0;
     this.budget.outbounds.delete(this);
     this.disarm();
     for (const item of this.waiting.splice(0)) item.reject(new Gone());
@@ -1608,9 +1658,10 @@ export class Outbound {
     this.deadline = null;
   }
 
-  private release(bytes: number): void {
+  private release(bytes: number, admitted: boolean): void {
     if (this.dead) return;
     this.queued -= bytes;
+    if (admitted) this.admittedQueued -= bytes;
     this.budget.total -= bytes;
     if (this.pressured && this.queued <= this.budget.limits().lowWater) {
       this.pressured = false;
@@ -1642,7 +1693,7 @@ export class Outbound {
       if (this.waiting.length > 0) this.arm();
       else this.disarm();
       if (finished) {
-        this.release(head.data.length);
+        this.release(head.data.length, head.admitted);
         head.resolve();
       }
       this.pump();
@@ -1654,6 +1705,7 @@ export class Outbound {
     if (!this.dead) {
       this.budget.total -= this.queued;
       this.queued = 0;
+      this.admittedQueued = 0;
     }
     this.budget.outbounds.delete(this);
     this.budget.wake();

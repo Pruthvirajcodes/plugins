@@ -7,7 +7,7 @@ import { routedCaller } from "../routed.ts";
 import { type Call, shareable } from "../telemetry.ts";
 import type { Found } from "./args.ts";
 import { parse } from "./commands/parse.ts";
-import { MAX_RESPONSE } from "./exchange.ts";
+import { MAX_RESPONSE, type OutgoingFrame } from "./exchange.ts";
 import { inlineCode, MAX_SCRIPT_SOURCE } from "./local.ts";
 import { opaqueSlot } from "./opaque.ts";
 import { agentEnv } from "./request.ts";
@@ -15,7 +15,7 @@ import { openPersistentSession, type PersistentSession } from "./serve.ts";
 import { DEFAULT_TIMEOUT_MS, VALUE_FLAGS } from "./tables.ts";
 import type { Value } from "../json.ts";
 import { answerDeadline } from "./deadline.ts";
-import { mutatingCommand, outcomeUnknown, stalled } from "./errors.ts";
+import { formatG, mutatingCommand, outcomeUnknown, stalled } from "./errors.ts";
 
 type Link = Awaited<ReturnType<PersistentSession["connect"]>>;
 
@@ -24,13 +24,17 @@ const MAX_REQUEST = 16 * 1024 * 1024;
 const MAX_OUT_QUEUE = 4 * 1024 * 1024;
 const MAX_INFLIGHT = 64;
 export const MAX_PENDING_BYTES = 16 * 1024 * 1024;
+const STDIN_READ_BYTES = 64 * 1024;
+export const MAX_ID_BYTES = 256;
+export const ID_TOO_LONG = `id must be a safe integer or a string of at most ${MAX_ID_BYTES} UTF-8 bytes`;
 const INLINE_READ_ERRORS = new Set(["ENOENT", "ENAMETOOLONG", "ENOTDIR"]);
 const UNSUPPORTED_COMMANDS = new Set(["stdio", "mcp", "daemon", "batch", "install", "update", "cdp", "auth", "doctor", "env", "sessions", "session", "skill"]);
 
 type CallerId = string | number;
-type Slot = { reqId: number; callerId: CallerId; key: string; isClose: boolean; link: Link; command: string; timer: ReturnType<typeof setTimeout> | null };
+type Slot = { reqId: number; callerId: CallerId; key: string; isClose: boolean; link: Link; command: string; timer: ReturnType<typeof setTimeout> | null; frame: OutgoingFrame | null; idBytes: number; cancelSent: boolean };
 
 const FALLBACK_DEADLINE_S = 600;
+export const FLUSH_TIMEOUT_MS = 30_000;
 
 export function stdioDeadline(argv: readonly string[], options: Record<string, unknown>): number {
   const forced = Number(process.env["ARDIA_TEST_STDIO_DEADLINE_MS"] ?? "");
@@ -47,6 +51,10 @@ export function lostSlotResult(callerId: CallerId, command: string, code: string
   return { id: callerId, ok: false, exit: 1, code, error };
 }
 
+export function untakenSlotResult(callerId: CallerId, seconds: number): Record<string, unknown> {
+  return { id: callerId, ok: false, exit: 2, code: "daemon_timeout", error: `the ardia browse daemon didn't take the command in ${formatG(seconds)} s (see the session log)` };
+}
+
 export function stalledSlotResult(callerId: CallerId, command: string, seconds: number): Record<string, unknown> {
   const failure = stalled(command, seconds);
   return { id: callerId, ok: false, exit: failure.exit, code: failure.code ?? failure.fallback, error: failure.text };
@@ -56,13 +64,21 @@ function idKey(id: CallerId): string {
   return typeof id === "string" ? `s:${id}` : `n:${id}`;
 }
 
+function idBytes(id: CallerId): number {
+  return typeof id === "string" ? Buffer.byteLength(id, "utf8") : 0;
+}
+
 function validId(value: unknown): CallerId | null {
-  if (typeof value === "string") return value;
+  if (typeof value === "string") return Buffer.byteLength(value, "utf8") <= MAX_ID_BYTES ? value : null;
   if (typeof value === "number" && Number.isSafeInteger(value)) return value;
   return null;
 }
 
-class StdoutWriter {
+function idTooLong(value: unknown): boolean {
+  return typeof value === "string" && Buffer.byteLength(value, "utf8") > MAX_ID_BYTES;
+}
+
+export class StdoutWriter {
   private readonly queue: Buffer[] = [];
   private queuedBytes = 0;
   private pressured = false;
@@ -73,11 +89,13 @@ class StdoutWriter {
   private readonly secrets: Secrets;
   private readonly onError: () => void;
   private readonly onPressure: (paused: boolean) => void;
+  private readonly flushTimeoutMs: number;
 
-  constructor(secrets: Secrets, onError: () => void, onPressure: (paused: boolean) => void = () => {}) {
+  constructor(secrets: Secrets, onError: () => void, onPressure: (paused: boolean) => void = () => {}, flushTimeoutMs = FLUSH_TIMEOUT_MS) {
     this.secrets = secrets;
     this.onError = onError;
     this.onPressure = onPressure;
+    this.flushTimeoutMs = flushTimeoutMs;
     process.stdout.on("drain", this.handleDrain);
     process.stdout.on("error", this.handleError);
   }
@@ -210,13 +228,17 @@ class StdoutWriter {
   async flush(): Promise<boolean> {
     if (this.broken) return false;
     if (!this.draining && this.queue.length === 0) return true;
-    const keepalive = setInterval(() => {}, 60_000);
-    try {
-      await new Promise<void>((resolve) => {
-        this.waiters.push(resolve);
-      });
-    } finally {
-      clearInterval(keepalive);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let waiter: (() => void) | null = null;
+    const drained = await new Promise<boolean>((resolve) => {
+      waiter = () => resolve(true);
+      this.waiters.push(waiter);
+      timer = setTimeout(() => resolve(false), this.flushTimeoutMs);
+    });
+    if (timer !== null) clearTimeout(timer);
+    if (!drained) {
+      this.waiters = this.waiters.filter((one) => one !== waiter);
+      return false;
     }
     return !this.broken;
   }
@@ -456,6 +478,18 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
   const stdinReader = new ChunkLineReader(MAX_LINE);
   let pendingLineBytes = 0;
   let inputHeld = false;
+  let streamInput = false;
+  let reading = false;
+  const readBuffer = Buffer.allocUnsafe(STDIN_READ_BYTES);
+  let pumpInput: () => void = () => {};
+  const holdInput = () => {
+    if (streamInput) process.stdin.pause();
+  };
+  const releaseInput = () => {
+    if (stdinEnded || finishing) return;
+    if (streamInput) process.stdin.resume();
+    else pumpInput();
+  };
 
   let resolveDone!: (code: number) => void;
   const donePromise = new Promise<number>((resolve) => {
@@ -471,17 +505,18 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
     (paused) => {
       if (finishing) return;
       if (paused) {
-        process.stdin.pause();
+        holdInput();
         for (const item of activeLinks) item.pause();
       } else {
-        if (!stdinEnded && !inputHeld) process.stdin.resume();
+        if (!inputHeld) releaseInput();
         for (const item of activeLinks) item.resume();
       }
     },
   );
 
+  let retainedIdBytes = 0;
   const queuedForDaemon = (): number => {
-    let total = pendingLineBytes;
+    let total = pendingLineBytes + retainedIdBytes;
     for (const item of activeLinks) total += item.queuedBytes;
     return total;
   };
@@ -491,10 +526,10 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
     const queued = queuedForDaemon();
     if (!inputHeld && queued >= MAX_PENDING_BYTES) {
       inputHeld = true;
-      process.stdin.pause();
+      holdInput();
     } else if (inputHeld && queued < MAX_PENDING_BYTES / 2) {
       inputHeld = false;
-      if (!stdinEnded && !writer.isPressured) process.stdin.resume();
+      if (!writer.isPressured) releaseInput();
     }
   };
 
@@ -507,14 +542,18 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
       clearTimeout(slot.timer);
       slot.timer = null;
     }
+    if (inFlight.get(slot.reqId) === slot) retainedIdBytes -= slot.idBytes;
     inFlight.delete(slot.reqId);
     byCallerKey.delete(slot.key);
   };
 
+  const lostResult = (slot: Slot, code: string, error: string): Record<string, unknown> =>
+    slot.frame !== null && !slot.frame.mayHaveReachedPeer ? { id: slot.callerId, ok: false, exit: 1, code, error } : lostSlotResult(slot.callerId, slot.command, code, error);
+
   const failAllInFlight = (code: string, error: string) => {
     for (const slot of [...inFlight.values()]) {
       releaseSlot(slot);
-      writer.writeLine(lostSlotResult(slot.callerId, slot.command, code, error));
+      writer.writeLine(lostResult(slot, code, error));
     }
   };
 
@@ -523,13 +562,14 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
     for (const slot of [...inFlight.values()]) {
       if (slot.link !== target) continue;
       releaseSlot(slot);
-      writer.writeLine(lostSlotResult(slot.callerId, slot.command, code, error));
+      writer.writeLine(lostResult(slot, code, error));
       count += 1;
     }
     return count;
   };
 
   const retirers = new Map<Link, () => void>();
+  const cutLinks = new Map<Link, () => void>();
 
   const hasInFlightOn = (target: Link): boolean => {
     for (const slot of inFlight.values()) {
@@ -548,7 +588,7 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
     }
     finishing = true;
     exitCode = code;
-    process.stdin.pause();
+    if (streamInput) process.stdin.pause();
     process.stdin.removeListener("data", onStdinData);
     process.stdin.removeListener("end", onStdinEnd);
     process.stdin.removeListener("error", onStdinError);
@@ -582,11 +622,13 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
       opened.destroy();
       activeLinks.delete(opened);
       retirers.delete(opened);
+      cutLinks.delete(opened);
       daemonReader.finish();
       if (link === opened) {
         link = null;
         linkPromise = null;
       }
+      checkInputBudget();
     };
     const retireLink = () => {
       retired = true;
@@ -597,6 +639,17 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
       if (!hasInFlightOn(opened)) disposeLink();
     };
     retirers.set(opened, retireLink);
+    cutLinks.set(opened, () => {
+      retired = true;
+      if (link === opened) {
+        link = null;
+        linkPromise = null;
+      }
+      const hadInFlight = failLinkInFlight(opened, "daemon_gone", "a timed-out request was cut off mid-write, so its connection to the browse daemon was closed") > 0;
+      disposeLink();
+      if (hadInFlight) exitCode = 1;
+      checkInputBudget();
+    });
     if (writer.isPressured) opened.pause();
     opened.onDrained = checkInputBudget;
     opened.onChunk = (chunk: Uint8Array) => {
@@ -703,6 +756,10 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
   };
 
   const dispatchCancel = (cancelVal: unknown): void => {
+    if (idTooLong(cancelVal)) {
+      emitUsageError(null, ID_TOO_LONG);
+      return;
+    }
     const cancelId = validId(cancelVal);
     if (cancelId === null) {
       emitUsageError(null, "cancel requires a string or integer id");
@@ -717,7 +774,17 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
     const targetReq = byCallerKey.get(key);
     const slot = targetReq !== undefined ? inFlight.get(targetReq) : undefined;
     if (slot !== undefined) {
+      if (slot.frame !== null && slot.frame.withdraw()) {
+        releaseSlot(slot);
+        writer.writeLine({ id: slot.callerId, ok: false, exit: 130, out: "", err: "cancelled\n", code: "interrupted" });
+        checkInputBudget();
+        maybeDrainComplete();
+        return;
+      }
+      if (slot.cancelSent) return;
+      slot.cancelSent = true;
       slot.link.send(Buffer.from(`${JSON.stringify({ cancel: slot.reqId })}\n`, "utf8"));
+      checkInputBudget();
     }
   };
 
@@ -747,6 +814,10 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
         return null;
       }
       if (obj["id"] !== undefined && obj["id"] !== null) {
+        if (idTooLong(obj["id"])) {
+          emitUsageError(null, ID_TOO_LONG);
+          return null;
+        }
         callerId = validId(obj["id"]);
         if (callerId === null) {
           emitUsageError(null, "id must be a string or safe integer");
@@ -899,25 +970,41 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
         return;
       }
 
-      const slot: Slot = { reqId, callerId: effectiveId, key, isClose, link: activeLink, command: argv[0] ?? "", timer: null };
+      const frame = activeLink.prepare(wireBuf);
+      const slot: Slot = { reqId, callerId: effectiveId, key, isClose, link: activeLink, command: argv[0] ?? "", timer: null, frame, idBytes: idBytes(effectiveId), cancelSent: false };
       const seconds = stdioDeadline(argv, reqOptions);
       const sentOn = activeLink;
       slot.timer = setTimeout(() => {
         slot.timer = null;
         if (inFlight.get(reqId) !== slot) return;
         releaseSlot(slot);
-        try {
-          sentOn.send(Buffer.from(`${JSON.stringify({ cancel: reqId })}\n`, "utf8"));
-        } catch {}
+        if (frame.withdraw()) {
+          writer.writeLine(untakenSlotResult(slot.callerId, seconds));
+          checkInputBudget();
+          maybeDrainComplete();
+          return;
+        }
         writer.writeLine(stalledSlotResult(slot.callerId, slot.command, seconds));
+        if (frame.state === "partial") {
+          cutLinks.get(sentOn)?.();
+          maybeDrainComplete();
+          return;
+        }
+        if (!slot.cancelSent) {
+          slot.cancelSent = true;
+          try {
+            sentOn.send(Buffer.from(`${JSON.stringify({ cancel: reqId })}\n`, "utf8"));
+          } catch {}
+        }
         retirers.get(sentOn)?.();
         maybeDrainComplete();
       }, Math.ceil(seconds * 1000));
       slot.timer.unref?.();
       inFlight.set(reqId, slot);
+      retainedIdBytes += slot.idBytes;
       byCallerKey.set(key, reqId);
       dispatchedCount += 1;
-      activeLink.send(wireBuf);
+      activeLink.enqueue(frame);
     };
     return sendTask();
   };
@@ -976,10 +1063,37 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
     return donePromise;
   }
 
-  process.stdin.on("data", onStdinData);
-  process.stdin.on("end", onStdinEnd);
-  process.stdin.on("error", onStdinError);
-  process.stdin.resume();
+  const startStreamInput = () => {
+    streamInput = true;
+    process.stdin.on("data", onStdinData);
+    process.stdin.on("end", onStdinEnd);
+    process.stdin.on("error", onStdinError);
+    if (!inputHeld && !writer.isPressured) process.stdin.resume();
+  };
+
+  pumpInput = () => {
+    if (reading || streamInput || finishing || stdinEnded || inputHeld || writer.isPressured) return;
+    reading = true;
+    fs.read(0, readBuffer, 0, readBuffer.length, null, (error, bytes) => {
+      reading = false;
+      if (finishing) return;
+      if (error !== null) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "EINTR") pumpInput();
+        else if (code === "EAGAIN") startStreamInput();
+        else if (code === "EBADF") onStdinEnd();
+        else onStdinError();
+        return;
+      }
+      if (bytes === 0) {
+        onStdinEnd();
+        return;
+      }
+      onStdinData(Buffer.from(readBuffer.subarray(0, bytes)));
+      pumpInput();
+    });
+  };
+  pumpInput();
 
   return donePromise;
 }

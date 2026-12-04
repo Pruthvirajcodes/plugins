@@ -138,6 +138,10 @@ int connect_at_browse(int browse_fd, const char *key, int64_t deadline) {
 }
 
 int try_connect_daemon(const char *data_root, const char *key) {
+  return try_connect_daemon_within(data_root, key, CONNECT_WAIT_MS);
+}
+
+int try_connect_daemon_within(const char *data_root, const char *key, int64_t wait_ms) {
   uid_t me = geteuid();
   int root_fd = open(data_root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   if (root_fd < 0) return -1;
@@ -153,7 +157,7 @@ int try_connect_daemon(const char *data_root, const char *key) {
     close(browse_fd);
     return -1;
   }
-  int fd = connect_at_browse(browse_fd, key, now_ms() + CONNECT_WAIT_MS);
+  int fd = connect_at_browse(browse_fd, key, now_ms() + wait_ms);
   close(browse_fd);
   return fd;
 }

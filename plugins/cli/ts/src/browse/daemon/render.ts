@@ -331,6 +331,43 @@ export function joinedBatch(out: string, closed: string, options: Options): stri
   return `${dumps(outcomes, "compact")}\n`;
 }
 
+const NEEDS_ESCAPE = /[\u0000-\u001f"\\\ud800-\udfff]/;
+
+export function jsonStringBytes(text: string): number {
+  const bytes = Buffer.byteLength(text, "utf8") + 2;
+  if (!NEEDS_ESCAPE.test(text)) return bytes;
+  let extra = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const unit = text.charCodeAt(index);
+    if (unit === 0x0a || unit === 0x0d || unit === 0x09 || unit === 0x08 || unit === 0x0c || unit === 0x22 || unit === 0x5c) extra += 1;
+    else if (unit < 0x20) extra += 5;
+    else if (isHigh(unit) && !isLow(text.charCodeAt(index + 1))) extra += 3;
+  }
+  return bytes + extra;
+}
+
+export function jsonValueBytes(value: Value): number {
+  if (value === null || value === true || value === false) return 5;
+  if (typeof value === "bigint") return value.toString().length;
+  if (value instanceof Float) return 32;
+  if (typeof value === "string") return jsonStringBytes(value);
+  if (Array.isArray(value)) {
+    let total = 2;
+    for (const item of value) total += jsonValueBytes(item) + 2;
+    return total;
+  }
+  let total = 2;
+  for (const [key, item] of value as Map<string, Value>) total += jsonStringBytes(key) + jsonValueBytes(item) + 4;
+  return total;
+}
+
+export function replyBytes(code: number, out: string, err: string, fields: readonly [string, Value][], bodyLength = 0): number {
+  let total = 32 + String(code).length + jsonStringBytes(out) + jsonStringBytes(err);
+  for (const [key, value] of fields) total += jsonStringBytes(key) + jsonValueBytes(value) + 4;
+  if (bodyLength > 0) total += Math.ceil(bodyLength / 3) * 4 + String(bodyLength).length + 32;
+  return total;
+}
+
 export function encodeAnswer(
   code: number,
   out: string,
@@ -339,9 +376,11 @@ export function encodeAnswer(
   limit = MAX_RESPONSE,
   name = "",
   asJson = false,
+  presized = 0,
 ): Buffer {
   let floor = Buffer.byteLength(out, "utf8") + Buffer.byteLength(err, "utf8");
   for (const [, value] of fields) if (typeof value === "string") floor += Buffer.byteLength(value, "utf8");
+  floor = Math.max(floor, presized);
   let size = floor;
   if (floor <= limit) {
     const answer = new Map<string, Value>([["exit", BigInt(code)], ["out", out], ["err", err], ...fields]);

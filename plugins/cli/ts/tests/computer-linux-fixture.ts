@@ -122,7 +122,7 @@ case "$1" in
   stop)
     [ -n "\${FAKE_STOP_IGNORE:-}" ] && exit 0
     [ -n "\${FAKE_STOP_FAIL:-}" ] && { echo "stop refused" >&2; exit 1; }
-    [ -n "\${FAKE_STOP_SLOW_FAIL:-}" ] && { sleep 1; echo "stop refused" >&2; exit 1; }
+    [ -n "\${FAKE_STOP_SLOW_FAIL:-}" ] && { n=0; while [ ! -e "$here/stop.release" ] && [ "$n" -lt 300 ]; do sleep 0.05; n=$((n + 1)); done; echo "stop refused" >&2; exit 1; }
     kill "$3" 2>/dev/null
     exit 0 ;;
   call)

@@ -20,9 +20,72 @@ void stdio_queue_err(Buf *stdout_out, const char *caller_id_json, int exit_val, 
 size_t stdio_pending_bytes(const StdioSlot slots[STDIO_MAX_INFLIGHT]) {
   size_t total = 0;
   for (size_t i = 0; i < STDIO_MAX_INFLIGHT; i++) {
-    if (slots[i].active && slots[i].pending_wire != NULL) total += slots[i].pending_wire_len;
+    if (!slots[i].active) continue;
+    if (slots[i].pending_wire != NULL) total += slots[i].pending_wire_len;
+    if (slots[i].caller_id_json != NULL) total += strlen(slots[i].caller_id_json);
   }
   return total;
+}
+
+bool stdio_id_too_long(const Buf *token) {
+  if (token->len == 0 || token->data == NULL || token->data[0] != '"') return false;
+  JsonP q = {.s = token->data, .len = token->len, .pos = 0};
+  Buf decoded;
+  buf_init(&decoded);
+  bool parsed = jp_string(&q, &decoded, STR_JSON_UTF8) && !decoded.oom;
+  bool too_long = !parsed || decoded.len > STDIO_MAX_ID_BYTES;
+  buf_free(&decoded);
+  return too_long;
+}
+
+void stdio_frame_queued(StdioSlot *slot, size_t start, size_t end) {
+  slot->frame_queued = true;
+  slot->frame_started = false;
+  slot->frame_start = start;
+  slot->frame_end = end;
+}
+
+void stdio_frames_written(StdioSlot slots[STDIO_MAX_INFLIGHT], size_t off) {
+  for (size_t i = 0; i < STDIO_MAX_INFLIGHT; i++) {
+    if (!slots[i].active || !slots[i].frame_queued) continue;
+    if (off > slots[i].frame_start) slots[i].frame_started = true;
+    if (off >= slots[i].frame_end) slots[i].frame_queued = false;
+  }
+}
+
+void stdio_frames_compacted(StdioSlot slots[STDIO_MAX_INFLIGHT], size_t removed) {
+  for (size_t i = 0; i < STDIO_MAX_INFLIGHT; i++) {
+    if (!slots[i].active || !slots[i].frame_queued) continue;
+    if (slots[i].frame_end <= removed) {
+      slots[i].frame_started = true;
+      slots[i].frame_queued = false;
+      continue;
+    }
+    if (slots[i].frame_start < removed) slots[i].frame_started = true;
+    slots[i].frame_start = slots[i].frame_start > removed ? slots[i].frame_start - removed : 0;
+    slots[i].frame_end -= removed;
+  }
+}
+
+bool stdio_withdraw_frame(StdioSlot slots[STDIO_MAX_INFLIGHT], size_t idx, Buf *daemon_out) {
+  StdioSlot *slot = &slots[idx];
+  if (!slot->frame_queued || slot->frame_started) return false;
+  size_t start = slot->frame_start;
+  size_t end = slot->frame_end;
+  if (end > daemon_out->len || start > end) return false;
+  size_t cut = end - start;
+  if (end < daemon_out->len) memmove(daemon_out->data + start, daemon_out->data + end, daemon_out->len - end);
+  daemon_out->len -= cut;
+  if (daemon_out->data != NULL) daemon_out->data[daemon_out->len] = '\0';
+  slot->frame_queued = false;
+  for (size_t i = 0; i < STDIO_MAX_INFLIGHT; i++) {
+    if (i == idx || !slots[i].active || !slots[i].frame_queued) continue;
+    if (slots[i].frame_start >= end) {
+      slots[i].frame_start -= cut;
+      slots[i].frame_end -= cut;
+    }
+  }
+  return true;
 }
 
 void stdio_adopt_or_append(Buf *dst, char *data, size_t len, size_t cap) {
@@ -274,7 +337,9 @@ bool stdio_handle_input_line(
       goto cleanup;
     }
     if (is_cancel) {
-      if (bad_cancel) {
+      if (!bad_cancel && stdio_id_too_long(&cancel_id)) {
+        stdio_queue_err(stdout_out, NULL, 1, "usage_error", STDIO_ID_TOO_LONG);
+      } else if (bad_cancel) {
         stdio_queue_err(stdout_out, NULL, 1, "usage_error", "cancel requires a string or integer id");
       } else {
         for (size_t i = 0; i < STDIO_MAX_INFLIGHT; i++) {
@@ -291,7 +356,16 @@ bool stdio_handle_input_line(
               slots[i].caller_id_json = NULL;
               slots[i].active = false;
               (*in_flight)--;
-            } else if (*sock_fd >= 0) {
+            } else if (stdio_withdraw_frame(slots, i, daemon_out)) {
+              buf_puts(stdout_out, "{\"id\":");
+              buf_puts(stdout_out, slots[i].caller_id_json);
+              buf_puts(stdout_out, ",\"ok\":false,\"exit\":130,\"out\":\"\",\"err\":\"cancelled\\n\",\"code\":\"interrupted\"}\n");
+              free(slots[i].caller_id_json);
+              slots[i].caller_id_json = NULL;
+              slots[i].active = false;
+              (*in_flight)--;
+            } else if (*sock_fd >= 0 && !slots[i].cancel_sent) {
+              slots[i].cancel_sent = true;
               char cbuf[64];
               snprintf(cbuf, sizeof(cbuf), "{\"cancel\":%lld}\n", (long long)slots[i].req_id);
               buf_puts(daemon_out, cbuf);
@@ -304,6 +378,10 @@ bool stdio_handle_input_line(
       goto cleanup;
     }
     buf_free(&cancel_id);
+    if (has_id && stdio_id_too_long(&caller_id)) {
+      stdio_queue_err(stdout_out, NULL, 1, "usage_error", STDIO_ID_TOO_LONG);
+      goto cleanup;
+    }
     if (bad_id) {
       stdio_queue_err(stdout_out, NULL, 1, "usage_error", "id must be a string or safe integer");
       goto cleanup;
@@ -368,7 +446,7 @@ bool stdio_handle_input_line(
 
   bool defer_send = false;
   if (*sock_fd < 0) {
-    if (!sp->active) *sock_fd = try_connect_daemon(cfg->data_root, cfg->key_hex);
+    if (!sp->active) *sock_fd = try_connect_daemon_within(cfg->data_root, cfg->key_hex, STDIO_CONNECT_STEP_MS);
     if (*sock_fd < 0 && !g_interrupted && cfg->can_spawn) {
       if (!stdio_spawn_begin(sp, cfg, sock_fd)) {
         stdio_queue_err(stdout_out, caller_id.data, 1, "daemon_gone", "the browse daemon disconnected");
@@ -437,10 +515,16 @@ bool stdio_handle_input_line(
     slots[free_idx].pending_wire = wire.data;
     slots[free_idx].pending_wire_len = wire.len;
     slots[free_idx].pending_wire_cap = wire.cap;
+    slots[free_idx].frame_queued = false;
+    slots[free_idx].frame_started = false;
+    slots[free_idx].cancel_sent = false;
     wire.data = NULL;
     wire.len = 0;
   } else {
+    size_t frame_start = daemon_out->len;
     stdio_adopt_or_append(daemon_out, wire.data, wire.len, wire.cap);
+    stdio_frame_queued(&slots[free_idx], frame_start, daemon_out->len);
+    slots[free_idx].cancel_sent = false;
     wire.data = NULL;
     wire.len = 0;
     wire.cap = 0;

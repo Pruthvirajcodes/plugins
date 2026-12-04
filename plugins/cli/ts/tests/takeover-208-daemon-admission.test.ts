@@ -1,0 +1,332 @@
+import fs from "node:fs";
+import net from "node:net";
+import path from "node:path";
+import { afterEach, describe, expect, test } from "bun:test";
+import "./libc-loaded.ts";
+import { DAEMON_PRODUCERS_PER_LANE, Daemon, ResponseBudget, type ResponseLimits, type Timers } from "../src/browse/daemon/server.ts";
+import { parseConfig } from "../src/browse/daemon/config.ts";
+import { MAX_RESPONSE } from "../src/browse/daemon/render.ts";
+import { dumps } from "../src/json.ts";
+
+const cleanups: (() => void | Promise<void>)[] = [];
+
+afterEach(async () => {
+  for (const step of cleanups.splice(0).reverse()) await step();
+});
+
+function tick(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function until(check: () => boolean, ms = 3000): Promise<boolean> {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (check()) return true;
+    await tick(5);
+  }
+  return check();
+}
+
+function daemonIn(tmp: string): Daemon {
+  fs.mkdirSync(path.join(tmp, "Browse"), { recursive: true, mode: 0o700 });
+  fs.chmodSync(tmp, 0o700);
+  const key = "0123456789abcdef01234567";
+  const cfg = new Map<string, unknown>([
+    ["session", "adm"],
+    ["namespace", "default"],
+    ["key", key],
+    ["data_root", tmp],
+    ["ws", null],
+    ["port", null],
+    ["data_dir", null],
+    ["endpoint_label", "test"],
+    ["idle_timeout_ms", 60000n],
+    ["debug", false],
+    ["no_auto_dialog", false],
+    ["pin_tab", null],
+    ["for_plugin", false],
+    ["owner", key],
+  ]);
+  const daemon = new Daemon(parseConfig(dumps(cfg as never, "spaced")));
+  cleanups.push(() => {
+    if (daemon.lockFd !== null) fs.closeSync(daemon.lockFd);
+    fs.closeSync(daemon.dirFd);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  return daemon;
+}
+
+function scratch(): string {
+  return fs.realpathSync(fs.mkdtempSync(path.join("/tmp", "ardia-adm-")));
+}
+
+type Encoder = (request: Record<string, unknown>, stop: AbortController, reqId: number | null, socketClosed?: () => boolean, admit?: (bytes: number) => Promise<void>) => Promise<Buffer>;
+
+describe("reply production is admitted daemon-wide", () => {
+  test("one-shot connections count against the daemon-wide producer limit", async () => {
+    const tmp = scratch();
+    const daemon = daemonIn(tmp);
+    const held: (() => void)[] = [];
+    let running = 0;
+    let peak = 0;
+    const ended: string[] = [];
+    (daemon as unknown as { encodeRequest: Encoder }).encodeRequest = async (_request, stop) => {
+      running += 1;
+      peak = Math.max(peak, running);
+      try {
+        await new Promise<void>((resolve) => {
+          held.push(resolve);
+          stop.signal.addEventListener(
+            "abort",
+            () => {
+              ended.push(String(stop.signal.reason));
+              resolve();
+            },
+            { once: true },
+          );
+        });
+        return Buffer.from('{"exit": 0, "out": "", "err": ""}\n');
+      } finally {
+        running -= 1;
+      }
+    };
+    const sock = path.join(tmp, "d.sock");
+    const sockets = new Set<net.Socket>();
+    const server = net.createServer((socket) => {
+      sockets.add(socket);
+      void daemon.handle(socket);
+    });
+    await new Promise<void>((resolve) => server.listen(sock, resolve));
+    const clients: net.Socket[] = [];
+    cleanups.push(async () => {
+      for (const release of held) release();
+      for (const client of clients) client.destroy();
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+    const total = DAEMON_PRODUCERS_PER_LANE + 3;
+    for (let index = 0; index < total; index += 1) {
+      const client = net.connect(sock);
+      client.on("error", () => {});
+      clients.push(client);
+      client.write(`${JSON.stringify({ argv: ["x"], options: {} })}\n`);
+    }
+    expect(await until(() => running === DAEMON_PRODUCERS_PER_LANE)).toBe(true);
+    await tick(150);
+    expect([peak, running, ended]).toEqual([DAEMON_PRODUCERS_PER_LANE, DAEMON_PRODUCERS_PER_LANE, []]);
+    expect(daemon.producing.other).toBe(DAEMON_PRODUCERS_PER_LANE);
+    const before = held.length;
+    (held[0] as () => void)();
+    expect(await until(() => held.length === before + 1 && running === DAEMON_PRODUCERS_PER_LANE)).toBe(true);
+    expect(peak).toBe(DAEMON_PRODUCERS_PER_LANE);
+  });
+
+  test("under a burst of one-shot and persistent requests the daemon never runs more producers than its limit", async () => {
+    const tmp = scratch();
+    const daemon = daemonIn(tmp);
+    const held: (() => void)[] = [];
+    let running = 0;
+    let peak = 0;
+    let finished = 0;
+    (daemon as unknown as { encodeRequest: Encoder }).encodeRequest = async (_request, stop, reqId) => {
+      running += 1;
+      peak = Math.max(peak, running);
+      try {
+        await new Promise<void>((resolve) => {
+          held.push(resolve);
+          stop.signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        finished += 1;
+        const fields = reqId === null ? "" : `, "req_id": ${reqId}`;
+        return Buffer.from(`{"exit": 0, "out": "", "err": ""${fields}}\n`);
+      } finally {
+        running -= 1;
+      }
+    };
+    const sock = path.join(tmp, "d.sock");
+    const sockets = new Set<net.Socket>();
+    const server = net.createServer((socket) => {
+      sockets.add(socket);
+      void daemon.handle(socket);
+    });
+    await new Promise<void>((resolve) => server.listen(sock, resolve));
+    const clients: net.Socket[] = [];
+    cleanups.push(async () => {
+      for (const release of held) release();
+      for (const client of clients) client.destroy();
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+    const oneShots = 64;
+    const persistent = 4;
+    const perConnection = 6;
+    for (let index = 0; index < oneShots; index += 1) {
+      const client = net.connect(sock);
+      client.on("error", () => {});
+      clients.push(client);
+      client.write(`${JSON.stringify({ argv: ["x"], options: {} })}\n`);
+    }
+    for (let index = 0; index < persistent; index += 1) {
+      const client = net.connect(sock);
+      client.on("error", () => {});
+      clients.push(client);
+      const lines: string[] = [];
+      for (let req = 1; req <= perConnection; req += 1) lines.push(JSON.stringify({ keep_alive: true, req_id: req, argv: ["x"], options: {} }));
+      client.write(`${lines.join("\n")}\n`);
+    }
+    const total = oneShots + persistent * perConnection;
+    expect(await until(() => running === DAEMON_PRODUCERS_PER_LANE)).toBe(true);
+    let released = 0;
+    while (finished < total) {
+      const next = held[released];
+      if (next === undefined) {
+        expect(await until(() => held.length > released, 5000)).toBe(true);
+        continue;
+      }
+      next();
+      released += 1;
+      await tick(released % 7 === 0 ? 2 : 0);
+      expect(running).toBeLessThanOrEqual(DAEMON_PRODUCERS_PER_LANE);
+    }
+    expect(peak).toBe(DAEMON_PRODUCERS_PER_LANE);
+    expect(daemon.producing.other + daemon.producing.read).toBeLessThanOrEqual(DAEMON_PRODUCERS_PER_LANE);
+  });
+
+  test("a body too large to send is refused before any base64 is built, and keeps its req_id", async () => {
+    const daemon = daemonIn(scratch());
+    const body = new Uint8Array(Math.ceil((MAX_RESPONSE * 3) / 4) + 1024);
+    (daemon as unknown as { execute: () => Promise<unknown> }).execute = async () => [0, "", "", body];
+    const realToString = Buffer.prototype.toString;
+    let base64Bytes = 0;
+    Buffer.prototype.toString = function (this: Buffer, encoding?: BufferEncoding, start?: number, end?: number) {
+      if (encoding === "base64") base64Bytes += this.length;
+      return realToString.call(this, encoding, start, end);
+    } as typeof Buffer.prototype.toString;
+    let admitted = -1;
+    let reply: Buffer;
+    try {
+      reply = await (daemon as unknown as { encodeRequest: Encoder }).encodeRequest({ argv: ["x"], options: {} }, new AbortController(), 7, undefined, async (bytes) => {
+        admitted = bytes;
+      });
+    } finally {
+      Buffer.prototype.toString = realToString;
+    }
+    expect(base64Bytes).toBe(0);
+    expect(admitted).toBe(-1);
+    const answer = JSON.parse(reply.toString("utf8")) as Record<string, unknown>;
+    expect(answer["exit"]).not.toBe(0);
+    expect(String(answer["err"])).toContain("too large");
+    expect(answer["req_id"]).toBe(7);
+  });
+
+  test("the reservation covers a reply whose JSON escaping makes it larger than its text", async () => {
+    const daemon = daemonIn(scratch());
+    const out = "\u0001\"\\\n".repeat(50_000);
+    (daemon as unknown as { execute: () => Promise<unknown> }).execute = async () => [0, out, "", null];
+    let admitted = -1;
+    const reply = await (daemon as unknown as { encodeRequest: Encoder }).encodeRequest({ argv: ["x"], options: {} }, new AbortController(), 3, undefined, async (bytes) => {
+      admitted = bytes;
+    });
+    expect(reply.length).toBeGreaterThan(Buffer.byteLength(out, "utf8") * 2);
+    expect(admitted).toBeGreaterThanOrEqual(reply.length);
+    expect(admitted).toBeLessThan(reply.length + 1024);
+  });
+});
+
+const NO_TIMERS: Timers = { set: () => 0, clear: () => {} };
+
+function stuckSocket(): net.Socket {
+  const fake = {
+    destroyed: false,
+    once: () => fake,
+    write: () => true,
+    destroy: () => {
+      fake.destroyed = true;
+    },
+  };
+  return fake as unknown as net.Socket;
+}
+
+describe("a reply admitted under its reservation is never evicted for another write", () => {
+  const limits: ResponseLimits = { connection: 1000, daemon: 100, highWater: 10_000, lowWater: 5_000, progressTimeout: 3600 };
+
+  test("a reply that outgrows its reservation drops itself, not a connection holding an admitted reply", async () => {
+    const budget = new ResponseBudget(
+      () => limits,
+      () => NO_TIMERS,
+    );
+    const signal = new AbortController().signal;
+    const admittedHolder = budget.open(stuckSocket());
+    const heldRelease = await budget.reserve(admittedHolder, 60, signal);
+    void admittedHolder.write(Buffer.alloc(60), { bytes: 60, release: heldRelease }).catch(() => {});
+    const overrun = budget.open(stuckSocket());
+    const overrunRelease = await budget.reserve(overrun, 40, signal);
+    void overrun.write(Buffer.alloc(45), { bytes: 40, release: overrunRelease }).catch(() => {});
+    expect(admittedHolder.dead).toBe(false);
+    expect(overrun.dead).toBe(true);
+    expect(budget.total).toBe(60);
+    expect(budget.reserved).toBe(0);
+  });
+
+  test("an unadmitted write that would eat into a reservation drops its own connection, and the admitted reply then lands", async () => {
+    const budget = new ResponseBudget(
+      () => limits,
+      () => NO_TIMERS,
+    );
+    const signal = new AbortController().signal;
+    const admittedHolder = budget.open(stuckSocket());
+    const heldRelease = await budget.reserve(admittedHolder, 60, signal);
+    void admittedHolder.write(Buffer.alloc(60), { bytes: 60, release: heldRelease }).catch(() => {});
+    const reserving = budget.open(stuckSocket());
+    const reservingRelease = await budget.reserve(reserving, 30, signal);
+    const intruder = budget.open(stuckSocket());
+    void intruder.write(Buffer.alloc(20)).catch(() => {});
+    void reserving.write(Buffer.alloc(30), { bytes: 30, release: reservingRelease }).catch(() => {});
+    expect(intruder.dead).toBe(true);
+    expect(admittedHolder.dead).toBe(false);
+    expect(reserving.dead).toBe(false);
+    expect(budget.total).toBe(90);
+    expect(budget.total + budget.reserved).toBeLessThanOrEqual(limits.daemon);
+  });
+});
+
+describe("a command word that can't be turned into text stays request-scoped", () => {
+  test("it gets an internal_error answer, leaves nothing registered and the connection keeps serving", async () => {
+    const tmp = scratch();
+    const daemon = daemonIn(tmp);
+    (daemon as unknown as { encodeRequest: Encoder }).encodeRequest = async (_request, _stop, reqId) =>
+      Buffer.from(`${JSON.stringify({ exit: 0, out: "ok\n", err: "", req_id: reqId })}\n`);
+    const sock = path.join(tmp, "d.sock");
+    const sockets = new Set<net.Socket>();
+    const server = net.createServer((socket) => {
+      sockets.add(socket);
+      void daemon.handle(socket);
+    });
+    await new Promise<void>((resolve) => server.listen(sock, resolve));
+    const client = net.connect(sock);
+    client.on("error", () => {});
+    cleanups.push(async () => {
+      client.destroy();
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+    const answers: Record<string, unknown>[] = [];
+    let buffered = "";
+    client.on("data", (chunk: Buffer) => {
+      buffered += chunk.toString("utf8");
+      for (let at = buffered.indexOf("\n"); at >= 0; at = buffered.indexOf("\n")) {
+        answers.push(JSON.parse(buffered.slice(0, at)) as Record<string, unknown>);
+        buffered = buffered.slice(at + 1);
+      }
+    });
+    client.write('{"keep_alive": true, "req_id": 1, "argv": [{"toString": 1}]}\n');
+    expect(await until(() => answers.length >= 1)).toBe(true);
+    const failed = answers.find((answer) => answer["req_id"] === 1) as Record<string, unknown>;
+    expect(failed["code"]).toBe("internal_error");
+    expect(await until(() => (daemon as unknown as { pending: number }).pending === 0)).toBe(true);
+    client.write('{"req_id": 2, "argv": ["get", "title"], "options": {}}\n');
+    expect(await until(() => answers.some((answer) => answer["req_id"] === 2))).toBe(true);
+    expect(answers.find((answer) => answer["req_id"] === 2)?.["out"]).toBe("ok\n");
+    expect(client.destroyed).toBe(false);
+  });
+});

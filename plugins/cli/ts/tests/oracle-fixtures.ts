@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -169,20 +168,23 @@ export function caseDifferences(casesText: string, expectedText: string, actualT
   return { count: cases.length, differing, shown };
 }
 
-function answered(script: string, name: string, cases: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [script, name], { stdio: ["pipe", "pipe", "pipe"] });
-    const out: Buffer[] = [];
-    const err: Buffer[] = [];
-    child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
-    child.stderr.on("data", (chunk: Buffer) => err.push(chunk));
-    child.on("error", reject);
-    child.on("close", (code) => {
-      if (code === 0) resolve(Buffer.concat(out).toString("utf8"));
-      else reject(new Error(`${path.basename(script)} ${name} exited ${code}: ${Buffer.concat(err).toString("utf8").slice(-2000)}`));
-    });
-    child.stdin.end(cases);
-  });
+const ANSWER_DEADLINE_MS = 120_000;
+
+async function answered(script: string, name: string, cases: string): Promise<string> {
+  const child = Bun.spawn([process.execPath, script, name], { stdin: Buffer.from(cases, "utf8"), stdout: "pipe", stderr: "pipe" });
+  let expired = false;
+  const timer = setTimeout(() => {
+    expired = true;
+    child.kill("SIGKILL");
+  }, ANSWER_DEADLINE_MS);
+  try {
+    const [code, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    if (expired) throw new Error(`${path.basename(script)} ${name} didn't answer in ${ANSWER_DEADLINE_MS / 1000} s: ${err.slice(-2000)}`);
+    if (code !== 0) throw new Error(`${path.basename(script)} ${name} exited ${code}: ${err.slice(-2000)}`);
+    return out;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export type FrozenFunctions = { count: number; functions: Record<string, { cases: string; expected: string }> };

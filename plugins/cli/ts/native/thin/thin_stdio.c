@@ -19,12 +19,17 @@ static void stdio_spawn_abandon(StdioSpawn *sp) {
   stdio_spawn_reset(sp);
 }
 
+static int stdio_connect_step(int browse_fd, const char *key, int64_t deadline) {
+  int64_t step = now_ms() + STDIO_CONNECT_STEP_MS;
+  return connect_at_browse(browse_fd, key, step < deadline ? step : deadline);
+}
+
 bool stdio_spawn_begin(StdioSpawn *sp, const StdioConfig *cfg, int *sock_fd) {
   if (sp->active) return true;
   int browse_fd = open_browse_dir_for_spawn(cfg->data_root);
   if (browse_fd < 0) return false;
   int64_t deadline = now_ms() + CONNECT_WAIT_MS;
-  int existing = connect_at_browse(browse_fd, cfg->key_hex, deadline);
+  int existing = stdio_connect_step(browse_fd, cfg->key_hex, deadline);
   if (existing >= 0) {
     close(browse_fd);
     *sock_fd = existing;
@@ -62,7 +67,7 @@ static void stdio_fail_all_slots(
     const char *msg) {
   for (size_t i = 0; i < STDIO_MAX_INFLIGHT; i++) {
     if (slots[i].active) {
-      if (slots[i].mutating && slots[i].pending_wire == NULL) {
+      if (slots[i].mutating && slots[i].pending_wire == NULL && slots[i].frame_started) {
         char unknown[512];
         snprintf(unknown, sizeof(unknown), "%s; the outcome of `%s` is unknown, so it wasn't retried", msg, slots[i].command);
         stdio_queue_err(stdout_out, slots[i].caller_id_json, 1, "outcome_unknown", unknown);
@@ -92,23 +97,37 @@ static void stdio_release_slot(StdioSlot *slot, size_t *in_flight) {
   if (*in_flight > 0) (*in_flight)--;
 }
 
-static size_t stdio_expire_slots(StdioSlot slots[STDIO_MAX_INFLIGHT], size_t *in_flight, Buf *daemon_out, Buf *stdout_out, int64_t now) {
+static size_t stdio_expire_slots(
+    StdioSlot slots[STDIO_MAX_INFLIGHT],
+    size_t *in_flight,
+    Buf *daemon_out,
+    Buf *stdout_out,
+    int64_t now,
+    bool *cut_off) {
   size_t expired = 0;
   for (size_t i = 0; i < STDIO_MAX_INFLIGHT; i++) {
     if (!slots[i].active || slots[i].deadline_at <= 0 || now < slots[i].deadline_at) continue;
     char secs[32];
     format_g_seconds(slots[i].span_ms, secs);
     char why[160];
+    if (slots[i].pending_wire != NULL || stdio_withdraw_frame(slots, i, daemon_out)) {
+      snprintf(why, sizeof(why), "the ardia browse daemon didn't take the command in %s s (see the session log)", secs);
+      stdio_queue_err(stdout_out, slots[i].caller_id_json, 2, "daemon_timeout", why);
+      stdio_release_slot(&slots[i], in_flight);
+      expired++;
+      continue;
+    }
     snprintf(why, sizeof(why), "the ardia browse daemon didn't answer in %s s (see the session log)", secs);
-    bool sent = slots[i].pending_wire == NULL;
-    if (sent && slots[i].mutating) {
+    if (slots[i].mutating) {
       char unknown[512];
       snprintf(unknown, sizeof(unknown), "%s; the outcome of `%s` is unknown, so it wasn't retried", why, slots[i].command);
       stdio_queue_err(stdout_out, slots[i].caller_id_json, 1, "outcome_unknown", unknown);
     } else {
       stdio_queue_err(stdout_out, slots[i].caller_id_json, 2, "daemon_timeout", why);
     }
-    if (sent) {
+    if (slots[i].frame_queued) {
+      *cut_off = true;
+    } else {
       char cancel[64];
       snprintf(cancel, sizeof(cancel), "{\"cancel\":%lld}\n", (long long)slots[i].req_id);
       buf_puts(daemon_out, cancel);
@@ -154,6 +173,7 @@ static bool stdio_flush_pending_wires(
     char tail[128];
     int tlen = snprintf(tail, sizeof(tail), ",\"thin_daemon_spawned\":true,\"thin_daemon_start_ms\":%.3f}\n", spawn_ms);
     bool tag_this = tag_spawned && !tagged && tlen > 0 && slots[i].pending_wire_len + (size_t)tlen <= MAX_REQUEST_BYTES;
+    size_t frame_start = daemon_out->len;
     stdio_adopt_or_append(daemon_out, slots[i].pending_wire, slots[i].pending_wire_len, slots[i].pending_wire_cap);
     slots[i].pending_wire = NULL;
     slots[i].pending_wire_len = 0;
@@ -165,6 +185,7 @@ static bool stdio_flush_pending_wires(
       buf_puts(daemon_out, "}\n");
     }
     if (daemon_out->oom) return false;
+    stdio_frame_queued(&slots[i], frame_start, daemon_out->len);
   }
   return true;
 }
@@ -178,7 +199,7 @@ static bool stdio_spawn_step(
     Buf *daemon_out,
     Buf *stdout_out) {
   if (!sp->active) return true;
-  int fd = connect_at_browse(sp->browse_fd, cfg->key_hex, sp->deadline);
+  int fd = stdio_connect_step(sp->browse_fd, cfg->key_hex, sp->deadline);
   if (fd >= 0) {
     double spawn_ms = mono_ms() - sp->start_mono;
     if (spawn_ms < 0.0) spawn_ms = 0.0;
@@ -193,7 +214,7 @@ static bool stdio_spawn_step(
     return true;
   }
   if (!sp->we_spawned && !lock_is_held_at(sp->browse_fd, cfg->key_hex)) {
-    fd = connect_at_browse(sp->browse_fd, cfg->key_hex, sp->deadline);
+    fd = stdio_connect_step(sp->browse_fd, cfg->key_hex, sp->deadline);
     if (fd >= 0) {
       stdio_spawn_reset(sp);
       *sock_fd = fd;
@@ -216,13 +237,13 @@ static bool stdio_spawn_step(
     return true;
   }
   if (sp->we_spawned && sp->ready_closed && !sp->ready_got_r && !lock_is_held_at(sp->browse_fd, cfg->key_hex)) {
-    fd = connect_at_browse(sp->browse_fd, cfg->key_hex, sp->deadline);
+    fd = stdio_connect_step(sp->browse_fd, cfg->key_hex, sp->deadline);
     if (fd >= 0) {
       stdio_spawn_reset(sp);
       *sock_fd = fd;
       return stdio_flush_pending_wires(slots, daemon_out, false, 0.0);
     }
-    stdio_spawn_reset(sp);
+    stdio_spawn_abandon(sp);
     stdio_fail_all_slots(slots, in_flight, stdout_out, "daemon_gone", "the browse daemon disconnected");
     return true;
   }
@@ -313,8 +334,22 @@ int run_stdio_coprocess(int sock_fd, const StdioConfig *cfg) {
 
     {
       bool write_stuck = daemon_out_off < daemon_out.len;
-      size_t expired = stdio_expire_slots(slots, &in_flight, &daemon_out, &stdout_out, now_ms());
-      if (expired > 0 && sock_fd >= 0 && in_flight == 0 && write_stuck) {
+      bool cut_off = false;
+      size_t expired = stdio_expire_slots(slots, &in_flight, &daemon_out, &stdout_out, now_ms(), &cut_off);
+      if (cut_off && sock_fd >= 0) {
+        close(sock_fd);
+        sock_fd = -1;
+        if (in_flight > 0) {
+          stdio_fail_all_slots(
+              slots, &in_flight, &stdout_out, "daemon_gone",
+              "a timed-out request was cut off mid-write, so its connection to the browse daemon was closed");
+          exit_code = 1;
+        }
+        daemon_out.len = 0;
+        daemon_out_off = 0;
+        daemon_in.len = 0;
+        daemon_scan_off = 0;
+      } else if (expired > 0 && sock_fd >= 0 && in_flight == 0 && write_stuck) {
         close(sock_fd);
         sock_fd = -1;
         daemon_out.len = 0;
@@ -353,7 +388,7 @@ int run_stdio_coprocess(int sock_fd, const StdioConfig *cfg) {
       if (stdin_in.data) stdin_in.data[rem] = '\0';
     }
     if (sp.active && in_flight == 0 && stdin_eof) {
-      stdio_spawn_reset(&sp);
+      stdio_spawn_abandon(&sp);
     }
     if (sp.active && !stdio_spawn_step(&sp, cfg, &sock_fd, slots, &in_flight, &daemon_out, &stdout_out)) {
       daemon_dead = true;
@@ -483,11 +518,13 @@ int run_stdio_coprocess(int sock_fd, const StdioConfig *cfg) {
       ssize_t w = write(sock_fd, daemon_out.data + daemon_out_off, daemon_out.len - daemon_out_off);
       if (w > 0) {
         daemon_out_off += (size_t)w;
+        stdio_frames_written(slots, daemon_out_off);
         if (daemon_out_off == daemon_out.len) {
           daemon_out.len = 0;
           daemon_out_off = 0;
         } else if (daemon_out_off > 65536 && daemon_out_off * 2 >= daemon_out.len) {
           size_t rem = daemon_out.len - daemon_out_off;
+          stdio_frames_compacted(slots, daemon_out_off);
           memmove(daemon_out.data, daemon_out.data + daemon_out_off, rem);
           daemon_out.len = rem;
           daemon_out_off = 0;
@@ -625,6 +662,15 @@ int run_stdio_coprocess(int sock_fd, const StdioConfig *cfg) {
         stdin_scan_off = 0;
         stdin_oversized = false;
         if (in_flight > 0) stdio_fail_all_slots(slots, &in_flight, &stdout_out, "stdin_error", "standard input failed");
+        if (sock_fd >= 0) {
+          close(sock_fd);
+          sock_fd = -1;
+        }
+        daemon_out.len = 0;
+        daemon_out_off = 0;
+        daemon_in.len = 0;
+        daemon_scan_off = 0;
+        stdio_spawn_abandon(&sp);
         stdin_eof = true;
         exit_code = 1;
       }

@@ -257,13 +257,19 @@ describe("an idle persistent connection does not keep the daemon alive", () => {
     await new Promise<void>((resolve) => client.once("connect", () => resolve()));
     client.write(`${JSON.stringify({ keep_alive: true, req_id: 1, argv: ["get", "title"], options: {} })}\n`);
     expect(await until(() => replied.includes('"req_id":1'), 3_000)).toBe(true);
+    const internals = daemon as unknown as { pending: number; last: number; idleLimit: number; persistentSockets: Set<unknown>; stopped: Promise<void> };
+    expect(await until(() => internals.pending === 0, 10_000)).toBe(true);
+    expect(internals.persistentSockets.size).toBe(1);
+    expect(client.destroyed).toBe(false);
     let stopped = false;
-    void (daemon as unknown as { stopped: Promise<void> }).stopped.then(() => {
+    void internals.stopped.then(() => {
       stopped = true;
     });
-    await Bun.sleep(250);
-    await daemon.idleTick();
-    await Bun.sleep(10);
-    expect(stopped).toBe(true);
+    await daemon.idleTick(internals.last + internals.idleLimit / 2);
+    await Promise.resolve();
+    expect(stopped).toBe(false);
+    await daemon.idleTick(internals.last + internals.idleLimit + 1);
+    expect(await Promise.race([internals.stopped.then(() => true), Bun.sleep(5_000).then(() => false)])).toBe(true);
+    expect(internals.persistentSockets.size).toBe(1);
   });
 });

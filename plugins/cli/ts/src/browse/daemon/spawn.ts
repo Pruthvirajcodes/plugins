@@ -211,7 +211,7 @@ export async function awaitDaemon<T>(dir: number, key: string, spawned: Spawned,
     throw new DaemonDidNotStart("the ardia browse daemon didn't start in 15 s");
   } finally {
     spawned.closeReady?.();
-    if (!connected && !lockHeld(`${key}.lock`, dir)) abandonStart(spawned);
+    if (!connected) abandonStart(spawned);
   }
 }
 

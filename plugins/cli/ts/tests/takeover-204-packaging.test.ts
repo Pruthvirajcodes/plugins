@@ -87,6 +87,26 @@ describe("ardia and ardia-core must come from one build", () => {
   });
 });
 
+describe("plugins/cli/build.sh packs a signed folder that sits in its own output folder", () => {
+  test.skipIf(HOST_PLATFORM === null)("ARDIA_SIGNED_FROM=<out>/cli keeps the signed folder and packs it", () => {
+    const dir = scratch();
+    try {
+      const out = path.join(dir, "out");
+      const signed = fakeFolder(out, BUILD, BUILD);
+      const before = fs.readFileSync(path.join(signed, "bin", "ardia"), "utf8");
+      const packed = run(["sh", path.join(CLI, "build.sh"), out], { ARDIA_PLUGIN_VERSION: VERSION, ARDIA_SIGNED_FROM: signed });
+      expect(packed.status, packed.stderr).toBe(0);
+      for (const name of [`ardia-cli-${VERSION}-${HOST_PLATFORM}.tar.gz`, `cli-plugin-${VERSION}-${HOST_PLATFORM}.tar.gz`]) {
+        expect(fs.existsSync(path.join(out, name))).toBe(true);
+        expect(fs.existsSync(path.join(out, `${name}.sha256`))).toBe(true);
+      }
+      expect(fs.readFileSync(path.join(out, "cli", "bin", "ardia"), "utf8")).toBe(before);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("plugins/cli/build.sh packs a folder signed elsewhere", () => {
   test.skipIf(HOST_PLATFORM === null)("ARDIA_SIGNED_FROM packs both tarballs from the folder and checks it first", () => {
     const dir = scratch();

@@ -38,61 +38,101 @@ function requestLine(index: number): string {
   return `${JSON.stringify({ id: index, argv: ["get", "x".repeat(LINE_BYTES)] })}\n`;
 }
 
-async function acceptedLines(child: ChildProcess): Promise<number> {
+async function acceptedLines(child: ChildProcess, stderr: () => string): Promise<number> {
   const stdin = child.stdin as NodeJS.WritableStream;
   stdin.on("error", () => {});
   let accepted = 0;
   for (let index = 0; index < LINES; index += 1) {
     const flushed = await Promise.race([
-      new Promise<boolean>((resolve) => stdin.write(requestLine(index), () => resolve(true))),
-      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 1500)),
+      new Promise<"written" | Error>((resolve) => stdin.write(requestLine(index), (error) => resolve(error ?? "written"))),
+      new Promise<"held">((resolve) => setTimeout(() => resolve("held"), 1500)),
     ]);
-    if (!flushed) break;
+    if (flushed instanceof Error) throw new Error(`the stdio client stopped taking input (${flushed.message}); exit ${child.exitCode ?? child.signalCode}; stderr: ${stderr()}`);
+    if (flushed === "held") break;
     accepted += 1;
   }
   return accepted;
 }
 
-function watchChild(child: ChildProcess): void {
+function watchChild(child: ChildProcess): () => string {
+  let stderr = "";
   child.stdout?.resume();
-  child.stderr?.resume();
+  child.stderr?.on("data", (chunk: Buffer) => {
+    stderr += chunk.toString("utf8");
+  });
   cleanups.push(() => {
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
   });
+  return () => stderr;
 }
 
-async function silentDaemon(session: string, build: string): Promise<string> {
+const PYTHON = ["/usr/bin/python3", "/usr/local/bin/python3", "/opt/homebrew/bin/python3"].find((candidate) => fs.existsSync(candidate)) ?? null;
+
+const NEVER_READS = [
+  "import os, socket, sys, time",
+  "os.umask(0o077)",
+  "listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)",
+  "listener.bind(sys.argv[1])",
+  "listener.listen(16)",
+  "open(sys.argv[2], 'w').write('ready')",
+  "held = []",
+  "while True:",
+  "    conn, _ = listener.accept()",
+  "    held.append(conn)",
+  "    open(sys.argv[3], 'w').write(str(len(held)))",
+  "",
+].join("\n");
+
+async function silentDaemon(session: string, build: string): Promise<{ dir: string; connections: () => number }> {
   const dir = scratch("ardia-t204-bud-");
   const browse = path.join(dir, "Browse");
   fs.mkdirSync(browse, { mode: 0o700, recursive: true });
   const seed = Buffer.from(`\0token:${dir}\0${session}\0build:${build}`, "utf8");
   const key = crypto.createHash("sha256").update(seed).digest("hex").slice(0, 24);
   const sockPath = path.join(browse, `${key}.sock`);
-  const sockets = new Set<net.Socket>();
-  const server = net.createServer({ pauseOnConnect: true }, (socket) => {
-    sockets.add(socket);
-    socket.on("error", () => {});
-  });
-  await new Promise<void>((resolve) => server.listen(sockPath, resolve));
-  fs.chmodSync(sockPath, 0o600);
+  const readyFile = path.join(dir, "peer.ready");
+  const connectedFile = path.join(dir, "peer.connections");
+  const script = path.join(dir, "never-reads.py");
+  fs.writeFileSync(script, NEVER_READS);
+  const peer = spawn(PYTHON as string, ["-I", script, sockPath, readyFile, connectedFile], { stdio: ["ignore", "ignore", "inherit"] });
   cleanups.push(async () => {
-    for (const socket of sockets) socket.destroy();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (peer.exitCode === null && peer.signalCode === null) {
+      peer.kill("SIGKILL");
+      await new Promise<void>((resolve) => peer.once("exit", () => resolve()));
+    }
   });
-  return dir;
+  const end = Date.now() + 10_000;
+  while (!fs.existsSync(readyFile)) {
+    if (Date.now() > end || peer.exitCode !== null) throw new Error("the peer that never reads didn't start listening");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const connections = () => {
+    try {
+      return Number(fs.readFileSync(connectedFile, "utf8")) || 0;
+    } catch {
+      return 0;
+    }
+  };
+  return { dir, connections };
 }
 
 describe("stdio clients hold their input once the bytes waiting for the daemon reach the budget", () => {
-  test("the Bun stdio client stops reading stdin while its link to a daemon that isn't reading is backed up", async () => {
-    const dir = await silentDaemon("bud", "t204-bud");
+  test.skipIf(PYTHON === null)("the Bun stdio client stops reading stdin while its link to a daemon that isn't reading is backed up", async () => {
+    const { dir, connections } = await silentDaemon("bud", "t204-bud");
+    const env: Record<string, string> = {};
+    for (const [name, value] of Object.entries(process.env)) {
+      if (value === undefined || name.startsWith("ARDIA_") || name.startsWith("AGENT_BROWSER_")) continue;
+      env[name] = value;
+    }
     const child = spawn(CORE, ["browse", "--session", "bud", "stdio"], {
-      env: { ...process.env, ARDIA_DATA_DIR: dir, ARDIA_BROWSE_BUILD: "t204-bud" },
+      env: { ...env, ARDIA_DATA_DIR: dir, ARDIA_BROWSE_BUILD: "t204-bud", ARDIA_TELEMETRY: "off" },
       stdio: ["pipe", "pipe", "pipe"],
     });
-    watchChild(child);
-    const accepted = await acceptedLines(child);
+    const stderr = watchChild(child);
+    const accepted = await acceptedLines(child, stderr);
+    expect([connections() >= 1, child.exitCode, stderr()]).toEqual([true, null, ""]);
     expect(accepted).toBeGreaterThan(2);
-    expect(accepted * LINE_BYTES).toBeLessThan(MAX_PENDING_BYTES + 8 * LINE_BYTES);
+    expect([accepted * LINE_BYTES < MAX_PENDING_BYTES + 8 * LINE_BYTES, `accepted ${accepted} lines over ${connections()} connection(s)`]).toEqual([true, `accepted ${accepted} lines over ${connections()} connection(s)`]);
   });
 
   test("the native stdio client stops reading stdin while its daemon is still starting", async () => {
@@ -109,8 +149,8 @@ describe("stdio clients hold their input once the bytes waiting for the daemon r
       env: { ...process.env, ARDIA_DATA_DIR: data },
       stdio: ["pipe", "pipe", "pipe"],
     });
-    watchChild(child);
-    const accepted = await acceptedLines(child);
+    const stderr = watchChild(child);
+    const accepted = await acceptedLines(child, stderr);
     expect(accepted).toBeGreaterThan(2);
     expect(accepted * LINE_BYTES).toBeLessThan(16 * 1024 * 1024 + 8 * LINE_BYTES);
   });

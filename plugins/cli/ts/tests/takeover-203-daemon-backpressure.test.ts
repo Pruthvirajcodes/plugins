@@ -210,8 +210,11 @@ describe("daemon response byte budgets and backpressure", () => {
     const { connect, held, dropped } = await rig({ connection: 128 * 1024 });
     const client = await connect();
     client.send({ keep_alive: true, req_id: 1, hold: true });
+    const holds: string[] = [];
+    for (let index = 2; index <= 64; index += 1) holds.push(JSON.stringify({ req_id: index, hold: true }));
+    client.socket.write(`${holds.join("\n")}\n`);
+    expect(await until(() => held.length === PRODUCERS_PER_LANE, 5000)).toBe(true);
     const lines: string[] = [];
-    for (let index = 2; index <= 64; index += 1) lines.push(JSON.stringify({ req_id: index, hold: true }));
     for (let index = 65; index < 8065; index += 1) lines.push(JSON.stringify({ req_id: index, argv: ["x"] }));
     client.socket.write(`${lines.join("\n")}\n`);
     expect(await until(dropped, 5000)).toBe(true);

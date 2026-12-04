@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import "./libc-loaded.ts";
 import { parseConfig } from "../src/browse/daemon/config.ts";
 import { Daemon } from "../src/browse/daemon/server.ts";
-import { closeFd } from "../src/browse/paths.ts";
+import { closeFd, lockHeld } from "../src/browse/paths.ts";
 import type { State } from "../src/browse/state/state.ts";
 import { dumps } from "../src/json.ts";
 import { FakeBrowser } from "./m3/core-helpers.ts";
@@ -37,7 +37,7 @@ function keyFor(dir: string, session: string): string {
   return crypto.createHash("sha256").update(Buffer.from(`\0token:${dir}\0${session}\0build:${BUILD}`, "utf8")).digest("hex").slice(0, 24);
 }
 
-async function sessionDaemon(dir: string, session: string, browser: FakeBrowser): Promise<Daemon> {
+function daemonConfig(dir: string, session: string) {
   const key = keyFor(dir, session);
   const cfg = new Map<string, unknown>([
     ["session", session],
@@ -55,7 +55,12 @@ async function sessionDaemon(dir: string, session: string, browser: FakeBrowser)
     ["for_plugin", false],
     ["owner", key],
   ]);
-  const daemon = new Daemon(parseConfig(dumps(cfg as never, "spaced")));
+  return parseConfig(dumps(cfg as never, "spaced"));
+}
+
+async function sessionDaemon(dir: string, session: string, browser: FakeBrowser): Promise<Daemon> {
+  const key = keyFor(dir, session);
+  const daemon = new Daemon(daemonConfig(dir, session));
   daemon.watchdog = { arm: () => 0, disarm: () => 0 };
   const state = (daemon as unknown as { state: State }).state;
   state.browser = browser as unknown as State["browser"];
@@ -66,7 +71,7 @@ async function sessionDaemon(dir: string, session: string, browser: FakeBrowser)
   fs.chmodSync(sockPath, 0o600);
   cleanups.push(async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    if (daemon.lockFd !== null) closeFd(daemon.lockFd);
+    daemon.releaseLock();
     closeFd(daemon.dirFd);
   });
   return daemon;
@@ -125,4 +130,27 @@ describe("a CLI tab two sessions share is handed off, then closed by the last se
       expect(closed).toEqual([TAB]);
     });
   }
+});
+
+describe("a session that releases its lock late never takes away the lock of a session that started after it", () => {
+  test("releasing a lock whose descriptor number was closed and reused leaves the new session's descriptors and lock alone", () => {
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join("/tmp", "ardia-t204-lockfd-")));
+    fs.chmodSync(dir, 0o700);
+    fs.mkdirSync(path.join(dir, "Browse"), { mode: 0o700 });
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const first = new Daemon(daemonConfig(dir, "first"));
+    closeFd(first.dirFd);
+    closeFd(first.lockFd);
+    const second = new Daemon(daemonConfig(dir, "second"));
+    cleanups.push(() => {
+      second.releaseLock();
+      closeFd(second.dirFd);
+    });
+    const owned = [second.dirFd, second.lockFd as number];
+    expect(owned).toContain(first.lockFd as number);
+    first.releaseLock();
+    for (const fd of owned) expect(() => fs.fstatSync(fd)).not.toThrow();
+    expect(lockHeld(`${keyFor(dir, "second")}.lock`, second.dirFd)).toBe(true);
+    expect(first.lockFd).toBeNull();
+  });
 });

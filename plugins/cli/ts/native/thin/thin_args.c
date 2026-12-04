@@ -63,6 +63,11 @@ static bool is_launch_only_or_hint(const char *name) {
   return str_in(name, LIST, sizeof(LIST) / sizeof(LIST[0]));
 }
 
+static bool is_wait_value_flag(const char *token) {
+  static const char *const LIST[] = {"--regex", "--flags", "--text", "-t", "--fn", "-f", "--url", "-u", "--load", "-l", "--state"};
+  return str_in(token, LIST, sizeof(LIST) / sizeof(LIST[0]));
+}
+
 bool split_globals(const char **in_argv, size_t in_len, Found *f, const char **rest, size_t *rest_len) {
   memset(f, 0, sizeof(*f));
   f->b_json = -1; f->b_full = -1; f->b_no_changes = -1; f->b_no_text = -1;
@@ -96,6 +101,11 @@ bool split_globals(const char **in_argv, size_t in_len, Found *f, const char **r
     if (command != NULL && opaque_slot(command, pos, npos)) {
       pos[npos++] = token;
       rest[rlen++] = token;
+      continue;
+    }
+    if (command != NULL && strcmp(command, "wait") == 0 && idx < in_len && is_wait_value_flag(token)) {
+      rest[rlen++] = token;
+      rest[rlen++] = in_argv[idx++];
       continue;
     }
     char name_buf[64];
