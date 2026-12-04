@@ -6,8 +6,8 @@ import path from "node:path";
 import { closeTab } from "../src/browse/commands/tabs.ts";
 import { Ctx } from "../src/browse/commands/ctx.ts";
 import { BrowseError } from "../src/browse/daemon-errors.ts";
-import { browseDir, closeFd, takeLock } from "../src/browse/paths.ts";
-import { Registry } from "../src/browse/state/registry.ts";
+import { browseDir, closeFd, DIR_NAME, readPrivateJson, takeLock, writePrivateJson } from "../src/browse/paths.ts";
+import { Registry, SESSION_TABS } from "../src/browse/state/registry.ts";
 import { State } from "../src/browse/state/state.ts";
 import { FakeBrowser } from "./m3/core-helpers.ts";
 
@@ -312,6 +312,111 @@ describe("a handed-off tab's saved record moves with its ownership", () => {
         closeFd(lockB2);
       }
     } finally {
+      closeFd(fd);
+    }
+  });
+});
+
+describe("hand-offs stay whole across upgrades, stale reads and crashes", () => {
+  const ownerA = "a1".repeat(12);
+  const ownerB = "b2".repeat(12);
+
+  function writtenByOlderBuild(fd: number, instance: string, key: string): void {
+    const name = Registry.fileFor(instance);
+    const data = readPrivateJson(name, fd) as Map<string, unknown>;
+    for (const entry of (data.get("opened") as Map<string, Map<string, unknown>>).values()) if (entry.get("key") === key) entry.delete("owner");
+    for (const [user, entry] of data.get("using") as Map<string, Map<string, unknown>>) if (user.startsWith(key)) entry.delete("owner");
+    writePrivateJson(name, fd, data as never);
+  }
+
+  function shared(fd: number, keyA: string, keyB: string): { regA: Registry; regB: Registry } {
+    const regA = new Registry(fd, keyA, "sess-a", ownerA);
+    const regB = new Registry(fd, keyB, "sess-b", ownerB);
+    regA.noteOpened("inst", "T1");
+    regA.updateSessionTabs(new Map([["app-1", { run: "run-a", target: "T1" }]]), []);
+    regA.noteUsing("inst", "T1");
+    regB.noteUsing("inst", "T1");
+    return { regA, regB };
+  }
+
+  function restartedState(fd: number, key: string, owner: string, session: string): State {
+    const state = new State(
+      { session, key, owner, browseFd: fd, dataDir: null, dataRoot: null, noAutoDialog: false, pinTab: false },
+      async () => ({ ws: "ws://fake", source: "port", explicit: true, active: null, instance: null }),
+    );
+    state.browser = new FakeBrowser() as unknown as State["browser"];
+    state.instance = "inst";
+    return state;
+  }
+
+  test("a tab an older build recorded without an owner still moves its saved record to a newer build on hand-off", () => {
+    const fd = browseDir(scratchDir());
+    const keyA = "c1".repeat(12);
+    const keyB = "d2".repeat(12);
+    const lockA = takeLock(`${keyA}.lock`, fd);
+    const lockB = takeLock(`${keyB}.lock`, fd);
+    try {
+      const { regA, regB } = shared(fd, keyA, keyB);
+      writtenByOlderBuild(fd, "inst", keyA);
+      expect(regA.reserveCloseOrHandoff("inst", "T1").handedTo).toBe("sess-b");
+      expect([...regA.sessionTabs().keys()]).toEqual([]);
+      expect(regB.sessionTabs().get("app-1")?.target).toBe("T1");
+    } finally {
+      closeFd(lockA);
+      closeFd(lockB);
+      closeFd(fd);
+    }
+  });
+
+  test("a restarted session working from a read taken before the hand-off can't take the tab back", () => {
+    const fd = browseDir(scratchDir());
+    const keyA = "e3".repeat(12);
+    const keyA2 = "f4".repeat(12);
+    const keyB = "a5".repeat(12);
+    const lockA = takeLock(`${keyA}.lock`, fd);
+    const lockB = takeLock(`${keyB}.lock`, fd);
+    const lockA2 = takeLock(`${keyA2}.lock`, fd);
+    try {
+      const { regA, regB } = shared(fd, keyA, keyB);
+      const stale = regA.sessionTabs();
+      regA.reserveCloseOrHandoff("inst", "T1");
+      regA.forget();
+      closeFd(lockA);
+      const restarted = restartedState(fd, keyA2, ownerA, "sess-a");
+      restarted.registry.sessionTabs = () => stale;
+      restarted.noteAppTabs(new Map([["T1", "app-1"]]));
+      expect(restarted.opened.has("T1")).toBe(false);
+      expect(regB.adoptOwned("inst")).toEqual(["T1"]);
+      expect(new Registry(fd, keyA2, "sess-a", ownerA).sessionTabs().size).toBe(0);
+      expect(regB.sessionTabs().get("app-1")?.target).toBe("T1");
+    } finally {
+      closeFd(lockA2);
+      closeFd(lockB);
+      closeFd(fd);
+    }
+  });
+
+  test("a crash between saving the record and naming the new owner never strands the old owner's record", () => {
+    const fd = browseDir(scratchDir());
+    const keyA = "b6".repeat(12);
+    const keyB = "c7".repeat(12);
+    const lockA = takeLock(`${keyA}.lock`, fd);
+    const lockB = takeLock(`${keyB}.lock`, fd);
+    try {
+      const { regB } = shared(fd, keyA, keyB);
+      closeFd(lockA);
+      const held = regB as unknown as { sessionTabsHeld: (use: unknown) => unknown };
+      const saveRecords = held.sessionTabsHeld;
+      held.sessionTabsHeld = () => {
+        throw new Error("the process died here");
+      };
+      expect(() => regB.adoptOwned("inst")).toThrow("the process died here");
+      held.sessionTabsHeld = saveRecords;
+      expect(regB.adoptOwned("inst")).toEqual(["T1"]);
+      expect(regB.sessionTabs().get("app-1")?.target).toBe("T1");
+      expect(new Registry(fd, "d8".repeat(12), "sess-a", ownerA).sessionTabs().size).toBe(0);
+    } finally {
+      closeFd(lockB);
       closeFd(fd);
     }
   });

@@ -481,6 +481,7 @@ export class State extends Refs implements temptabs.TempTabState {
       const known = run !== "";
       const owned = this.registry.sessionTabs();
       const put = new Map<string, { run: string; target: string }>();
+      const drop: string[] = [];
       let readopted = false;
       for (const [target, app] of paired) {
         const entry = owned.get(app);
@@ -489,21 +490,25 @@ export class State extends Refs implements temptabs.TempTabState {
           if (ours && known && (entry === undefined || entry.target !== target || entry.run !== run)) put.set(app, { run, target });
           else if (ours && entry?.target === target) this.persisted.add(target);
         } else if (entry !== undefined && (entry.target === target || (known && entry.run !== run))) {
+          if (!this.registry.readoptOwned(this.instance, target, app)) {
+            drop.push(app);
+            continue;
+          }
           this.opened.add(target);
           this.created.add(target);
-          this.registry.noteOpened(this.instance, target);
           if (known) put.set(app, { run, target });
           else this.persisted.add(target);
           readopted = true;
         }
       }
       if (!known) {
+        if (drop.length > 0) this.registry.updateSessionTabs(new Map(), drop);
         if (readopted) flag("tab_readopted_after_restart", true);
         return;
       }
       const stale = owned.size + put.size >= MAX_SESSION_TABS ? Number.POSITIVE_INFINITY : wallSeconds() - TOUCH_AFTER;
       const touch = present === null ? [] : [...owned].filter(([app, entry]) => present.has(app) && !put.has(app) && entry.at < stale).map(([app]) => app);
-      this.registry.updateSessionTabs(put, [], touch);
+      this.registry.updateSessionTabs(put, drop, touch);
       for (const entry of put.values()) this.persisted.add(entry.target);
       if (readopted) flag("tab_readopted_after_restart", true);
     } catch {}
