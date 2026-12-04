@@ -124,7 +124,7 @@ export async function cmdWindow(ctx: Ctx, argv: string[]): Promise<Result> {
 export async function elementBox(page: Page, element: Element): Promise<[number, number, number, number] | null> {
   let quads: unknown;
   try {
-    quads = (await page.send("DOM.getContentQuads", { backendNodeId: element.backendId }))["quads"];
+    quads = (await page.send("DOM.getContentQuads", { backendNodeId: element.backendId }, { session: page.sessionFor(element.frame) }))["quads"];
   } catch (error) {
     if (!(error instanceof CdpError) || !error.cdpMessage.includes("content quads")) throw error;
     return null;
@@ -168,7 +168,7 @@ export async function cmdFrame(ctx: Ctx, argv: string[]): Promise<Result> {
   if (frameId === null) {
     let element: Element;
     [page, element] = await state.locate(target, null, APPEAR_WAIT);
-    const described = await page.send("DOM.describeNode", { backendNodeId: element.backendId });
+    const described = await page.send("DOM.describeNode", { backendNodeId: element.backendId }, { session: page.sessionFor(element.frame) });
     const node = described["node"];
     const found = node !== null && typeof node === "object" ? (node as Record<string, unknown>)["frameId"] : undefined;
     frameId = typeof found === "string" && found ? found : null;

@@ -504,7 +504,11 @@ async function openTab(ctx: Ctx, options: Parsed, args: string[], here: string |
   }
   const profile = (options["profile"] as string | undefined) ?? null;
   const active = scoped ?? state.current;
-  const borrowed = here === null && active && active === state.attached ? state.attached : null;
+  if (here === null && scoped === null && active && !state.opened.has(active)) await state.readoptOpenedTabs();
+  const borrowed =
+    here === null && active && (active === state.attached || (scoped === null && state.targetInfos.has(active) && !state.opened.has(active)))
+      ? active
+      : null;
   const freshTab = profile !== null || (here === null && scoped === null && !(state.current && state.targetInfos.has(state.current) && !borrowed));
   let cameFrom = "about:blank";
   let replacedFrom: [Set<string>, string] | null = null;
@@ -566,9 +570,11 @@ async function openTab(ctx: Ctx, options: Parsed, args: string[], here: string |
       const left = state.tabId(borrowed);
       data["left"] = left;
       flag("open_moved_tab", true);
-      text =
-        `→ Opened in a new background tab [${tab}]; the tab you picked with \`tab active\` [${left}] is unchanged ` +
-        `(\`open --here <url>\` navigates it, \`tab ${left}\` goes back)\n${text}`;
+      const unchanged =
+        borrowed === state.attached
+          ? `the tab you picked with \`tab active\` [${left}] is unchanged (\`open --here <url>\` navigates it, \`tab ${left}\` goes back)`
+          : `your tab [${left}] is unchanged (\`tab ${left}\` goes back)`;
+      text = `→ Opened in a new background tab [${tab}]; ${unchanged}\n${text}`;
     }
     if (!background) {
       text += `\n→ Opened in its own background tab [${tab}]; this Ardia doesn't deliver input there. use: ardia browse tab ${tab} --show (or open <url> --show)`;

@@ -63,6 +63,7 @@ function detachSetup(): { state: State; browser: DetachBrowser } {
   state.instance = "I";
   state.targetInfos = new Map([["T", { targetId: "T", url: START, type: "page" }]]);
   state.current = "T";
+  state.opened.add("T");
   const browser = new DetachBrowser(state);
   state.browser = browser as never;
   return { state, browser };

@@ -873,7 +873,7 @@ async function pageText(state: State, page: Page, frame: string, budget: number,
 async function frameOf(page: Page, element: Element): Promise<string | null> {
   let described: Json;
   try {
-    described = await page.send("DOM.describeNode", { backendNodeId: element.backendId });
+    described = await page.send("DOM.describeNode", { backendNodeId: element.backendId }, { session: page.sessionFor(element.frame) });
   } catch (error) {
     if (error instanceof BrowseError) return null;
     throw error;
