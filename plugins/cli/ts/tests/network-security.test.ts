@@ -116,6 +116,21 @@ describe("network security and response bodies", () => {
     expect(detail.text).toContain(payload);
   });
 
+  test("network request keeps a text body base64 when its bytes aren't valid UTF-8", async () => {
+    const bytes = Buffer.from([0x7b, 0x22, 0x61, 0x22, 0x3a, 0x22, 0xff, 0xfe, 0x22, 0x7d]);
+    const { ctx, state } = rig((method) => (method === "Network.getResponseBody" ? { body: bytes.toString("base64"), base64Encoded: true } : undefined));
+    await cmdNetwork(ctx, ["requests"]);
+    const page = await state.page();
+    emit(state, page, "Network.requestWillBeSent", { requestId: "R9", type: "Fetch", request: { url: "https://api.example/raw", method: "GET", headers: {} }, wallTime: 1 });
+    emit(state, page, "Network.responseReceived", { requestId: "R9", response: { status: 200, statusText: "OK", mimeType: "text/plain", headers: {} } });
+    emit(state, page, "Network.loadingFinished", { requestId: "R9", timestamp: 2, encodedDataLength: bytes.length });
+    const detail = await cmdNetwork(ctx, ["request", "R9"]);
+    const data = detail.data as Record<string, unknown>;
+    expect(data["base64Encoded"]).toBe(true);
+    expect(Buffer.from(String(data["body"]), "base64").equals(bytes)).toBe(true);
+    expect(String(data["body"])).not.toContain("\uFFFD");
+  });
+
   test("enableNetwork resets the 1MB watch buffer when upgrading from networkWatched", async () => {
     const { browser, ctx, state } = rig();
     const page = await state.page();

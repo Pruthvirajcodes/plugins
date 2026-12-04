@@ -213,9 +213,18 @@ async function responseBodyWithError(page: Page, requestId: string, limit: numbe
   const raw = body["body"] ? String(body["body"]) : "";
   const encoded = Boolean(body["base64Encoded"]);
   if (encoded && decodeText) {
-    return [limitCodePoints(Buffer.from(raw, "base64").toString("utf8"), limit), false, null];
+    const decoded = strictUtf8(Buffer.from(raw, "base64"));
+    if (decoded !== null) return [limitCodePoints(decoded, limit), false, null];
   }
   return [limitCodePoints(raw, limit), encoded, null];
+}
+
+function strictUtf8(bytes: Uint8Array): string | null {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return null;
+  }
 }
 
 async function waitForFinished(entry: Json, timeout = BODY_FINISH_WAIT): Promise<void> {
