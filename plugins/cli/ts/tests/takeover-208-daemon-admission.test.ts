@@ -5,8 +5,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import "./libc-loaded.ts";
 import { DAEMON_PRODUCERS_PER_LANE, Daemon, ResponseBudget, type ResponseLimits, type Timers } from "../src/browse/daemon/server.ts";
 import { parseConfig } from "../src/browse/daemon/config.ts";
-import { MAX_RESPONSE } from "../src/browse/daemon/render.ts";
-import { dumps } from "../src/json.ts";
+import { encodeAnswer, MAX_RESPONSE, replyBytes } from "../src/browse/daemon/render.ts";
+import { dumps, Float, type Value } from "../src/json.ts";
 
 const cleanups: (() => void | Promise<void>)[] = [];
 
@@ -287,6 +287,86 @@ describe("a reply admitted under its reservation is never evicted for another wr
     expect(reserving.dead).toBe(false);
     expect(budget.total).toBe(90);
     expect(budget.total + budget.reserved).toBeLessThanOrEqual(limits.daemon);
+  });
+});
+
+describe("a connection holding an admitted reply is never shed for unadmitted bytes", () => {
+  const limits: ResponseLimits = { connection: 1000, daemon: 100, highWater: 10_000, lowWater: 5_000, progressTimeout: 3600 };
+
+  test("another connection's unadmitted write that needs room drops itself, not the connection with an admitted reply and unadmitted bytes", async () => {
+    const budget = new ResponseBudget(
+      () => limits,
+      () => NO_TIMERS,
+    );
+    const signal = new AbortController().signal;
+    const mixed = budget.open(stuckSocket());
+    const release = await budget.reserve(mixed, 30, signal);
+    void mixed.write(Buffer.alloc(30), { bytes: 30, release }).catch(() => {});
+    void mixed.write(Buffer.alloc(50)).catch(() => {});
+    const other = budget.open(stuckSocket());
+    const refused = await other.write(Buffer.alloc(25)).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(refused).not.toBeNull();
+    expect(mixed.dead).toBe(false);
+    expect(mixed.admittedQueued).toBe(30);
+    expect(other.dead).toBe(true);
+    expect(budget.total).toBe(80);
+  });
+
+  test("a connection's own unadmitted write that doesn't fit is refused and its admitted reply stays queued", async () => {
+    const budget = new ResponseBudget(
+      () => limits,
+      () => NO_TIMERS,
+    );
+    const signal = new AbortController().signal;
+    const holder = budget.open(stuckSocket());
+    const release = await budget.reserve(holder, 60, signal);
+    void holder.write(Buffer.alloc(60), { bytes: 60, release }).catch(() => {});
+    const refused = await holder.write(Buffer.alloc(50)).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(refused).not.toBeNull();
+    expect(holder.dead).toBe(false);
+    expect(holder.admittedQueued).toBe(60);
+    expect(budget.total).toBe(60);
+  });
+
+  test("the reply estimate is never below the encoded reply, a zero-length body included", () => {
+    const longText = "x".repeat(70_000);
+    const replies: { code: number; out: string; err: string; fields: [string, Value][]; body: Uint8Array | null }[] = [
+      { code: 0, out: "", err: "", fields: [], body: new Uint8Array(0) },
+      { code: 0, out: "", err: "", fields: [["req_id", 7n], ["daemon", "ts/0.0.0"]], body: new Uint8Array(0) },
+      { code: 1, out: "", err: "✗ nope\n", fields: [["code", "outcome_unknown"], ["req_id", 123456789n], ["daemon", "ts/0.0.0.dev0"]], body: new Uint8Array(0) },
+      { code: 0, out: "ok\n", err: "", fields: [], body: new Uint8Array(1) },
+      { code: 0, out: "ok\n", err: "", fields: [], body: new Uint8Array(2) },
+      { code: 0, out: "", err: "", fields: [], body: new Uint8Array(3) },
+      { code: 0, out: '"\\\n\r\t\b\f\u0001\u001f', err: "\u0000", fields: [], body: null },
+      { code: 0, out: "\ud800 lone high, \udc00 lone low, \ud83d\ude00 pair", err: "", fields: [], body: null },
+      { code: 0, out: "héllo — ✓ 中文", err: "", fields: [["active_tab", new Map<string, Value>([["id", "T1"], ["title", "Tab \"one\""]])]], body: null },
+      {
+        code: 0,
+        out: longText,
+        err: "",
+        fields: [
+          ["metrics", new Map<string, Value>([["output_chars", 70_000n], ["settle_ms", new Float(1234.5678)], ["did_you_mean", true]])],
+          ["display", [new Map<string, Value>([["kind", "image"], ["path", "/tmp/a b.png"]]), "two"]],
+          ["busy_elsewhere", true],
+          ["req_id", 1n],
+          ["daemon", "ts/1.2.3"],
+        ],
+        body: new Uint8Array(4097),
+      },
+    ];
+    for (const reply of replies) {
+      const fields: [string, Value][] = [...reply.fields];
+      if (reply.body) fields.unshift(["body", Buffer.from(reply.body).toString("base64")], ["body_bytes", BigInt(reply.body.length)]);
+      const encoded = encodeAnswer(reply.code, reply.out, reply.err, fields);
+      const estimate = replyBytes(reply.code, reply.out, reply.err, reply.fields, reply.body ? reply.body.length : null);
+      expect([reply.out.slice(0, 40), reply.body?.length ?? null, estimate >= encoded.length]).toEqual([reply.out.slice(0, 40), reply.body?.length ?? null, true]);
+    }
   });
 });
 

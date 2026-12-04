@@ -164,6 +164,7 @@ bool stdio_handle_input_line(
     bool is_cancel = false;
     bool bad_cancel = false;
     bool bad_id = false;
+    bool id_too_long = false;
     Buf cancel_id;
     buf_init(&cancel_id);
     if (p.pos < p.len && p.s[p.pos] != '}') {
@@ -217,6 +218,10 @@ bool stdio_handle_input_line(
                 stdio_queue_err(stdout_out, NULL, 1, "usage_error", "invalid JSON line on stdin");
                 goto cleanup;
               }
+            } else if (stdio_id_too_long(&caller_id)) {
+              id_too_long = true;
+              has_id = false;
+              caller_id.len = 0;
             } else {
               has_id = true;
             }
@@ -232,7 +237,7 @@ bool stdio_handle_input_line(
             if (!jp_skip(&p, 0)) {
               buf_free(&key);
               buf_free(&cancel_id);
-              stdio_queue_err(stdout_out, has_id ? caller_id.data : NULL, 1, "usage_error", "invalid JSON line on stdin");
+              stdio_queue_err(stdout_out, NULL, 1, "usage_error", "invalid JSON line on stdin");
               goto cleanup;
             }
           } else {
@@ -252,7 +257,7 @@ bool stdio_handle_input_line(
               if (!jp_skip(&p, 0)) {
                 buf_free(&key);
                 buf_free(&cancel_id);
-                stdio_queue_err(stdout_out, has_id ? caller_id.data : NULL, 1, "usage_error", "invalid JSON line on stdin");
+                stdio_queue_err(stdout_out, NULL, 1, "usage_error", "invalid JSON line on stdin");
                 goto cleanup;
               }
             } else {
@@ -273,7 +278,7 @@ bool stdio_handle_input_line(
               if (!jp_skip(&p, 0)) {
                 buf_free(&key);
                 buf_free(&cancel_id);
-                stdio_queue_err(stdout_out, has_id ? caller_id.data : NULL, 1, "usage_error", "invalid JSON line on stdin");
+                stdio_queue_err(stdout_out, NULL, 1, "usage_error", "invalid JSON line on stdin");
                 goto cleanup;
               }
             } else {
@@ -296,20 +301,20 @@ bool stdio_handle_input_line(
           } else if (!jp_skip(&p, 0)) {
             buf_free(&key);
             buf_free(&cancel_id);
-            stdio_queue_err(stdout_out, has_id ? caller_id.data : NULL, 1, "usage_error", "invalid JSON line on stdin");
+            stdio_queue_err(stdout_out, NULL, 1, "usage_error", "invalid JSON line on stdin");
             goto cleanup;
           }
         } else if (!jp_skip(&p, 0)) {
           buf_free(&key);
           buf_free(&cancel_id);
-          stdio_queue_err(stdout_out, has_id ? caller_id.data : NULL, 1, "usage_error", "invalid JSON line on stdin");
+          stdio_queue_err(stdout_out, NULL, 1, "usage_error", "invalid JSON line on stdin");
           goto cleanup;
         }
         buf_free(&key);
         jp_ws(&p);
         if (p.pos >= p.len) {
           buf_free(&cancel_id);
-          stdio_queue_err(stdout_out, has_id ? caller_id.data : NULL, 1, "usage_error", "invalid JSON line on stdin");
+          stdio_queue_err(stdout_out, NULL, 1, "usage_error", "invalid JSON line on stdin");
           goto cleanup;
         }
         if (p.s[p.pos] == '}') {
@@ -318,7 +323,7 @@ bool stdio_handle_input_line(
         }
         if (p.s[p.pos] != ',') {
           buf_free(&cancel_id);
-          stdio_queue_err(stdout_out, has_id ? caller_id.data : NULL, 1, "usage_error", "invalid JSON line on stdin");
+          stdio_queue_err(stdout_out, NULL, 1, "usage_error", "invalid JSON line on stdin");
           goto cleanup;
         }
         p.pos++;
@@ -333,7 +338,7 @@ bool stdio_handle_input_line(
     jp_ws(&p);
     if (p.pos != p.len) {
       buf_free(&cancel_id);
-      stdio_queue_err(stdout_out, has_id ? caller_id.data : NULL, 1, "usage_error", "invalid JSON line on stdin");
+      stdio_queue_err(stdout_out, NULL, 1, "usage_error", "invalid JSON line on stdin");
       goto cleanup;
     }
     if (is_cancel) {
@@ -364,6 +369,13 @@ bool stdio_handle_input_line(
               slots[i].caller_id_json = NULL;
               slots[i].active = false;
               (*in_flight)--;
+            } else if (slots[i].frame_queued && slots[i].frame_started) {
+              if (!slots[i].cut_requested) {
+                buf_puts(stdout_out, "{\"id\":");
+                buf_puts(stdout_out, slots[i].caller_id_json);
+                buf_puts(stdout_out, ",\"ok\":false,\"exit\":130,\"out\":\"\",\"err\":\"cancelled\\n\",\"code\":\"interrupted\"}\n");
+                slots[i].cut_requested = true;
+              }
             } else if (*sock_fd >= 0 && !slots[i].cancel_sent) {
               slots[i].cancel_sent = true;
               char cbuf[64];
@@ -378,7 +390,7 @@ bool stdio_handle_input_line(
       goto cleanup;
     }
     buf_free(&cancel_id);
-    if (has_id && stdio_id_too_long(&caller_id)) {
+    if (id_too_long || (has_id && stdio_id_too_long(&caller_id))) {
       stdio_queue_err(stdout_out, NULL, 1, "usage_error", STDIO_ID_TOO_LONG);
       goto cleanup;
     }
@@ -516,6 +528,7 @@ bool stdio_handle_input_line(
     slots[free_idx].pending_wire_len = wire.len;
     slots[free_idx].pending_wire_cap = wire.cap;
     slots[free_idx].frame_queued = false;
+    slots[free_idx].cut_requested = false;
     slots[free_idx].frame_started = false;
     slots[free_idx].cancel_sent = false;
     wire.data = NULL;
@@ -693,7 +706,7 @@ int stdio_handle_daemon_line(
 
   size_t match = STDIO_MAX_INFLIGHT;
   for (size_t i = 0; i < STDIO_MAX_INFLIGHT; i++) {
-    if (slots[i].active && slots[i].req_id == req_id) {
+    if (slots[i].active && !slots[i].cut_requested && slots[i].req_id == req_id) {
       match = i;
       break;
     }

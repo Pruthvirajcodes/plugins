@@ -725,8 +725,7 @@ export class Daemon {
     }
     if (reqId !== null) fields.push(["req_id", BigInt(reqId)]);
     fields.push(["daemon", `ts/${cliVersion()}`]);
-    const bodyLength = body ? body.length : 0;
-    const estimate = replyBytes(code, out, err, fields, bodyLength);
+    const estimate = replyBytes(code, out, err, fields, body ? body.length : null);
     if (estimate > MAX_RESPONSE) return encodeAnswer(code, out, err, fields, MAX_RESPONSE, argv0, asJson, estimate);
     if (admit !== undefined) await admit(estimate);
     if (body) fields.unshift(["body", Buffer.from(body).toString("base64")], ["body_bytes", BigInt(body.length)]);
@@ -1572,14 +1571,18 @@ export class ResponseBudget {
     };
   }
 
-  enforce(): void {
+  makeRoom(writer: Outbound, bytes: number): boolean {
     const limit = this.limits().daemon;
-    while (this.total + this.reserved > limit) {
+    while (this.total + this.reserved + bytes > limit) {
       let largest: Outbound | null = null;
-      for (const outbound of this.outbounds) if (largest === null || outbound.queued - outbound.admittedQueued > largest.queued - largest.admittedQueued) largest = outbound;
-      if (largest === null || largest.queued - largest.admittedQueued <= 0) return;
+      for (const outbound of this.outbounds) {
+        if (outbound === writer || outbound.holdsAdmitted() || outbound.queued <= 0) continue;
+        if (largest === null || outbound.queued > largest.queued) largest = outbound;
+      }
+      if (largest === null) return false;
       largest.drop();
     }
+    return true;
   }
 }
 
@@ -1603,11 +1606,19 @@ export class Outbound {
     socket.once("error", () => this.drop());
   }
 
+  holdsAdmitted(): boolean {
+    return this.admittedQueued > 0 || this.reserved > 0;
+  }
+
   write(data: Buffer, admitted?: Admitted): Promise<void> {
     if (this.dead || this.socket.destroyed) return Promise.reject(new Gone());
     const limits = this.budget.limits();
     const covered = admitted !== undefined && admitted.bytes >= data.length;
     admitted?.release();
+    if (!covered && (this.queued + this.reserved + data.length > limits.connection || !this.budget.makeRoom(this, data.length))) {
+      if (!this.holdsAdmitted()) this.drop();
+      return Promise.reject(new Gone());
+    }
     this.queued += data.length;
     if (covered) this.admittedQueued += data.length;
     this.budget.total += data.length;
@@ -1618,8 +1629,6 @@ export class Outbound {
       this.drop();
       return written;
     }
-    if (!covered) this.budget.enforce();
-    if (this.dead) return written;
     if (!this.pressured && this.queued > limits.highWater) {
       this.pressured = true;
       this.onPressure(true);

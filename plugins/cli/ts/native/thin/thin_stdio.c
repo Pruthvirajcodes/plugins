@@ -1,6 +1,7 @@
 #include "thin_internal.h"
 
 static void stdio_spawn_reset(StdioSpawn *sp) {
+  release_daemon_group(sp->group, false);
   if (sp->ready_r >= 0) close(sp->ready_r);
   if (sp->browse_fd >= 0) close(sp->browse_fd);
   sp->active = false;
@@ -15,7 +16,10 @@ static void stdio_spawn_reset(StdioSpawn *sp) {
 }
 
 static void stdio_spawn_abandon(StdioSpawn *sp) {
-  if (sp->active && sp->we_spawned && !sp->ready_got_r && sp->group > 0) (void)kill(-sp->group, SIGKILL);
+  if (sp->active && sp->we_spawned && !sp->ready_got_r && sp->group > 0) {
+    release_daemon_group(sp->group, true);
+    sp->group = -1;
+  }
   stdio_spawn_reset(sp);
 }
 
@@ -67,7 +71,8 @@ static void stdio_fail_all_slots(
     const char *msg) {
   for (size_t i = 0; i < STDIO_MAX_INFLIGHT; i++) {
     if (slots[i].active) {
-      if (slots[i].mutating && slots[i].pending_wire == NULL && slots[i].frame_started) {
+      if (slots[i].cut_requested) {
+      } else if (slots[i].mutating && slots[i].pending_wire == NULL && slots[i].frame_started) {
         char unknown[512];
         snprintf(unknown, sizeof(unknown), "%s; the outcome of `%s` is unknown, so it wasn't retried", msg, slots[i].command);
         stdio_queue_err(stdout_out, slots[i].caller_id_json, 1, "outcome_unknown", unknown);
@@ -103,9 +108,17 @@ static size_t stdio_expire_slots(
     Buf *daemon_out,
     Buf *stdout_out,
     int64_t now,
-    bool *cut_off) {
+    bool *cut_off,
+    bool *cut_by_cancel) {
   size_t expired = 0;
   for (size_t i = 0; i < STDIO_MAX_INFLIGHT; i++) {
+    if (slots[i].active && slots[i].cut_requested) {
+      *cut_off = true;
+      *cut_by_cancel = true;
+      stdio_release_slot(&slots[i], in_flight);
+      expired++;
+      continue;
+    }
     if (!slots[i].active || slots[i].deadline_at <= 0 || now < slots[i].deadline_at) continue;
     char secs[32];
     format_g_seconds(slots[i].span_ms, secs);
@@ -127,7 +140,8 @@ static size_t stdio_expire_slots(
     }
     if (slots[i].frame_queued) {
       *cut_off = true;
-    } else {
+    } else if (!slots[i].cancel_sent) {
+      slots[i].cancel_sent = true;
       char cancel[64];
       snprintf(cancel, sizeof(cancel), "{\"cancel\":%lld}\n", (long long)slots[i].req_id);
       buf_puts(daemon_out, cancel);
@@ -141,6 +155,7 @@ static size_t stdio_expire_slots(
 static int64_t stdio_next_deadline(const StdioSlot slots[STDIO_MAX_INFLIGHT]) {
   int64_t next = 0;
   for (size_t i = 0; i < STDIO_MAX_INFLIGHT; i++) {
+    if (slots[i].active && slots[i].cut_requested) return 1;
     if (!slots[i].active || slots[i].deadline_at <= 0) continue;
     if (next == 0 || slots[i].deadline_at < next) next = slots[i].deadline_at;
   }
@@ -287,6 +302,7 @@ int run_stdio_coprocess(int sock_fd, const StdioConfig *cfg) {
   bool stdout_broken = false;
   bool stdout_pressured = false;
   bool session_closing = false;
+  int64_t drain_close_at = 0;
   int exit_code = 0;
 
   Buf stdin_in;
@@ -335,27 +351,38 @@ int run_stdio_coprocess(int sock_fd, const StdioConfig *cfg) {
     {
       bool write_stuck = daemon_out_off < daemon_out.len;
       bool cut_off = false;
-      size_t expired = stdio_expire_slots(slots, &in_flight, &daemon_out, &stdout_out, now_ms(), &cut_off);
+      bool cut_by_cancel = false;
+      size_t expired = stdio_expire_slots(slots, &in_flight, &daemon_out, &stdout_out, now_ms(), &cut_off, &cut_by_cancel);
       if (cut_off && sock_fd >= 0) {
         close(sock_fd);
         sock_fd = -1;
         if (in_flight > 0) {
           stdio_fail_all_slots(
               slots, &in_flight, &stdout_out, "daemon_gone",
-              "a timed-out request was cut off mid-write, so its connection to the browse daemon was closed");
+              cut_by_cancel ? "a cancelled request was cut off mid-write, so its connection to the browse daemon was closed"
+                            : "a timed-out request was cut off mid-write, so its connection to the browse daemon was closed");
           exit_code = 1;
         }
         daemon_out.len = 0;
         daemon_out_off = 0;
         daemon_in.len = 0;
         daemon_scan_off = 0;
-      } else if (expired > 0 && sock_fd >= 0 && in_flight == 0 && write_stuck) {
-        close(sock_fd);
-        sock_fd = -1;
-        daemon_out.len = 0;
-        daemon_out_off = 0;
-        daemon_in.len = 0;
-        daemon_scan_off = 0;
+        drain_close_at = 0;
+      } else if (expired > 0 && sock_fd >= 0 && in_flight == 0 && write_stuck && drain_close_at == 0) {
+        drain_close_at = now_ms() + STDIO_CANCEL_DRAIN_MS;
+      }
+      if (drain_close_at > 0) {
+        if (sock_fd < 0 || in_flight > 0 || daemon_out_off == daemon_out.len) {
+          drain_close_at = 0;
+        } else if (now_ms() >= drain_close_at) {
+          close(sock_fd);
+          sock_fd = -1;
+          daemon_out.len = 0;
+          daemon_out_off = 0;
+          daemon_in.len = 0;
+          daemon_scan_off = 0;
+          drain_close_at = 0;
+        }
       }
     }
 
@@ -387,7 +414,7 @@ int run_stdio_coprocess(int sock_fd, const StdioConfig *cfg) {
       stdin_scan_off = 0;
       if (stdin_in.data) stdin_in.data[rem] = '\0';
     }
-    if (sp.active && in_flight == 0 && stdin_eof) {
+    if (sp.active && in_flight == 0) {
       stdio_spawn_abandon(&sp);
     }
     if (sp.active && !stdio_spawn_step(&sp, cfg, &sock_fd, slots, &in_flight, &daemon_out, &stdout_out)) {
@@ -456,6 +483,11 @@ int run_stdio_coprocess(int sock_fd, const StdioConfig *cfg) {
       if (left <= 0) poll_timeout = 0;
       else poll_timeout = left < 5 ? (int)left : 5;
     }
+    if (drain_close_at > 0) {
+      int64_t left = drain_close_at - now_ms();
+      int until = left <= 0 ? 0 : (left > 2000000000 ? 2000000000 : (int)left);
+      if (poll_timeout < 0 || until < poll_timeout) poll_timeout = until;
+    }
     {
       int64_t next_deadline = stdio_next_deadline(slots);
       if (next_deadline > 0) {
@@ -514,6 +546,10 @@ int run_stdio_coprocess(int sock_fd, const StdioConfig *cfg) {
       }
     }
 
+    if (sock_idx >= 0 && (pfds[sock_idx].revents & POLLOUT) && daemon_out_off < daemon_out.len && stdio_next_deadline(slots) > 0 &&
+        stdio_next_deadline(slots) <= now_ms()) {
+      continue;
+    }
     if (sock_idx >= 0 && (pfds[sock_idx].revents & POLLOUT) && daemon_out_off < daemon_out.len) {
       ssize_t w = write(sock_fd, daemon_out.data + daemon_out_off, daemon_out.len - daemon_out_off);
       if (w > 0) {

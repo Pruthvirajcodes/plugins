@@ -252,22 +252,24 @@ int launch_daemon_process(
   close(stdin_p[0]);
   close(ready_p[1]);
   close(log_fd);
-  int first_st = 0;
-  bool first_reaped = false;
+  siginfo_t first_info;
+  bool first_exited = false;
   for (;;) {
-    pid_t wp = waitpid(first, &first_st, WNOHANG);
-    if (wp == first) {
-      first_reaped = true;
+    memset(&first_info, 0, sizeof(first_info));
+    int wr = waitid(P_PID, (id_t)first, &first_info, WEXITED | WNOHANG | WNOWAIT);
+    if (wr == 0 && first_info.si_pid == first) {
+      first_exited = true;
       break;
     }
-    if (wp < 0) {
+    if (wr < 0) {
       if (errno == EINTR) continue;
       break;
     }
     int64_t left = deadline - now_ms();
     if (left <= 0 || g_interrupted) {
+      (void)kill(-first, SIGKILL);
       (void)kill(first, SIGKILL);
-      while (waitpid(first, &first_st, 0) < 0 && errno == EINTR) {}
+      release_daemon_group(first, false);
       if (left <= 0 && timed_out_out) *timed_out_out = true;
       close(stdin_p[1]);
       close(ready_p[0]);
@@ -276,7 +278,8 @@ int launch_daemon_process(
     }
     poll(NULL, 0, left > 5 ? 5 : (int)left);
   }
-  if (!first_reaped || !WIFEXITED(first_st) || WEXITSTATUS(first_st) != 0) {
+  if (!first_exited || first_info.si_code != CLD_EXITED || first_info.si_status != 0) {
+    release_daemon_group(first, first_exited);
     close(stdin_p[1]);
     close(ready_p[0]);
     buf_free(&cfg);
@@ -288,7 +291,7 @@ int launch_daemon_process(
   buf_free(&cfg);
   if (write_timed_out || g_interrupted) {
     close(ready_p[0]);
-    (void)kill(-first, SIGKILL);
+    release_daemon_group(first, true);
     if (write_timed_out && timed_out_out) *timed_out_out = true;
     return -1;
   }
@@ -296,6 +299,12 @@ int launch_daemon_process(
   int rfl = fcntl(ready_p[0], F_GETFL);
   if (rfl >= 0) (void)fcntl(ready_p[0], F_SETFL, rfl | O_NONBLOCK);
   return ready_p[0];
+}
+
+void release_daemon_group(pid_t group, bool kill_group) {
+  if (group <= 0) return;
+  if (kill_group) (void)kill(-group, SIGKILL);
+  while (waitpid(group, NULL, 0) < 0 && errno == EINTR) {}
 }
 
 int spawn_and_connect_daemon(
@@ -394,9 +403,7 @@ int spawn_and_connect_daemon(
     if (fd >= 0 || timed_out || g_interrupted || !retry_outer) break;
   }
   close(browse_fd);
-  if (fd < 0 && group > 0 && !ready_got_r && (timed_out || g_interrupted)) {
-    (void)kill(-group, SIGKILL);
-  }
+  release_daemon_group(group, fd < 0 && !ready_got_r && (timed_out || g_interrupted));
   if (fd >= 0) {
     if (did_spawn) *did_spawn = we_spawned && ready_got_r;
     if (status_out) *status_out = SPAWN_OK;

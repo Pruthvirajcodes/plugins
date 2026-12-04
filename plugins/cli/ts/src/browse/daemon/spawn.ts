@@ -158,10 +158,28 @@ export function abandonStart(spawned: Spawned): void {
   }
 }
 
-export async function awaitDaemon<T>(dir: number, key: string, spawned: Spawned, connect: () => Promise<T | null>, timeoutMs = START_TIMEOUT_MS): Promise<T> {
+export class StartAborted extends DaemonDidNotStart {}
+
+function abortedWait(signal: AbortSignal | null): { promise: Promise<void>; dispose: () => void } {
+  if (signal === null) return { promise: new Promise<void>(() => {}), dispose: () => {} };
+  let onAbort: () => void = () => {};
+  const promise = new Promise<void>((resolve) => {
+    onAbort = () => resolve();
+    if (signal.aborted) resolve();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  });
+  return { promise, dispose: () => signal.removeEventListener("abort", onAbort) };
+}
+
+export async function awaitDaemon<T>(dir: number, key: string, spawned: Spawned, connect: () => Promise<T | null>, timeoutMs = START_TIMEOUT_MS, signal: AbortSignal | null = null): Promise<T> {
   const started = performance.now();
   let connected = false;
+  const aborted = abortedWait(signal);
+  const checkAborted = () => {
+    if (signal?.aborted) throw new StartAborted("the ardia browse daemon start was cancelled");
+  };
   try {
+    checkAborted();
     const left = () => timeoutMs - (performance.now() - started);
     let writeTimer: ReturnType<typeof setTimeout> | undefined;
     const delivered = await Promise.race([
@@ -169,16 +187,23 @@ export async function awaitDaemon<T>(dir: number, key: string, spawned: Spawned,
       new Promise<boolean>((resolve) => {
         writeTimer = setTimeout(() => resolve(false), Math.max(0, left()));
       }),
+      aborted.promise.then(() => false),
     ]);
     if (writeTimer !== undefined) clearTimeout(writeTimer);
+    checkAborted();
     if (!delivered) throw new DaemonDidNotStart("the ardia browse daemon didn't start in 15 s");
     let readyFired = false;
     const readyWait = spawned.ready?.then(() => {
       readyFired = true;
     });
     while (left() > 0) {
+      checkAborted();
       const link = await connect();
       if (link !== null) {
+        if (signal?.aborted) {
+          (link as { destroy?: () => void } | null)?.destroy?.();
+          checkAborted();
+        }
         connected = true;
         return link;
       }
@@ -202,14 +227,24 @@ export async function awaitDaemon<T>(dir: number, key: string, spawned: Spawned,
           new Promise<void>((resolve) => {
             timer = setTimeout(resolve, delay);
           }),
+          aborted.promise,
         ]);
         if (timer !== undefined) clearTimeout(timer);
       } else {
-        await new Promise((resolve) => setTimeout(resolve, delay));
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, delay);
+          }),
+          aborted.promise,
+        ]);
+        if (timer !== undefined) clearTimeout(timer);
       }
     }
+    checkAborted();
     throw new DaemonDidNotStart("the ardia browse daemon didn't start in 15 s");
   } finally {
+    aborted.dispose();
     spawned.closeReady?.();
     if (!connected) abandonStart(spawned);
   }

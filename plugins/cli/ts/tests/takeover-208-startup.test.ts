@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import "./libc-loaded.ts";
 import { awaitDaemon, DaemonDidNotStart, spawnDaemon } from "../src/browse/daemon/spawn.ts";
-import { browseDir, closeFd } from "../src/browse/paths.ts";
+import { browseDir, closeFd, lockHeld } from "../src/browse/paths.ts";
 import { config, keyOf, scratch } from "./m3/daemon-helpers.ts";
 
 setDefaultTimeout(30_000);
@@ -72,19 +72,14 @@ describe("a daemon start that stalls keeps its starter's ownership until it succ
     const dir = browseDir(found.data);
     cleanups.push(() => closeFd(dir));
     const spawned = spawnDaemon(dir, key, config(found.data, "locked-stall"), { kind: "ts", program });
-    let lockedBeforeTimeout = false;
-    const failure = await awaitDaemon(
-      dir,
-      key,
-      spawned,
-      async () => {
-        if (pidIn(pidFile) > 0) lockedBeforeTimeout = true;
-        return null;
-      },
-      1_500,
-    ).catch((error: unknown) => error);
+    const locked = await until(() => pidIn(pidFile) > 0, 15_000);
+    if (!locked) {
+      if (spawned.child.pid !== undefined && alive(spawned.child.pid)) process.kill(spawned.child.pid, "SIGKILL");
+      throw new Error("the stalled daemon fixture never reported holding the session lock");
+    }
+    expect(lockHeld(`${key}.lock`, dir)).toBe(true);
+    const failure = await awaitDaemon(dir, key, spawned, async () => null, 1_500).catch((error: unknown) => error);
     expect(failure).toBeInstanceOf(DaemonDidNotStart);
-    expect(lockedBeforeTimeout).toBe(true);
     const pid = pidIn(pidFile);
     expect(pid).toBeGreaterThan(0);
     expect(await until(() => !alive(pid), 3_000)).toBe(true);

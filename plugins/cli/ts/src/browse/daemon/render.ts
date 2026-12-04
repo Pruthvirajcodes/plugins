@@ -361,10 +361,10 @@ export function jsonValueBytes(value: Value): number {
   return total;
 }
 
-export function replyBytes(code: number, out: string, err: string, fields: readonly [string, Value][], bodyLength = 0): number {
+export function replyBytes(code: number, out: string, err: string, fields: readonly [string, Value][], bodyLength: number | null = null): number {
   let total = 32 + String(code).length + jsonStringBytes(out) + jsonStringBytes(err);
   for (const [key, value] of fields) total += jsonStringBytes(key) + jsonValueBytes(value) + 4;
-  if (bodyLength > 0) total += Math.ceil(bodyLength / 3) * 4 + String(bodyLength).length + 32;
+  if (bodyLength !== null) total += Math.ceil(bodyLength / 3) * 4 + String(bodyLength).length + 32;
   return total;
 }
 

@@ -88,16 +88,17 @@ async function openIfLive(root: string, key: string): Promise<Link | null> {
   }
 }
 
-type Start = { root: string; key: string; config: JsonObject; python: string | null; call: Call };
+type Start = { root: string; key: string; config: JsonObject; python: string | null; call: Call; signal?: AbortSignal | null };
 
 async function ensureSession(start: Start): Promise<Link> {
   const live = await openIfLive(start.root, start.key);
   if (live !== null) return live;
+  if (start.signal?.aborted) throw unreachable("the ardia browse daemon start was cancelled");
   const choice: DaemonChoice = { kind: "ts", program: process.execPath };
   const dir = openBrowseDir(start.root);
   try {
     const started = performance.now();
-    const link = await awaitDaemon(dir.fd, start.key, spawnDaemon(dir.fd, start.key, start.config, choice), () => openIfLive(start.root, start.key));
+    const link = await awaitDaemon(dir.fd, start.key, spawnDaemon(dir.fd, start.key, start.config, choice), () => openIfLive(start.root, start.key), undefined, start.signal ?? null);
     start.call.metrics.set("daemon_spawned", true);
     start.call.metrics.set("daemon_start_ms", new Float(performance.now() - started));
     return link;
@@ -421,7 +422,7 @@ export async function roundTrip(found: Found, rest: string[], secrets: Secrets, 
 }
 
 export type PersistentSession = {
-  connect: () => Promise<Link>;
+  connect: (signal?: AbortSignal | null) => Promise<Link>;
   options: Record<string, unknown>;
   session: () => string;
   isAuto: () => boolean;
@@ -479,9 +480,9 @@ export async function openPersistentSession(found: Found, secrets: Secrets, call
     return resolving;
   };
   return {
-    connect: async () => {
+    connect: async (signal?: AbortSignal | null) => {
       const target = await resolveTarget();
-      return ensureSession({ root, key: target.key, config: target.config, python, call });
+      return ensureSession({ root, key: target.key, config: target.config, python, call, signal: signal ?? null });
     },
     options: plainOptions,
     session: () => resolved?.session ?? initialSession,

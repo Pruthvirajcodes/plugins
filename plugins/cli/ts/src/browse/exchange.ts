@@ -27,6 +27,8 @@ const connectSocket = bunConnect as unknown as (options: { fd: number; allowHalf
 
 export type FrameState = "never-started" | "partial" | "fully-sent";
 
+const SENT = new Uint8Array(0);
+
 export class OutgoingFrame {
   state: FrameState = "never-started";
 
@@ -129,6 +131,7 @@ export class Link {
         return;
       }
       head.state = "fully-sent";
+      head.bytes = SENT;
       this.writeQueue.shift();
       head.flushed?.();
     }

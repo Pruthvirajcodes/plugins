@@ -35,6 +35,7 @@ type Slot = { reqId: number; callerId: CallerId; key: string; isClose: boolean; 
 
 const FALLBACK_DEADLINE_S = 600;
 export const FLUSH_TIMEOUT_MS = 30_000;
+export const CANCEL_DRAIN_MS = 1_000;
 
 export function stdioDeadline(argv: readonly string[], options: Record<string, unknown>): number {
   const forced = Number(process.env["ARDIA_TEST_STDIO_DEADLINE_MS"] ?? "");
@@ -461,6 +462,7 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
 
   let link: Link | null = null;
   let linkPromise: Promise<Link> | null = null;
+  let startup: AbortController | null = null;
   const activeLinks = new Set<Link>();
 
   const inFlight = new Map<number, Slot>();
@@ -569,7 +571,7 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
   };
 
   const retirers = new Map<Link, () => void>();
-  const cutLinks = new Map<Link, () => void>();
+  const cutLinks = new Map<Link, (why: string) => void>();
 
   const hasInFlightOn = (target: Link): boolean => {
     for (const slot of inFlight.values()) {
@@ -578,7 +580,17 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
     return false;
   };
 
-  const finish = async (code: number) => {
+  const drainCancels = async () => {
+    const until = performance.now() + CANCEL_DRAIN_MS;
+    for (;;) {
+      let queued = false;
+      for (const item of activeLinks) if (item.queuedBytes > 0 && item.socket !== undefined) queued = true;
+      if (!queued || performance.now() >= until) return;
+      await Bun.sleep(10);
+    }
+  };
+
+  const finish = async (code: number, flushCancels = false) => {
     if (finishing) {
       if (code === 130) {
         exitCode = 130;
@@ -597,6 +609,7 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
       if (slot.timer !== null) clearTimeout(slot.timer);
       slot.timer = null;
     }
+    if (flushCancels && exitCode !== 130 && inFlight.size === 0) await drainCancels();
     for (const item of activeLinks) item.destroy();
     activeLinks.clear();
     link = null;
@@ -608,7 +621,7 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
   };
 
   const maybeDrainComplete = () => {
-    if (stdinEnded && preparing === 0 && inFlight.size === 0) void finish(exitCode);
+    if (stdinEnded && preparing === 0 && inFlight.size === 0) void finish(exitCode, true);
   };
 
   const attachLink = (opened: Link) => {
@@ -616,7 +629,12 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
     activeLinks.add(opened);
     const daemonReader = new ChunkLineReader(MAX_RESPONSE);
     let retired = false;
+    let drainTimer: ReturnType<typeof setTimeout> | null = null;
     const disposeLink = () => {
+      if (drainTimer !== null) {
+        clearTimeout(drainTimer);
+        drainTimer = null;
+      }
       opened.onChunk = undefined;
       opened.onEnd = undefined;
       opened.destroy();
@@ -636,22 +654,34 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
         link = null;
         linkPromise = null;
       }
-      if (!hasInFlightOn(opened)) disposeLink();
+      if (!hasInFlightOn(opened)) disposeAfterDrain();
+    };
+    const disposeAfterDrain = () => {
+      if (opened.queuedBytes === 0) {
+        disposeLink();
+        return;
+      }
+      if (drainTimer !== null) return;
+      drainTimer = setTimeout(disposeLink, CANCEL_DRAIN_MS);
+      drainTimer.unref?.();
     };
     retirers.set(opened, retireLink);
-    cutLinks.set(opened, () => {
+    cutLinks.set(opened, (why: string) => {
       retired = true;
       if (link === opened) {
         link = null;
         linkPromise = null;
       }
-      const hadInFlight = failLinkInFlight(opened, "daemon_gone", "a timed-out request was cut off mid-write, so its connection to the browse daemon was closed") > 0;
+      const hadInFlight = failLinkInFlight(opened, "daemon_gone", why) > 0;
       disposeLink();
       if (hadInFlight) exitCode = 1;
       checkInputBudget();
     });
     if (writer.isPressured) opened.pause();
-    opened.onDrained = checkInputBudget;
+    opened.onDrained = () => {
+      checkInputBudget();
+      if (drainTimer !== null && opened.queuedBytes === 0) disposeLink();
+    };
     opened.onChunk = (chunk: Uint8Array) => {
       if (finishing) return;
       const { lines, overflowed } = daemonReader.push(Buffer.from(chunk));
@@ -707,7 +737,7 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
         if ((slot.isClose && exitVal === 0) || reply["code"] === "session_closing") {
           retireLink();
         } else if (retired && !hasInFlightOn(opened)) {
-          disposeLink();
+          disposeAfterDrain();
         }
         maybeDrainComplete();
       }
@@ -734,11 +764,22 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
     };
   };
 
+  const abandonUnwantedStartup = (): void => {
+    if (link !== null || linkPromise === null || startup === null) return;
+    for (const prep of preparingByKey.values()) if (!prep.cancelled) return;
+    startup.abort();
+  };
+
   const ensureConnected = async (): Promise<Link> => {
     if (link !== null) return link;
     if (linkPromise === null) {
+      const controller = new AbortController();
+      startup = controller;
       linkPromise = sessionInfo
-        .connect()
+        .connect(controller.signal)
+        .finally(() => {
+          if (startup === controller) startup = null;
+        })
         .then((opened) => {
           if (finishing) {
             opened.destroy();
@@ -777,6 +818,14 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
       if (slot.frame !== null && slot.frame.withdraw()) {
         releaseSlot(slot);
         writer.writeLine({ id: slot.callerId, ok: false, exit: 130, out: "", err: "cancelled\n", code: "interrupted" });
+        checkInputBudget();
+        maybeDrainComplete();
+        return;
+      }
+      if (slot.frame !== null && slot.frame.state === "partial") {
+        releaseSlot(slot);
+        writer.writeLine({ id: slot.callerId, ok: false, exit: 130, out: "", err: "cancelled\n", code: "interrupted" });
+        cutLinks.get(slot.link)?.("a cancelled request was cut off mid-write, so its connection to the browse daemon was closed");
         checkInputBudget();
         maybeDrainComplete();
         return;
@@ -900,6 +949,7 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
         if (prepState.cancelled) return;
         prepState.cancelled = true;
         triggerCancel();
+        abandonUnwantedStartup();
       },
     };
     preparingByKey.set(key, prepState);
@@ -986,7 +1036,7 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
         }
         writer.writeLine(stalledSlotResult(slot.callerId, slot.command, seconds));
         if (frame.state === "partial") {
-          cutLinks.get(sentOn)?.();
+          cutLinks.get(sentOn)?.("a timed-out request was cut off mid-write, so its connection to the browse daemon was closed");
           maybeDrainComplete();
           return;
         }

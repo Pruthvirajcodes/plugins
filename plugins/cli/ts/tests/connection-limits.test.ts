@@ -101,11 +101,10 @@ test("the events queue is capped by bytes as well as entries, oldest dropped fir
     const count = Math.ceil(EVENT_QUEUE_BYTES / (900 * 1024)) + 4;
     for (let index = 0; index < count; index += 1) peer.write(`{"event": "tab.opened", "n": ${index}, "data": {"x": "${filler}"}}\n`);
     peer.write(`{"event": "tab.closed", "data": {}}\n`);
-    let last = "";
-    for (let waited = 0; !last.includes("tab.closed") && waited < 200; waited += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 25));
-      last = (connection as unknown as { events: { raw: string }[] }).events.at(-1)?.raw ?? "";
-    }
+    const lastEvent = () => (connection as unknown as { events: { raw: string }[] }).events.at(-1)?.raw ?? "";
+    const deadline = performance.now() + EVENT_QUEUE_TEST_MS - 5_000;
+    while (!lastEvent().includes("tab.closed") && performance.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.ok(lastEvent().includes("tab.closed"), "tab.closed never reached the events queue");
     const dropped = connection.takeDropped();
     assert.ok(dropped > 0, "nothing was dropped");
     const first = await connection.nextEvent();
