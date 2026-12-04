@@ -162,14 +162,18 @@ describe("automatic sessions", () => {
     expect(launcherOf(rows([[2, 1, "zsh"]]), 2)).toBeNull();
   });
 
-  test("ids key stably on worktree and salt regardless of wrapper or parent process", () => {
-    const first = autoSessionId("/w/one");
+  test("ids differ by launcher, launcher start time, worktree and salt, and are stable", () => {
+    const agentA: ProcessRow = { pid: 400, ppid: 1, started: "x", name: "agent" };
+    const agentB: ProcessRow = { pid: 401, ppid: 1, started: "x", name: "agent" };
+    const first = autoSessionId("/w/one", "", agentA);
     expect(first).toMatch(/^a-[0-9a-f]{10}$/u);
-    expect(autoSessionId("/w/one")).toBe(first);
-    expect(autoSessionId("/w/one", "")).toBe(first);
-    expect(autoSessionId("/w/two")).not.toBe(first);
-    expect(autoSessionId("/w/one", "agent-a")).not.toBe(first);
-    expect(autoSessionId("/w/one", "agent-a")).not.toBe(autoSessionId("/w/one", "agent-b"));
+    expect(autoSessionId("/w/one", "", agentA)).toBe(first);
+    expect(autoSessionId("/w/one", "", agentB)).not.toBe(first);
+    expect(autoSessionId("/w/two", "", agentA)).not.toBe(first);
+    expect(autoSessionId("/w/one", "", { ...agentA, started: "y" })).not.toBe(first);
+    expect(autoSessionId("/w/one", "agent-a", agentA)).not.toBe(first);
+    expect(autoSessionId("/w/one")).not.toBe(first);
+    expect(autoSessionId("/w/one")).toBe(autoSessionId("/w/one", ""));
   });
 
   test("ps output parses", () => {

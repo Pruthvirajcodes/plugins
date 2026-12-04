@@ -179,14 +179,15 @@ export function agentSalt(env: NodeJS.ProcessEnv = process.env): string {
   return (env["ARDIA_AGENT_ID"] ?? "").trim().slice(0, 200);
 }
 
-export function autoSessionId(worktree: string, salt = ""): string {
-  const seed = `${worktree}${salt ? `\0${salt}` : ""}`;
+export function autoSessionId(worktree: string, salt = "", launcher: ProcessRow | null = null): string {
+  const caller = launcher === null ? "" : `${launcher.pid}\0${launcher.started}\0${baseName(launcher.name)}\0`;
+  const seed = `${caller}${worktree}${salt ? `\0${salt}` : ""}`;
   const digest = createHash("sha256").update(seed, "utf8").digest("hex").slice(0, 10);
   return `${AUTO_PREFIX}-${digest}`;
 }
 
-export function deriveAutoSession(cwd: string, _rows?: ReadonlyMap<number, ProcessRow>, _parent?: number, salt = agentSalt()): string {
-  return autoSessionId(worktreeRoot(cwd), salt);
+export function deriveAutoSession(cwd: string, rows: ReadonlyMap<number, ProcessRow> = processRows(), parent = process.ppid, salt = agentSalt()): string {
+  return autoSessionId(worktreeRoot(cwd), salt, launcherOf(rows, parent));
 }
 
 export type AutoRegistry = { sessions: Record<string, number>; evicted: Record<string, number>; reserved?: Record<string, number> };
