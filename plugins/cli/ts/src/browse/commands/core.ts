@@ -460,9 +460,12 @@ export const OPEN_HERE_SETUP = "open --here doesn't add init scripts or devtools
 export const OPEN_HERE_SCOPED = "open --here only runs outside a tab handle, on the tab you picked with `tab active`: drop --here to load the URL in the handle's own tab";
 export const OPEN_HERE_OFFSCREEN = "open --here --show would take the tab you picked out of its off-screen viewport; drop --show";
 
+export const PROFILE_NEEDS_NAME = "--profile needs the name of an Ardia profile";
+
 export async function cmdOpen(ctx: Ctx, argv: string[]): Promise<Result> {
   const [options, args] = parse(argv, OPEN_FLAGS);
   const scoped = targetScope.getStore() ?? null;
+  if (options["profile"] === "") throw new Usage(PROFILE_NEEDS_NAME);
   if (options["profile"] && options["here"]) throw new Usage("open --here navigates the tab you picked with `tab active`, so it can't take --profile");
   if (scoped !== null && options["profile"]) throw new Usage("open --profile opens a new tab in that profile and can't run on an existing tab handle");
   if (scoped !== null && options["here"]) throw new Usage(OPEN_HERE_SCOPED);

@@ -8,7 +8,7 @@ import { appTabMap } from "../state/apptabs.ts";
 import { type Element, type Page } from "../state/page.ts";
 import { type TabRow } from "../state/state.ts";
 import * as temptabs from "../state/temptabs.ts";
-import { newTab, offscreenNote, pageTitle, showTab, wantsShow } from "./core.ts";
+import { newTab, offscreenNote, pageTitle, PROFILE_NEEDS_NAME, showTab, wantsShow } from "./core.ts";
 import { type Ctx } from "./ctx.ts";
 import { register } from "./index.ts";
 import { need, parse } from "./parse.ts";
@@ -77,10 +77,11 @@ export async function closeTab(ctx: Ctx, which: string | undefined, options: { d
 export async function cmdTab(ctx: Ctx, argv: string[]): Promise<Result> {
   const [options, args] = parse(argv, { "--label": "value", "--show": "bool", "--background": "bool", "--profile": "value" });
   const state = ctx.state;
-  await state.connect();
   const action = args[0] ?? "list";
   const profile = (options["profile"] as string | undefined) ?? null;
+  if (profile === "") throw new Usage(PROFILE_NEEDS_NAME);
   if (profile !== null && action !== "new") throw new Usage("tab --profile only applies to `tab new`");
+  await state.connect();
   if (action === "list") {
     await state.refreshTargets();
     const tabs = state.describeTabs(await appTabMap(state));

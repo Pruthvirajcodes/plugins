@@ -5,6 +5,8 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { splitGlobals } from "../src/browse/args.ts";
+import { commandHelp } from "../src/browse/help.ts";
+import { OVERVIEW } from "../src/browse/help-text.ts";
 import { dispatch } from "../src/browse/commands/all.ts";
 import { Ctx } from "../src/browse/commands/ctx.ts";
 import { Cancelled, withSignal } from "../src/browse/cdp/cancel.ts";
@@ -286,3 +288,24 @@ async function startSlowOpen(opened: Promise<void>, calls: { method: string; par
   servers.push(server);
   return dir;
 }
+
+describe("--profile needs a name and is documented", () => {
+  test("open and tab new refuse an empty --profile before reaching the browser", async () => {
+    const browser = new FakeBrowser();
+    const state = new State(
+      { session: "s1", key: "k1", owner: "k1", browseFd: null, dataDir: null, dataRoot: null, noAutoDialog: false, pinTab: false },
+      async () => ({ ws: "ws://fake", source: "ARDIA_PORT=9222", explicit: true, active: null, instance: "inst" }),
+    );
+    state.browser = browser as unknown as State["browser"];
+    for (const [name, argv] of [["open", ["https://a.test/", "--profile", ""]], ["open", ["--profile=", "--here", "https://a.test/"]], ["tab", ["new", "--profile", ""]]] as const) {
+      await expect(dispatch(new Ctx(state, { no_changes: true }, "/", {}, null, name), name, [...argv])).rejects.toThrow("--profile needs the name of an Ardia profile");
+    }
+    expect(browser.sent).toEqual([]);
+  });
+
+  test("open and tab help name --profile, and it isn't listed as an unsupported launch option", () => {
+    expect(commandHelp("open")).toContain("[--profile name]");
+    expect(commandHelp("tab")).toContain("new [--label name] [--profile name] [url]");
+    expect(OVERVIEW).not.toMatch(/launch options \([^)]*--profile/u);
+  });
+});

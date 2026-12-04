@@ -45,7 +45,7 @@ entry. Generated from that help and the command table by `bun src/skill-gen.ts -
 - **mouse**: `ardia browse mouse click <x> <y> [left|right|middle] [--count 1..3] | dblclick <x> <y> [button] | move <x> <y> | down [button] | up [button] | wheel <dy> [dx] [--humanize]`
 - **network**: `ardia browse network requests [--reload] [--filter p] [--type t] [--method m] [--status 2xx] [--clear] | request <id>` · `--reload starts recording and reloads the page, so its own loads are listed (--type xhr,fetch: its data calls)` · `| har start [--content text|all|none] | har stop [path] | route <url> [--abort|--body json] | unroute [url]`
 - **notes**: `ardia browse notes [get|set|append|list|rm] [site] [text|-]  (also `ardia notes`)`
-- **open** (also goto, navigate, visit): `ardia browse open [url] [--read] [--enable react-devtools] [--init-script <path>] [--capture-console] [--label name] [--here]`
+- **open** (also goto, navigate, visit): `ardia browse open [url] [--read] [--enable react-devtools] [--init-script <path>] [--capture-console] [--label name] [--here] [--profile name]`
 - **pdf**: `ardia browse pdf <path> [--landscape]`
 - **perf**: `ardia browse perf trace [--duration 5s] [--reload] [--out <file.json>]` · `ardia browse perf insight [--reload] [--duration 3s] [--crux]` · `ardia browse perf insight --trace <file.json>`
 - **plugin**: `ardia browse plugin add <npm-name[@version] | owner/repo[#ref]> [--name n] [--capability c]... | list | show <name>` · `| remove <name> | run <name> <type> [--payload json]`
@@ -72,7 +72,7 @@ entry. Generated from that help and the command table by `bun src/skill-gen.ts -
 - **storage**: `ardia browse storage local|session [get [key] | set <key> <value> | remove <key> | clear]`
 - **stream**: `ardia browse stream enable [--port n] [--input] | disable | status`
 - **styles**: `ardia browse styles <sel> [--property color,margin-top] [--all]`
-- **tab**: `ardia browse tab [list] | new [--label name] [url] | <t1|tab-…|label|targetId> | active | close [tab] [--show]`
+- **tab**: `ardia browse tab [list] | new [--label name] [--profile name] [url] | <t1|tab-…|label|targetId> | active | close [tab] [--show]`
 - **text**: `ardia browse text [selector]`
 - **tool**: `ardia browse tool <name> ['{json args}' | -] --yes [--timeout 60s]`
 - **tools**: `ardia browse tools`
