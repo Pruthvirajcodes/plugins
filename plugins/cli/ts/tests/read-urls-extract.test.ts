@@ -25,7 +25,7 @@ describe("read-urls HTML extraction preserves fenced code blocks and links", () 
       <table><tr><td><a href="guide/start">Start</td><td><a href="/next">Next</a></td></tr></table>
     </body></html>`;
     const { content } = extractHtml(html, true, false, "https://docs.example/ref/index.html");
-    expect(content).toContain("Read [the API docs](https://docs.example/docs/api) and [spec](https://other.example/x(1%29).");
+    expect(content).toContain("Read [the API docs](https://docs.example/docs/api) and [spec](https://other.example/x%281%29).");
     expect(content).toContain("Skip top, js, data, and https://docs.example/same.");
     expect(content).toContain("[Start](https://docs.example/ref/guide/start) | [Next](https://docs.example/next)");
   });
@@ -71,6 +71,22 @@ describe("read-urls HTML extraction preserves fenced code blocks and links", () 
   test("a code-block link to a dropped scheme keeps the code and no link", () => {
     const { content } = extractHtml(`<a href="javascript:run()"><pre>run()</pre></a>`, true, false, "https://docs.example/");
     expect(content).toBe("```\nrun()\n```");
+  });
+
+  test("brackets in a link label are escaped so the Markdown link still parses", () => {
+    const { content } = extractHtml(`<p><a href="/docs">Use ] here [or there</a></p>`, true, false, "https://docs.example/");
+    expect(content).toBe("[Use \\] here \\[or there](https://docs.example/docs)");
+  });
+
+  test("a code-block link whose first line has an unmatched bracket and whose URL has parentheses stays one link", () => {
+    const { content } = extractHtml(`<a href="https://a.test/f(1)"><pre>arr[0]] = 1</pre></a>`, true, false, "https://docs.example/");
+    expect(content).toBe("[arr\\[0\\]\\] = 1](https://a.test/f%281%29)\n```\narr[0]] = 1\n```");
+  });
+
+  test("a link wrapping a nested table keeps the inner rows inside the outer cell", () => {
+    const html = `<table><tr><td><a href="/a">Outer<table><tr><td>in1</td><td>in2</td></tr></table></a></td><td>Second</td></tr></table>`;
+    const { content } = extractHtml(html, true, false, "https://docs.example/");
+    expect(content).toBe("[Outer in1 in2](https://docs.example/a) | Second");
   });
 
   test("keeps code inside pre untouched by link formatting", () => {

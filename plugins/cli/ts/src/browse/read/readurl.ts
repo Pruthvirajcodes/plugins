@@ -76,9 +76,17 @@ function resolveHref(raw: string | null, baseUrl: string): string | null {
   try {
     parsed = baseUrl ? new URL(trimmed, baseUrl) : new URL(trimmed);
   } catch {}
-  if (parsed !== null) return LINK_SCHEMES.has(parsed.protocol) ? parsed.href.replaceAll(")", "%29") : null;
+  if (parsed !== null) return LINK_SCHEMES.has(parsed.protocol) ? linkDestination(parsed.href) : null;
   if (/^[a-z][a-z0-9+.-]*:/iu.test(trimmed.replace(/[\u0000-\u0020]/gu, ""))) return null;
-  return trimmed.replace(/\s+/gu, "%20").replaceAll(")", "%29");
+  return linkDestination(trimmed.replace(/\s+/gu, "%20"));
+}
+
+function linkDestination(href: string): string {
+  return href.replaceAll("(", "%28").replaceAll(")", "%29");
+}
+
+function linkLabel(label: string): string {
+  return label.replace(/[\\[\]]/gu, "\\$&");
 }
 
 export class TextExtractor {
@@ -131,7 +139,7 @@ export class TextExtractor {
     if (!label) return;
     const lead = raw.startsWith(" ") ? " " : "";
     const trail = raw.endsWith(" ") ? " " : "";
-    if (href && label !== href) this.appendInline(`${lead}[${label}](${href})${trail}`);
+    if (href && label !== href) this.appendInline(`${lead}[${linkLabel(label)}](${href})${trail}`);
     else this.appendInline(`${lead}${label}${trail}`);
   }
 
@@ -145,7 +153,7 @@ export class TextExtractor {
     this.preDepth = 0;
     if (!code) return;
     const label = pyStrip(collapseSpaces(code.split("\n").find((line) => pyStrip(line) !== "") ?? ""));
-    if (href !== null && label) this.lines.push(label === href ? href : `[${label}](${href})`);
+    if (href !== null && label) this.lines.push(label === href ? href : `[${linkLabel(label)}](${href})`);
     const fence = codeFence(code);
     this.lines.push(`${fence}${lang}`, code, fence);
   }
@@ -216,6 +224,7 @@ export class TextExtractor {
       if (this.cellBuf !== null && this.nestedTable === 0 && (tag === "tr" || tag === "td" || tag === "th")) {
         this.finishLink();
       } else {
+        if (this.cellBuf !== null && tag === "table") this.nestedTable += 1;
         if (tag === "tr" || tag === "td" || tag === "th" || BLOCK.has(tag) || HEADING.test(tag) || tag === "li") this.linkBuf.push(" ");
         return;
       }
@@ -281,6 +290,7 @@ export class TextExtractor {
       if (this.cellBuf !== null && this.nestedTable === 0 && (tag === "tr" || tag === "td" || tag === "th" || tag === "table")) {
         this.finishLink();
       } else {
+        if (this.cellBuf !== null && this.nestedTable > 0 && tag === "table") this.nestedTable -= 1;
         if (tag === "tr" || tag === "td" || tag === "th" || BLOCK.has(tag) || HEADING.test(tag) || tag === "li") this.linkBuf.push(" ");
         return;
       }
