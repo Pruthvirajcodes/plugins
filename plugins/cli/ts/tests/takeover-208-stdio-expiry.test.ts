@@ -138,6 +138,7 @@ async function stdio(exe: string, dir: string, session: string, build: string, l
       await Bun.sleep(line);
     } else proc.stdin.write(`${line}\n`);
   }
+  await proc.stdin.flush();
   await proc.stdin.end();
   const [code, stdout] = await Promise.all([proc.exited, new Response(proc.stdout).text()]);
   const results = new Map<string, Record<string, unknown>>();
@@ -271,6 +272,7 @@ describe("a native stdio client whose stdin fails abandons every request it hasn
     const probed = readProbe(child.stdout);
     await probed.ready(20_000);
     child.stdin.write("go\n");
+    await child.stdin.flush();
     await child.stdin.end();
     const report = await probed.report();
     await child.exited;
@@ -296,6 +298,7 @@ describe("a native stdio client whose stdin fails abandons every request it hasn
     mock.resume();
     await until(() => /"click"[^\n]*\n/u.test(mock.raw()), 15_000, "the daemon to receive the whole click request");
     child.stdin.write("go\n");
+    await child.stdin.flush();
     await child.stdin.end();
     const report = await probed.report();
     await child.exited;

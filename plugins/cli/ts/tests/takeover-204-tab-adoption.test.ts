@@ -90,7 +90,7 @@ function descriptorIs(fd: number): string {
 async function stdioClose(exe: string, dir: string, session: string): Promise<Record<string, unknown>> {
   const proc = Bun.spawn([exe, "browse", "--session", session, "stdio"], {
     env: { ...process.env, ARDIA_DATA_DIR: dir, ARDIA_BROWSE_BUILD: BUILD, ARDIA_TELEMETRY: "off" },
-    stdin: "pipe",
+    stdin: Buffer.from(`${JSON.stringify({ id: "c", argv: ["close"] })}\n`, "utf8"),
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -99,8 +99,6 @@ async function stdioClose(exe: string, dir: string, session: string): Promise<Re
       proc.kill("SIGKILL");
     } catch {}
   });
-  proc.stdin.write(`${JSON.stringify({ id: "c", argv: ["close"] })}\n`);
-  await proc.stdin.end();
   const [code, stdout] = await Promise.all([proc.exited, new Response(proc.stdout).text()]);
   expect(code).toBe(0);
   return JSON.parse(stdout.trim().split("\n").at(-1) as string) as Record<string, unknown>;

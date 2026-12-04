@@ -93,21 +93,23 @@ function stdioLines(input: string): { code: number | null; lines: Record<string,
   return { code: done.status, lines, stderr: done.stderr };
 }
 
-describe("native stdio caps a string id at exactly 256 decoded UTF-8 bytes", () => {
+describe("native stdio caps a string id at exactly 256 decoded UTF-8 bytes, counting escapes as what they decode to", () => {
   const cases: [string, string, boolean][] = [
     ["256 ASCII bytes", "a".repeat(256), true],
     ["257 ASCII bytes", "a".repeat(257), false],
     ["128 escaped two-byte characters", "\\u00e9".repeat(128), true],
     ["128 escaped two-byte characters and one more byte", `${"\\u00e9".repeat(128)}a`, false],
-    ["64 four-byte characters written as surrogate pairs", "\\ud83d\\ude80".repeat(64), true],
+    ["85 escaped three-byte characters and one byte", `${"\\u20ac".repeat(85)}a`, true],
+    ["85 escaped three-byte characters and two bytes", `${"\\u20ac".repeat(85)}ab`, false],
+    ["64 escaped surrogate pairs", "\\ud83d\\ude80".repeat(64), true],
+    ["64 escaped surrogate pairs and one more byte", `${"\\ud83d\\ude80".repeat(64)}a`, false],
   ];
   for (const [label, raw, fits] of cases) {
-    test.skipIf(!BUILT)(`${label} ${fits ? "is echoed back" : "is refused with id null"}`, () => {
+    test.skipIf(!BUILT)(`${label} ${fits ? "is echoed back" : "is refused with id null"}, as a request id and as a cancel`, () => {
+      expect(/^[\x20-\x7e]+$/.test(raw)).toBe(true);
       const decoded = JSON.parse(`"${raw}"`) as string;
       expect(Buffer.byteLength(decoded, "utf8")).toBe(fits ? 256 : 257);
-      const request = { id: decoded, argv: [] as string[] };
-      const cancel = { cancel: decoded };
-      const result = stdioLines(`${JSON.stringify(request)}\n${JSON.stringify(cancel)}\n`);
+      const result = stdioLines(`{"id":"${raw}","argv":[]}\n{"cancel":"${raw}"}\n`);
       expect(result.code, result.stderr).toBe(0);
       if (fits) {
         expect(result.lines.length, result.stderr).toBe(1);
@@ -117,6 +119,25 @@ describe("native stdio caps a string id at exactly 256 decoded UTF-8 bytes", () 
         expect(result.lines.length, result.stderr).toBe(2);
         for (const line of result.lines) expect(line).toMatchObject({ id: null, ok: false, code: "usage_error", error: ID_TOO_LONG });
       }
+    });
+  }
+
+  const invalid: [string, string, string, string][] = [
+    ["an unpaired high surrogate", "\\ud83d", "id must be a string or safe integer", "cancel requires a string or integer id"],
+    ["an unpaired low surrogate", "\\ude80", "id must be a string or safe integer", "cancel requires a string or integer id"],
+    ["a high surrogate followed by a letter", "\\ud83dx", "id must be a string or safe integer", "cancel requires a string or integer id"],
+    ["an unpaired surrogate past the cap", `${"a".repeat(300)}\\ud83d`, "id must be a string or safe integer", "cancel requires a string or integer id"],
+    ["an escape JSON doesn't have", "\\x41", "invalid JSON line on stdin", "invalid JSON line on stdin"],
+    ["a short \\u escape", "\\u12", "invalid JSON line on stdin", "invalid JSON line on stdin"],
+  ];
+  for (const [label, raw, idError, cancelError] of invalid) {
+    test.skipIf(!BUILT)(`${label} is refused with id null, never echoed, as a request id and as a cancel`, () => {
+      const result = stdioLines(`{"id":"${raw}","argv":[]}\n{"cancel":"${raw}"}\n`);
+      expect(result.code, result.stderr).toBe(0);
+      expect(result.lines, result.stderr).toEqual([
+        { id: null, ok: false, exit: 1, code: "usage_error", error: idError },
+        { id: null, ok: false, exit: 1, code: "usage_error", error: cancelError },
+      ]);
     });
   }
 });

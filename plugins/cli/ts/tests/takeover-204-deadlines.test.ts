@@ -94,7 +94,7 @@ async function mockDaemon(session: string, build: string, onRequest: (req: Recor
 async function stdio(exe: string, dir: string, session: string, build: string, lines: string[], env: Record<string, string> = {}): Promise<{ code: number; results: Map<string, Record<string, unknown>> }> {
   const proc = Bun.spawn([exe, "browse", "--session", session, "stdio"], {
     env: { ...process.env, ARDIA_DATA_DIR: dir, ARDIA_BROWSE_BUILD: build, ...env },
-    stdin: "pipe",
+    stdin: Buffer.from(lines.map((line) => `${line}\n`).join(""), "utf8"),
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -103,8 +103,6 @@ async function stdio(exe: string, dir: string, session: string, build: string, l
       proc.kill("SIGKILL");
     } catch {}
   });
-  for (const line of lines) proc.stdin.write(`${line}\n`);
-  await proc.stdin.end();
   const [code, stdout] = await Promise.all([proc.exited, new Response(proc.stdout).text()]);
   const results = new Map<string, Record<string, unknown>>();
   for (const raw of stdout.split("\n")) {

@@ -119,6 +119,7 @@ describe("a daemon start that stalls keeps its starter's ownership until it succ
     expect(pid).not.toBe(proc.pid);
     expect(alive(pid)).toBe(true);
     proc.stdin.write(JSON.stringify({ cancel: "a" }));
+    await proc.stdin.flush();
     await proc.stdin.end();
     const exited = await Promise.race([proc.exited.then(() => true), Bun.sleep(10_000).then(() => false)]);
     if (!exited) proc.kill("SIGKILL");

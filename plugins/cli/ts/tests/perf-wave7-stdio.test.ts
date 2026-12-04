@@ -19,6 +19,7 @@ const CORE = path.join(TS_DIR, "dist", "ardia-core");
 const tempDirs: string[] = [];
 
 afterEach(() => {
+  MOCKS.length = 0;
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop() as string;
     fs.rmSync(dir, { recursive: true, force: true });
@@ -27,7 +28,9 @@ afterEach(() => {
 
 type MockStats = { connections: number; receivedBytes: number; receivedLines: number; sent: number };
 
-type Ran = { code: number; signal: string | null; stdout: string; stderr: string; report: (mock?: MockStats) => string };
+type Ran = { code: number; signal: string | null; stdout: string; stderr: string; report: () => string };
+
+const MOCKS: MockStats[] = [];
 
 function makeSocketServer(
   session: string,
@@ -44,6 +47,7 @@ function makeSocketServer(
   const sockPath = path.join(browseDir, `${key}.sock`);
   const seen: Record<string, unknown>[] = [];
   const stats: MockStats = { connections: 0, receivedBytes: 0, receivedLines: 0, sent: 0 };
+  MOCKS.push(stats);
   const sockets = new Set<net.Socket>();
   const server = net.createServer((socket) => {
     stats.connections += 1;
@@ -91,15 +95,13 @@ function makeSocketServer(
 
 async function runProcess(exe: string, args: string[], env: Record<string, string>, inputLines: string[]): Promise<Ran> {
   const started = performance.now();
+  const input = Buffer.from(inputLines.map((line) => `${line}\n`).join(""), "utf8");
   const proc = Bun.spawn([exe, ...args], {
     env: { ...process.env, ...env },
-    stdin: "pipe",
+    stdin: input,
     stdout: "pipe",
     stderr: "pipe",
   });
-  let wrote = 0;
-  for (const line of inputLines) wrote += await proc.stdin.write(`${line}\n`);
-  await proc.stdin.end();
   const [code, stdout, stderr] = await Promise.all([
     proc.exited,
     new Response(proc.stdout).text(),
@@ -107,12 +109,11 @@ async function runProcess(exe: string, args: string[], env: Record<string, strin
   ]);
   const signal = proc.signalCode ?? null;
   const ms = Math.round(performance.now() - started);
-  const sentBytes = inputLines.reduce((total, line) => total + Buffer.byteLength(line, "utf8") + 1, 0);
-  const report = (mock?: MockStats) =>
+  const report = () =>
     [
       `${path.basename(exe)} ${args.join(" ")} exited ${code}${signal === null ? "" : ` by ${signal}`} after ${ms} ms`,
-      `stdin: ${wrote} of ${sentBytes} bytes taken by the pipe`,
-      mock === undefined ? "" : `mock daemon: ${mock.connections} connections, ${mock.receivedBytes} bytes and ${mock.receivedLines} requests received, ${mock.sent} replies sent`,
+      `stdin: ${input.length} bytes given as a fixed buffer`,
+      ...MOCKS.map((mock, index) => `mock daemon ${index + 1}: ${mock.connections} connections, ${mock.receivedBytes} bytes and ${mock.receivedLines} requests received, ${mock.sent} replies sent`),
       `stdout (${stdout.length} chars): ${JSON.stringify(stdout.slice(0, 4000))}`,
       `stderr: ${JSON.stringify(stderr.slice(-4000))}`,
     ]
@@ -161,8 +162,8 @@ describe("Wave 7 zero-fork stdio coprocess", () => {
           JSON.stringify({ cancel: "c-1" }),
         ],
       );
-      expect(res.code, res.report(srv.stats)).toBe(0);
-      expect(res.stdout.split("\n").filter((raw) => raw.trim()).length, res.report(srv.stats)).toBe(6);
+      expect(res.code, res.report()).toBe(0);
+      expect(res.stdout.split("\n").filter((raw) => raw.trim()).length, res.report()).toBe(6);
       const lines = res.stdout.trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
       const byId = new Map<string, Record<string, unknown>>();
       for (const item of lines) byId.set(String(item["id"]), item);

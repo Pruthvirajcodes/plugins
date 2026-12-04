@@ -60,6 +60,12 @@ parity cases: each `ardia` call in `ts/tests/parity/cases` checked against its c
 Both need the built `ts/dist/ardia-ts`. No test needs Python. `ts/assets/plugin.schema.json` is ardia's published
 `docs/plugin.schema.json`; CI compares it with ardia main and fails when they differ, so copy it over.
 
+A test that feeds a child a fixed input passes it as `stdin: Buffer.from(...)` to `Bun.spawn` (or `input` to
+`spawnSync`), never `proc.stdin.write(...)` then `proc.stdin.end()`. Bun 1.3's FileSink keeps small writes in a
+userspace buffer, reports them as written, and `end()` can close the pipe before they reach it, so the child reads an
+empty stdin and EOF. The stdin of `node:child_process` in Bun is the same FileSink. A test that writes to a child over
+time awaits `proc.stdin.flush()` after each write and before `end()`.
+
 The command and Ardia talk over the control socket, whose protocol both sides check at `hello`
 (`ts/src/protocol.ts` `PROTOCOL`, `MIN_APP_PROTOCOL`; ardia's `automationMethods.ts` `PROTOCOL`,
 `MIN_CLIENT_PROTOCOL`): raise your minimum when you need the other side's newer behaviour, and the mismatch says which

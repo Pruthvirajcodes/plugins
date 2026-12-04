@@ -113,12 +113,10 @@ async function runStdioProcess(
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   const proc = Bun.spawn([exe, ...args], {
     env: { ...process.env, ...env },
-    stdin: "pipe",
+    stdin: Buffer.from(lines.map((line) => `${line}\n`).join(""), "utf8"),
     stdout: "pipe",
     stderr: "pipe",
   });
-  for (const line of lines) proc.stdin.write(`${line}\n`);
-  await proc.stdin.end();
   const [code, stdout, stderr] = await Promise.all([
     proc.exited,
     new Response(proc.stdout).text(),
@@ -440,14 +438,17 @@ describe("PR P3 review hardening regressions", () => {
     }
   });
 
-  test("P2-4: native C11 stdio exits cleanly without hanging when stdin fd 0 is closed", () => {
+  test("P2-4: native C11 stdio exits 1 at once and says why when stdin fd 0 is closed", () => {
     const dir = makeTempDir("ardia-p3r-nval-");
     const t0 = Date.now();
     const res = spawnSync("sh", ["-c", 'exec "$1" browse --session p3r-nval --data-dir "$2" stdio 0<&-', "sh", BIN, dir], {
       env: { ...process.env, ARDIA_TELEMETRY: "off" },
+      encoding: "utf8",
       timeout: 5000,
     });
-    expect(res.status).toBe(0);
+    expect(res.status, res.stderr).toBe(1);
+    expect(res.stderr).toContain("ardia browse stdio: standard input was closed at launch, so no requests can be read");
+    expect(res.stdout).toBe("");
     expect(Date.now() - t0).toBeLessThan(4000);
   });
 

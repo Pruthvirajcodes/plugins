@@ -16,12 +16,26 @@ const BUILT = fs.existsSync(PROGRAM) && fs.existsSync(CORE);
 
 type CliRun = { status: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string; stdoutBuf: Buffer; report: string };
 
-type MockStats = { connections: number; receivedBytes: number; requests: number; ended: number };
+type MockStats = { connections: number; receivedBytes: number; requests: number; replyLines: number; ended: number; destroyed: number };
 
 const MOCK_STATS: MockStats[] = [];
 
 function mockReport(): string {
-  return MOCK_STATS.map((stats, index) => `mock ${index + 1}: ${stats.connections} connections, ${stats.receivedBytes} bytes and ${stats.requests} requests received, ${stats.ended} sockets answered and ended`).join("\n");
+  return MOCK_STATS.map(
+    (stats, index) =>
+      `mock ${index + 1}: ${stats.connections} connections, ${stats.receivedBytes} bytes and ${stats.requests} requests received, ${stats.replyLines} reply lines sent, ${stats.ended} sockets ended, ${stats.destroyed} destroyed`,
+  ).join("\n");
+}
+
+function exitReport(args: string[], status: number | null, signal: NodeJS.Signals | null, started: number, stdout: string, stderr: string): string {
+  return [
+    `${path.basename(PROGRAM)} ${args.join(" ")} exited ${status}${signal === null ? "" : ` by ${signal}`} after ${Math.round(performance.now() - started)} ms`,
+    mockReport(),
+    `stdout: ${JSON.stringify(stdout.slice(0, 4000))}`,
+    `stderr: ${JSON.stringify(stderr.slice(-4000))}`,
+  ]
+    .filter(Boolean)
+    .join("\n");
 }
 
 function runCli(args: string[], opts: { env: Record<string, string>; cwd?: string }): Promise<CliRun> {
@@ -36,15 +50,7 @@ function runCli(args: string[], opts: { env: Record<string, string>; cwd?: strin
     child.once("close", (status, signal) => {
       const stdoutBuf = Buffer.concat(outChunks);
       const stdout = stdoutBuf.toString("utf8");
-      const report = [
-        `${path.basename(PROGRAM)} ${args.join(" ")} exited ${status}${signal === null ? "" : ` by ${signal}`} after ${Math.round(performance.now() - started)} ms`,
-        mockReport(),
-        `stdout: ${JSON.stringify(stdout.slice(0, 4000))}`,
-        `stderr: ${JSON.stringify(stderr.slice(-4000))}`,
-      ]
-        .filter(Boolean)
-        .join("\n");
-      resolve({ status, signal, stdout, stderr, stdoutBuf, report });
+      resolve({ status, signal, stdout, stderr, stdoutBuf, report: exitReport(args, status, signal, started, stdout, stderr) });
     });
   });
 }
@@ -74,12 +80,28 @@ function listenMock(
   handler: (req: Record<string, unknown>, socket: net.Socket) => void,
 ): Promise<net.Server> {
   return new Promise((resolve, reject) => {
-    const stats: MockStats = { connections: 0, receivedBytes: 0, requests: 0, ended: 0 };
+    const stats: MockStats = { connections: 0, receivedBytes: 0, requests: 0, replyLines: 0, ended: 0, destroyed: 0 };
     MOCK_STATS.push(stats);
     const server = net.createServer((socket) => {
       stats.connections += 1;
       let buf = "";
+      const countReply = (data: unknown) => {
+        if (typeof data === "string" || data instanceof Uint8Array) stats.replyLines += Buffer.from(data).filter((byte) => byte === 0x0a).length;
+      };
+      const write = socket.write.bind(socket) as (...args: unknown[]) => boolean;
+      socket.write = ((...args: unknown[]) => {
+        countReply(args[0]);
+        return write(...args);
+      }) as typeof socket.write;
+      const end = socket.end.bind(socket) as (...args: unknown[]) => net.Socket;
+      socket.end = ((...args: unknown[]) => {
+        countReply(args[0]);
+        return end(...args);
+      }) as typeof socket.end;
       socket.once("finish", () => (stats.ended += 1));
+      socket.once("close", () => {
+        if (!socket.writableFinished) stats.destroyed += 1;
+      });
       socket.on("data", (chunk) => {
         stats.receivedBytes += chunk.length;
         buf += chunk.toString("utf8");
@@ -278,7 +300,9 @@ describe.skipIf(!BUILT)("Wave 3 native thin client", () => {
     expect(rReadPlain.stderr).toContain("(daemon_unreachable)\n  remedy: ardia browse session list\n");
 
     mode = "hang";
-    const child = spawn(PROGRAM, ["browse", "--port", "9997", "--data-dir", dir, "--session", "sig", "--json", "get", "title"], {
+    const sigArgs = ["browse", "--port", "9997", "--data-dir", dir, "--session", "sig", "--json", "get", "title"];
+    const sigStarted = performance.now();
+    const child = spawn(PROGRAM, sigArgs, {
       env,
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -288,9 +312,10 @@ describe.skipIf(!BUILT)("Wave 3 native thin client", () => {
     child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
     await hangSeen;
     child.kill("SIGINT");
-    const status = await new Promise<number | null>((resolve) => child.once("exit", resolve));
-    expect(status).toBe(130);
-    expect(stderr).toBe("");
+    const [status, signal] = await new Promise<[number | null, NodeJS.Signals | null]>((resolve) => child.once("close", (code, sig) => resolve([code, sig])));
+    const sigReport = exitReport(sigArgs, status, signal, sigStarted, stdout, stderr);
+    expect(status, sigReport).toBe(130);
+    expect(stderr, sigReport).toBe("");
     expect(JSON.parse(stdout)).toEqual({ success: false, data: null, error: "interrupted", code: "interrupted" });
   });
 
