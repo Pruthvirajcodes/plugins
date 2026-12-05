@@ -738,7 +738,8 @@ export class Daemon {
     const inFlight = new Map<number, AbortController>();
     const allStops = new Set<AbortController>();
     const tasks = new Set<Promise<void>>();
-    let writeChain = Promise.resolve();
+    const pendingWrites = new PendingWrites();
+    const allWritten = () => pendingWrites.settled();
     let buffer = initialTail;
     let closed = false;
     let readPaused = false;
@@ -766,7 +767,7 @@ export class Daemon {
     const inputDone = () => !accepting || (inputEnded && buffer.indexOf(0x0a) < 0);
     const maybeEndDrained = () => {
       if (inputDone() && !closed && tasks.size === 0) {
-        void writeChain.finally(() => {
+        void allWritten().then(() => {
           if (!closed && tasks.size === 0 && inputDone()) {
             finish();
             socket.end();
@@ -781,7 +782,7 @@ export class Daemon {
       },
       drain: async () => {
         await Promise.allSettled(tasks);
-        await writeChain;
+        await allWritten();
       },
       destroy: () => {
         finish();
@@ -805,7 +806,7 @@ export class Daemon {
     );
     const writeSerialized = (encoded: Buffer, admitted?: Admitted): Promise<void> => {
       const writing = closed ? Promise.resolve() : outbound.write(encoded, admitted);
-      writeChain = writing.catch(() => undefined);
+      pendingWrites.track(writing);
       return writing;
     };
     const producers = { read: 0, other: 0 };
@@ -981,7 +982,7 @@ export class Daemon {
     else if (socket.readableEnded) endInput();
     await done;
     await Promise.allSettled(tasks);
-    await writeChain;
+    await allWritten();
     this.persistentSockets.delete(entry);
     outbound.close();
     socket.destroy();
@@ -1588,6 +1589,27 @@ export class ResponseBudget {
   }
 }
 
+export class PendingWrites {
+  private readonly pending = new Set<Promise<void>>();
+
+  get size(): number {
+    return this.pending.size;
+  }
+
+  track(writing: Promise<void>): void {
+    const settled = writing.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.pending.add(settled);
+    void settled.then(() => this.pending.delete(settled));
+  }
+
+  async settled(): Promise<void> {
+    while (this.pending.size > 0) await Promise.allSettled([...this.pending]);
+  }
+}
+
 export class Outbound {
   queued = 0;
   admittedQueued = 0;
@@ -1623,7 +1645,18 @@ export class Outbound {
         this.drop();
         return Promise.reject(new Gone());
       }
-      return this.budget.until(() => this.roomFor(data.length), this.lifetime, this).then(() => this.enqueue(data, false));
+      let written: Promise<void> | null = null;
+      return this.budget
+        .until(
+          () => {
+            if (!this.roomFor(data.length)) return false;
+            written = this.enqueue(data, false);
+            return true;
+          },
+          this.lifetime,
+          this,
+        )
+        .then(() => written ?? Promise.reject(new Gone()));
     }
     return this.enqueue(data, covered);
   }

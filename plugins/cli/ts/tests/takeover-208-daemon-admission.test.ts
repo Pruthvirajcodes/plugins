@@ -3,7 +3,7 @@ import net from "node:net";
 import path from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import "./libc-loaded.ts";
-import { DAEMON_PRODUCERS_PER_LANE, Daemon, ResponseBudget, type ResponseLimits, type Timers } from "../src/browse/daemon/server.ts";
+import { DAEMON_PRODUCERS_PER_LANE, Daemon, PendingWrites, ResponseBudget, type ResponseLimits, type Timers } from "../src/browse/daemon/server.ts";
 import { parseConfig } from "../src/browse/daemon/config.ts";
 import { encodeAnswer, MAX_RESPONSE, replyBytes, replyFloorBytes } from "../src/browse/daemon/render.ts";
 import { dumps, Float, type Value } from "../src/json.ts";
@@ -244,6 +244,23 @@ describe("a reply's floor counts the JSON escapes every encoding makes", () => {
     expect(refused["req_id"]).toBe(7);
   });
 
+  test("the floor is never above the encoded reply, lone surrogates and their stripped separators included", () => {
+    const alphabet = ["a", "é", "\u0001", "\n", '"', "\\", "\ud800", "\udbff", "\udc00", "\uffff", "😀", "\u0085", "\u007f"];
+    let seed = 12345;
+    const next = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff);
+    const empty = encodeAnswer(0, "", "", [], 1 << 30).length;
+    const over: string[] = [];
+    for (let round = 0; round < 20_000; round += 1) {
+      let text = "";
+      const length = next() % 14;
+      for (let index = 0; index < length; index += 1) text += alphabet[next() % alphabet.length];
+      const body = encodeAnswer(0, text, "", [], 1 << 30).length - empty;
+      if (replyFloorBytes(text, "", []) > body) over.push(JSON.stringify(text));
+    }
+    expect(over.slice(0, 5)).toEqual([]);
+    expect(replyFloorBytes("\ud800\uffff\udc00", "", [])).toBeLessThanOrEqual(encodeAnswer(0, "\ud800\uffff\udc00", "", [], 1 << 30).length - empty);
+  });
+
   test("a reply whose escaped encoding fits is still sent whole", () => {
     const controls = "\u0001".repeat(300);
     const sent = JSON.parse(encodeAnswer(0, controls, "", [["req_id", 8n]], 2000).toString("utf8")) as Record<string, unknown>;
@@ -376,6 +393,76 @@ describe("a connection holding an admitted reply is never shed for unadmitted by
     expect(written).toEqual([60, 50]);
     expect(holder.dead).toBe(false);
     expect(budget.total).toBe(0);
+  });
+
+  test("waiting replies woken together claim room one at a time, so the connection never passes its cap", async () => {
+    const capped: ResponseLimits = { connection: 100, daemon: 10_000, highWater: 10_000, lowWater: 5_000, progressTimeout: 3600 };
+    const budget = new ResponseBudget(
+      () => capped,
+      () => NO_TIMERS,
+    );
+    const signal = new AbortController().signal;
+    const held: (() => void)[] = [];
+    const socket = {
+      destroyed: false,
+      once: () => socket,
+      write: (_chunk: Buffer, done: (error?: Error | null) => void) => {
+        held.push(() => done(null));
+        return true;
+      },
+      destroy: () => {
+        socket.destroyed = true;
+      },
+    };
+    const holder = budget.open(socket as unknown as net.Socket);
+    const release = await budget.reserve(holder, 80, signal);
+    const admittedWrite = holder.write(Buffer.alloc(80), { bytes: 80, release });
+    const states = ["pending", "pending"];
+    const waiting = [0, 1].map((index) =>
+      holder.write(Buffer.alloc(60)).then(
+        () => (states[index] = "written"),
+        () => (states[index] = "refused"),
+      ),
+    );
+    await Bun.sleep(10);
+    expect(states).toEqual(["pending", "pending"]);
+    held.shift()?.();
+    await admittedWrite;
+    await Bun.sleep(10);
+    expect(holder.dead).toBe(false);
+    expect(holder.queued).toBeLessThanOrEqual(capped.connection);
+    expect(holder.queued).toBe(60);
+    held.shift()?.();
+    await Bun.sleep(10);
+    expect(holder.queued).toBe(60);
+    held.shift()?.();
+    await Promise.all(waiting);
+    expect(states).toEqual(["written", "written"]);
+    expect(holder.dead).toBe(false);
+    expect(budget.total).toBe(0);
+  });
+
+  test("draining waits for every reply still waiting for room, not only the last one written", async () => {
+    const pending = new PendingWrites();
+    let finishEarlier: () => void = () => {};
+    pending.track(
+      new Promise<void>((resolve) => {
+        finishEarlier = resolve;
+      }),
+    );
+    pending.track(Promise.resolve());
+    pending.track(Promise.reject(new Error("refused")));
+    let drained = false;
+    const draining = pending.settled().then(() => {
+      drained = true;
+    });
+    await Bun.sleep(10);
+    expect(drained).toBe(false);
+    expect(pending.size).toBe(1);
+    finishEarlier();
+    await draining;
+    expect(drained).toBe(true);
+    expect(pending.size).toBe(0);
   });
 
   test("a connection's unadmitted write larger than any budget can never be sent, so it fails the connection instead of hanging it", async () => {

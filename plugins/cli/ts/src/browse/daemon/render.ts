@@ -346,16 +346,17 @@ export function jsonStringBytes(text: string): number {
   return bytes + extra;
 }
 
-const ALWAYS_ESCAPED = /[\u0000-\u001f"\\]/;
+const FLOOR_ADJUSTED = /[\u0000-\u001f"\\\uffff]/;
 
 export function jsonFloorBytes(text: string): number {
   const bytes = Buffer.byteLength(text, "utf8");
-  if (!ALWAYS_ESCAPED.test(text)) return bytes;
+  if (!FLOOR_ADJUSTED.test(text)) return bytes;
   let extra = 0;
   for (let index = 0; index < text.length; index += 1) {
     const unit = text.charCodeAt(index);
     if (unit === 0x0a || unit === 0x0d || unit === 0x09 || unit === 0x08 || unit === 0x0c || unit === 0x22 || unit === 0x5c) extra += 1;
     else if (unit < 0x20) extra += 5;
+    else if (unit === SPLIT && index > 0 && isHigh(text.charCodeAt(index - 1))) extra -= 3;
   }
   return bytes + extra;
 }

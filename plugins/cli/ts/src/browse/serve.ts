@@ -280,12 +280,13 @@ async function autoSession(root: string, namespace: string, keySource: string, t
   if (id === null) return null;
   const daemonKey = sessionKey(namespace, keySource, id);
   const now = () => Math.trunc(Date.now() / 1000);
+  const claimedAt = now();
   const dir = openBrowseDir(root);
   const live = (key: string) => lockHeld(`${key}.lock`, dir.fd);
   let used: { reset: boolean; evict: Reservation[]; overCap: boolean } | null;
   try {
     used = registryIn(root, (registry) => {
-      const next = useAutoSession(registry, daemonKey, now(), live);
+      const next = useAutoSession(registry, daemonKey, claimedAt, live);
       return { registry: next.registry, value: { reset: next.reset, evict: next.evict, overCap: next.overCap } };
     });
   } finally {
@@ -304,7 +305,7 @@ async function autoSession(root: string, namespace: string, keySource: string, t
     const victim = victims[index] as Reservation;
     if (signal?.aborted) {
       for (const rest of victims.slice(index)) registryIn(root, (registry) => ({ registry: settleEviction(registry, rest, false, now()), value: null }));
-      registryIn(root, (registry) => ({ registry: withoutSession(registry, daemonKey), value: null }));
+      registryIn(root, (registry) => ({ registry: withoutSession(registry, daemonKey, claimedAt), value: null }));
       throw new BrowseError("cancelled", 130, "interrupted");
     }
     const stillReserved = registryIn(root, (registry) => ({ registry: null, value: reservationHolds(registry, victim.id, victim.token, now()) }));
@@ -313,11 +314,11 @@ async function autoSession(root: string, namespace: string, keySource: string, t
     registryIn(root, (registry) => ({ registry: settleEviction(registry, victim, closed, now()), value: null }));
   }
   if (signal?.aborted) {
-    registryIn(root, (registry) => ({ registry: withoutSession(registry, daemonKey), value: null }));
+    registryIn(root, (registry) => ({ registry: withoutSession(registry, daemonKey, claimedAt), value: null }));
     throw new BrowseError("cancelled", 130, "interrupted");
   }
   if (refused) {
-    registryIn(root, (registry) => ({ registry: withoutSession(registry, daemonKey), value: null }));
+    registryIn(root, (registry) => ({ registry: withoutSession(registry, daemonKey, claimedAt), value: null }));
     throw new BrowseError(
       `All ${AUTO_SESSION_CAP} automatic sessions are open and the least recently used one is still busy, so no new session was started; try again, or name a session with --session`,
       1,
@@ -485,10 +486,26 @@ export async function openPersistentSession(found: Found, secrets: Secrets, call
     resolution.promise.catch(() => {});
     return resolution;
   };
+  const settledOrCancelled = (resolution: Resolution, signal: AbortSignal | null): Promise<void> =>
+    new Promise<void>((resolve, reject) => {
+      const onAbort = () => reject(cancelled());
+      signal?.addEventListener("abort", onAbort, { once: true });
+      resolution.promise.then(
+        () => resolve(),
+        () => resolve(),
+      );
+      void resolution.promise.catch(() => undefined).then(() => signal?.removeEventListener("abort", onAbort));
+    });
   const resolveTarget = async (signal: AbortSignal | null): Promise<Target> => {
     if (!useAuto && resolved !== null) return resolved;
-    if (signal?.aborted) throw cancelled();
-    if (resolving === null) resolving = startResolution();
+    for (;;) {
+      if (signal?.aborted) throw cancelled();
+      if (resolving === null) resolving = startResolution();
+      if (!resolving.stop.signal.aborted) break;
+      const abandoned = resolving;
+      await settledOrCancelled(abandoned, signal);
+      if (resolving === abandoned) resolving = null;
+    }
     const resolution = resolving;
     resolution.waiters += 1;
     let detach = () => {};
@@ -503,10 +520,7 @@ export async function openPersistentSession(found: Found, secrets: Secrets, call
     } finally {
       detach();
       resolution.waiters -= 1;
-      if (resolution.waiters === 0 && signal?.aborted && !resolution.stop.signal.aborted) {
-        resolution.stop.abort();
-        if (resolving === resolution) resolving = null;
-      }
+      if (resolution.waiters === 0 && signal?.aborted && !resolution.stop.signal.aborted) resolution.stop.abort();
     }
   };
   return {

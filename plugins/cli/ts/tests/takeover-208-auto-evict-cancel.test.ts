@@ -28,7 +28,9 @@ async function until(check: () => boolean, ms: number, what: string): Promise<vo
   }
 }
 
-test("a startup cancelled while it evicts the least recently used automatic session abandons the eviction and leaves that session running", async () => {
+type Victim = { root: string; victim: string; keys: string[]; asked: () => number; hangUps: () => number };
+
+async function fullOfAutomaticSessions(): Promise<Victim> {
   const root = fs.realpathSync(fs.mkdtempSync(path.join("/tmp", "ardia-t208-evict-")));
   cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.chmodSync(root, 0o700);
@@ -55,13 +57,13 @@ test("a startup cancelled while it evicts the least recently used automatic sess
   }
 
   const asked: string[] = [];
-  let clientClosed = false;
+  let closes = 0;
   const sockets = new Set<net.Socket>();
   const server = net.createServer((socket) => {
     sockets.add(socket);
     socket.on("error", () => {});
     socket.on("data", (chunk: Buffer) => asked.push(chunk.toString("utf8")));
-    socket.on("close", () => (clientClosed = true));
+    socket.on("close", () => (closes += 1));
   });
   const sockPath = path.join(root, "Browse", `${victim}.sock`);
   await new Promise<void>((resolve) => server.listen(sockPath, () => resolve()));
@@ -71,6 +73,20 @@ test("a startup cancelled while it evicts the least recently used automatic sess
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
+  return { root, victim, keys, asked: () => asked.join("").split('"close"').length - 1, hangUps: () => closes };
+}
+
+function registryOf(root: string) {
+  const reading = openBrowseDir(root);
+  try {
+    return readRegistry(reading.fd);
+  } finally {
+    closeDir(reading);
+  }
+}
+
+test("a startup cancelled while it evicts the least recently used automatic session abandons the eviction and leaves that session running", async () => {
+  const { root, victim, asked, hangUps } = await fullOfAutomaticSessions();
   const { found } = splitGlobals(["--port", "9", "--data-dir", root, "stdio"]);
   const session = await openPersistentSession(found, new Secrets(), new Call(["stdio"]), null);
   const startup = new AbortController();
@@ -78,29 +94,54 @@ test("a startup cancelled while it evicts the least recently used automatic sess
     () => null,
     (error: unknown) => error,
   );
-  await until(() => asked.join("").includes('"close"'), 10_000, "the eviction to ask the least recently used session to close");
+  await until(() => asked() === 1, 10_000, "the eviction to ask the least recently used session to close");
   startup.abort();
   const failure = await connecting;
   expect(String(failure)).toContain("cancelled");
-  await until(() => clientClosed, 2_000, "the abandoned eviction to hang up on the victim session");
+  await until(() => hangUps() === 1, 2_000, "the abandoned eviction to hang up on the victim session");
+  await until(() => !Object.hasOwn(registryOf(root).reserved ?? {}, victim), 2_000, "the victim's eviction reservation to be released");
+  const registry = registryOf(root);
+  expect(Object.hasOwn(registry.evicted, victim)).toBe(false);
+  expect(Object.hasOwn(registry.sessions, victim)).toBe(true);
+});
+
+test("a startup retried right after a cancelled one waits for its cleanup, then keeps its own registry entry and eviction reservation", async () => {
+  const { root, victim, keys, asked, hangUps } = await fullOfAutomaticSessions();
+  const { found } = splitGlobals(["--port", "9", "--data-dir", root, "stdio"]);
+  const session = await openPersistentSession(found, new Secrets(), new Call(["stdio"]), null);
+  const first = new AbortController();
+  const firstConnect = session.connect(first.signal).then(
+    () => null,
+    (error: unknown) => error,
+  );
+  await until(() => asked() === 1, 10_000, "the first startup's eviction to ask the victim to close");
+  const firstToken = (registryOf(root).reserved ?? {})[victim];
+  expect(firstToken).toBeDefined();
+  first.abort();
+  expect(String(await firstConnect)).toContain("cancelled");
+  const second = new AbortController();
+  const secondConnect = session.connect(second.signal).then(
+    () => null,
+    (error: unknown) => error,
+  );
+  let hangUpsWhenAsked = -1;
   await until(
     () => {
-      const reading = openBrowseDir(root);
-      try {
-        return !Object.hasOwn(readRegistry(reading.fd).reserved ?? {}, victim);
-      } finally {
-        closeDir(reading);
-      }
+      if (asked() < 2) return false;
+      if (hangUpsWhenAsked < 0) hangUpsWhenAsked = hangUps();
+      return true;
     },
-    2_000,
-    "the victim's eviction reservation to be released",
+    10_000,
+    "the retried startup's own eviction to ask the victim to close",
   );
-  const reading = openBrowseDir(root);
-  try {
-    const registry = readRegistry(reading.fd);
-    expect(Object.hasOwn(registry.evicted, victim)).toBe(false);
-    expect(Object.hasOwn(registry.sessions, victim)).toBe(true);
-  } finally {
-    closeDir(reading);
-  }
+  expect(hangUpsWhenAsked).toBe(1);
+  await Bun.sleep(50);
+  const registry = registryOf(root);
+  expect(Object.keys(registry.sessions).filter((key) => !keys.includes(key)).length).toBe(1);
+  const secondToken = (registry.reserved ?? {})[victim];
+  expect(secondToken).toBeDefined();
+  expect(secondToken).not.toBe(firstToken);
+  second.abort();
+  expect(String(await secondConnect)).toContain("cancelled");
+  await until(() => hangUps() === 2, 2_000, "the second abandoned eviction to hang up");
 });

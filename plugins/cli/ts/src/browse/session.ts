@@ -336,7 +336,8 @@ export function useAutoSession(
   return { registry: { sessions, evicted, reserved: claimed }, reset, evict, overCap: false };
 }
 
-export function withoutSession(registry: AutoRegistry, daemonKey: string): AutoRegistry {
+export function withoutSession(registry: AutoRegistry, daemonKey: string, claimedAt?: number): AutoRegistry {
+  if (claimedAt !== undefined && registry.sessions[daemonKey] !== claimedAt) return registry;
   const sessions = { ...registry.sessions };
   delete sessions[daemonKey];
   return { ...registry, sessions };

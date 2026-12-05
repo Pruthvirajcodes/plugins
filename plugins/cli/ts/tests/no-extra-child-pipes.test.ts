@@ -62,7 +62,8 @@ function extraPipeUses(fileName: string, text: string): string[] {
     }
     if (ts.isElementAccessExpression(node) && isStdioAccess(node.expression)) {
       const index = node.argumentExpression;
-      if (ts.isNumericLiteral(index) && Number(index.text) > 2) found.push(where(node));
+      const numbered = ts.isNumericLiteral(index) || ((ts.isStringLiteral(index) || ts.isNoSubstitutionTemplateLiteral(index)) && /^\d+$/.test(index.text));
+      if (numbered && Number(index.text) > 2) found.push(where(node));
     }
     ts.forEachChild(node, visit);
   };
@@ -79,6 +80,8 @@ describe("the extra child pipe check", () => {
     ["child.stdio[3]", "const ready = child.stdio[3];"],
     ["optional chaining", 'child.stdio?.[3]?.once("data", done);'],
     ["bracket access", 'const ready = child["stdio"][4];'],
+    ["a quoted index", 'const ready = child.stdio["3"];'],
+    ["a quoted index after bracket access", "const ready = child[\"stdio\"][`5`];"],
   ];
   for (const [label, source] of caught) {
     test(`catches ${label}`, () => {
@@ -91,6 +94,8 @@ describe("the extra child pipe check", () => {
     ["three pipes", 'spawn(p, a, { stdio: ["pipe", "pipe", "pipe"] });'],
     ["descriptors and ignore past stdio 2", 'spawn(p, a, { stdio: ["ignore", "pipe", "pipe", "ignore", reader] });'],
     ["stdio 2", "const err = child.stdio[2];"],
+    ["quoted stdio 2", 'const err = child.stdio["2"];'],
+    ["a named property", 'const size = child.stdio["length"];'],
     ["a pipe past stdio 2 outside a stdio option", 'const options = { order: ["a", "b", "c", "pipe"] };'],
   ];
   for (const [label, source] of allowed) {
