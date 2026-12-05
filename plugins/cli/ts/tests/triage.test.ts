@@ -5,6 +5,7 @@ import { test } from "bun:test";
 import { parseTriage, triageAgentArgs, triagePrompt } from "../src/triage.ts";
 
 const cli = join(import.meta.dir, "..", "dist", "ardia-ts");
+const cliTimeoutMs = 5_000;
 
 test("triage accepts a provider with an optional model and affected app version", () => {
   assert.deepEqual(parseTriage(["--agent=codex", "--model", "gpt-5", "--app-version", "0.2.50-nightly.4"]), {
@@ -47,6 +48,7 @@ test("provider launch uses fixed restrictions and keeps prompt and model as sing
 test("packaged CLI can print offline without reading browser or provider files", () => {
   const result = spawnSync(cli, ["triage", "--print"], {
     encoding: "utf8",
+    timeout: cliTimeoutMs,
     env: { ...process.env, ARDIA_DATA_DIR: "/nonexistent-do-not-read-secret-path", OPENAI_API_KEY: "fake-secret" },
   });
   assert.equal(result.status, 0, result.stderr);
@@ -56,14 +58,14 @@ test("packaged CLI can print offline without reading browser or provider files",
 });
 
 test("packaged CLI help and noninteractive launch fail cleanly", () => {
-  const help = spawnSync(cli, ["triage", "--help"], { encoding: "utf8" });
+  const help = spawnSync(cli, ["triage", "--help"], { encoding: "utf8", timeout: cliTimeoutMs });
   assert.equal(help.status, 0, help.stderr);
   assert.match(help.stdout, /--agent codex\|claude/);
-  const root = spawnSync(cli, ["--help"], { encoding: "utf8", env: { ...process.env, ARDIA_TELEMETRY: "off", COLUMNS: "80" } });
+  const root = spawnSync(cli, ["--help"], { encoding: "utf8", timeout: cliTimeoutMs, env: { ...process.env, ARDIA_TELEMETRY: "off", COLUMNS: "80" } });
   assert.equal(root.status, 0, root.stderr);
   assert.match(root.stdout, /triage +diagnose an Ardia issue/);
 
-  const refused = spawnSync(cli, ["triage", "--agent", "codex"], { encoding: "utf8" });
+  const refused = spawnSync(cli, ["triage", "--agent", "codex"], { encoding: "utf8", timeout: cliTimeoutMs });
   assert.equal(refused.status, 2, refused.stderr);
   assert.match(refused.stderr, /interactive terminal/);
   assert.equal(refused.stdout, "");
