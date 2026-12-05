@@ -5,6 +5,7 @@ import net from "node:net";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { listenPrivate } from "./private-socket.ts";
 
 const TS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BIN = path.join(TS_DIR, "dist", "ardia-ts");
@@ -569,10 +570,7 @@ describe("Wave 29: direct thin-client daemon spawn and deferred command load", (
             if (stage === 0 && lines.length === 1) {
               stage = 1;
               child.stdin.write(`${JSON.stringify({ id: 3, argv: ["open", "https://c.test"] })}\n`);
-              mockServer.listen(sockPath, () => {
-                fs.chmodSync(sockPath, 0o600);
-                locker.stdin.end();
-              });
+              void listenPrivate(mockServer, sockPath).then(() => locker.stdin.end());
             } else if (stage === 1 && lines.length === 3) {
               child.stdin.end();
             }

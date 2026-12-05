@@ -21,6 +21,7 @@ import { loadLibc } from "../src/libc.ts";
 import { closeDir } from "../src/privatefs.ts";
 import { Secrets } from "../src/redact.ts";
 import { Call } from "../src/telemetry.ts";
+import { listenPrivate } from "./private-socket.ts";
 
 const TS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BIN = path.join(TS_DIR, "dist", "ardia-ts");
@@ -415,13 +416,7 @@ describe("PR P3 review hardening regressions", () => {
           }
         });
       });
-      await new Promise<void>((resolve, reject) => {
-        server!.once("error", reject);
-        server!.listen(sockPath, () => {
-          fs.chmodSync(sockPath, 0o600);
-          resolve();
-        });
-      });
+      await listenPrivate(server, sockPath);
       await waitForCount(2, 4000);
       child.stdin.end();
       const exitCode = await new Promise<number>((r) => child.once("close", (c) => r(c ?? -1)));
