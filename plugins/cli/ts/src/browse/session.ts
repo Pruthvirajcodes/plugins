@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomInt } from "node:crypto";
 import { existsSync, constants as fsConstants, lstatSync, readFileSync, realpathSync, type Stats } from "node:fs";
 import { readPrivateJson, writePrivateJson } from "./paths.ts";
 import { constants } from "node:os";
@@ -232,7 +232,7 @@ export function deriveAutoSession(cwd: string, rows: ReadonlyMap<number, Process
   return autoSessionId(worktreeRoot(cwd), salt, launcherOf(rows, parent));
 }
 
-export type Token = number | string;
+export type Token = number;
 export type AutoRegistry = { sessions: Record<string, number>; evicted: Record<string, number>; reserved?: Record<string, Token>; claims?: Record<string, Token> };
 
 export function readRegistry(dir: number): AutoRegistry {
@@ -254,7 +254,6 @@ export function readRegistry(dir: number): AutoRegistry {
     for (const [key, item] of value) {
       if (typeof key !== "string") continue;
       if (typeof item === "bigint" || typeof item === "number") out[key] = Number(item);
-      else if (typeof item === "string" && TOKEN_SHAPE.test(item)) out[key] = item;
     }
     return out;
   };
@@ -264,7 +263,7 @@ export function readRegistry(dir: number): AutoRegistry {
 }
 
 export function writeRegistry(dir: number, registry: AutoRegistry): void {
-  const asMap = (record: Record<string, Token>) => new Map(Object.entries(record).map(([key, value]): [string, bigint | string] => [key, typeof value === "string" ? value : BigInt(Math.trunc(value))]));
+  const asMap = (record: Record<string, Token>) => new Map(Object.entries(record).map(([key, value]): [string, bigint] => [key, BigInt(Math.trunc(value))]));
   writePrivateJson(
     AUTO_REGISTRY,
     dir,
@@ -295,11 +294,21 @@ export function withRegistry<T>(dir: Dir, change: (registry: AutoRegistry) => { 
 export const RESERVATION_TTL = 120;
 export const EVICT_TOKEN = "evict_token";
 
-const TOKEN_SHAPE = /^\d+\.[0-9a-f]{16}$/;
-
 export function reservedAt(token: Token): number {
-  if (typeof token === "string") return Number(token.slice(0, token.indexOf(".")));
   return Math.floor(token / 1000);
+}
+
+export const AUTO_TOKEN = ".auto-token";
+
+export function issueToken(dir: number, now: number): Token {
+  let last = 0;
+  try {
+    const stored = readPrivateJson(AUTO_TOKEN, dir);
+    if (typeof stored === "bigint" || typeof stored === "number") last = Number(stored);
+  } catch {}
+  const token = Math.max(now * 1000, last + 1);
+  writePrivateJson(AUTO_TOKEN, dir, BigInt(token));
+  return token;
 }
 
 export function reservationHolds(registry: AutoRegistry, daemonKey: string, token: unknown, now: number = Math.trunc(Date.now() / 1000)): boolean {
@@ -312,8 +321,8 @@ export function reservationHolds(registry: AutoRegistry, daemonKey: string, toke
 export type Reservation = { id: string; token: Token };
 export type AutoUse = { registry: AutoRegistry; reset: boolean; evict: Reservation[]; overCap: boolean; pending: boolean; claim: Token | null };
 
-export function freshToken(now: number): string {
-  return `${now}.${randomBytes(8).toString("hex")}`;
+export function freshToken(now: number): Token {
+  return now * 1000 + randomInt(1000);
 }
 
 export function useAutoSession(

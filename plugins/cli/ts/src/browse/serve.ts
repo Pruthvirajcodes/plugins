@@ -15,7 +15,7 @@ import { loadAnswer } from "./pyjson.ts";
 import type { Secrets } from "../redact.ts";
 import { agentEnv, endpointChoice, endpointKey, envSession, namespaceName, optionsFrom, rootOf, sessionKey, sessionName, sessionOwner, splitUrl, urlsWithSecrets } from "./request.ts";
 import { closeDir } from "../privatefs.ts";
-import { AUTO_SESSION_CAP, checkSocket, deriveAutoSession, EVICT_TOKEN, withoutClaim, withoutSession, NoDaemon, openBrowseDir, osFailure, type Reservation, reservationHolds, resetNotice, settleEviction, type Token, useAutoSession, withRegistry } from "./session.ts";
+import { AUTO_SESSION_CAP, checkSocket, deriveAutoSession, EVICT_TOKEN, withoutClaim, withoutSession, NoDaemon, openBrowseDir, osFailure, type Reservation, reservationHolds, resetNotice, settleEviction, type Token, issueToken, useAutoSession, withRegistry } from "./session.ts";
 import { lockHeld } from "./paths.ts";
 import { truthy as argTruthy } from "./args.ts";
 import { awaitDaemon, type DaemonChoice, DaemonDidNotStart, spawnDaemon } from "./daemon/spawn.ts";
@@ -325,7 +325,7 @@ async function autoSession(root: string, namespace: string, keySource: string, t
     const live = (key: string) => lockHeld(`${key}.lock`, dir.fd);
     try {
       used = registryIn(root, (registry) => {
-        const next = useAutoSession(registry, daemonKey, now(), live);
+        const next = useAutoSession(registry, daemonKey, now(), live, AUTO_SESSION_CAP, () => issueToken(dir.fd, now()));
         return { registry: next.pending ? null : next.registry, value: { reset: next.reset, evict: next.evict, overCap: next.overCap, pending: next.pending, claim: next.claim } };
       });
     } finally {
@@ -343,7 +343,10 @@ async function autoSession(root: string, namespace: string, keySource: string, t
     );
   }
   const victims = used?.evict ?? [];
-  const unsettled = new Set(victims);
+  const unsettled = new Map(victims.map((victim): [Reservation, boolean] => [victim, false]));
+  const settle = (victim: Reservation, closed: boolean): void => {
+    if (registryIn(root, (registry) => ({ registry: settleEviction(registry, victim, closed, now()), value: true })) === true) unsettled.delete(victim);
+  };
   let admitted = false;
   try {
     let refused = false;
@@ -352,8 +355,8 @@ async function autoSession(root: string, namespace: string, keySource: string, t
       const stillReserved = registryIn(root, (registry) => ({ registry: null, value: reservationHolds(registry, victim.id, victim.token, now()) }));
       const closed = stillReserved === true && !signal?.aborted && (await evictSession(root, victim, timeout, call, signal));
       if (!closed) refused = true;
-      registryIn(root, (registry) => ({ registry: settleEviction(registry, victim, closed, now()), value: null }));
-      unsettled.delete(victim);
+      unsettled.set(victim, closed);
+      settle(victim, closed);
     }
     if (signal?.aborted) throw new BrowseError("cancelled", 130, "interrupted");
     if (refused) {
@@ -375,10 +378,8 @@ async function autoSession(root: string, namespace: string, keySource: string, t
     }
     admitted = true;
   } finally {
-    if (!admitted) {
-      for (const victim of unsettled) quietly(() => registryIn(root, (registry) => ({ registry: settleEviction(registry, victim, false, now()), value: null })));
-      if (claim !== null) quietly(() => registryIn(root, (registry) => ({ registry: withoutSession(registry, daemonKey, claim), value: null })));
-    }
+    for (const [victim, closed] of [...unsettled]) quietly(() => settle(victim, closed));
+    if (!admitted && claim !== null) quietly(() => registryIn(root, (registry) => ({ registry: withoutSession(registry, daemonKey, claim), value: null })));
   }
   call.metrics.set("session_auto", true);
   const reset = used?.reset ?? false;

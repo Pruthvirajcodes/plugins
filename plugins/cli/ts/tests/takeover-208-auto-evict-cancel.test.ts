@@ -6,7 +6,7 @@ import "./libc-loaded.ts";
 import { splitGlobals } from "../src/browse/args.ts";
 import { closeFd, takeLock } from "../src/browse/paths.ts";
 import { openPersistentSession } from "../src/browse/serve.ts";
-import { AUTO_SESSION_CAP, type AutoRegistry, freshToken, openBrowseDir, readRegistry, reservedAt, type Token, useAutoSession, withoutClaim, withoutSession, withRegistry, writeRegistry } from "../src/browse/session.ts";
+import { AUTO_SESSION_CAP, type AutoRegistry, freshToken, issueToken, openBrowseDir, readRegistry, reservedAt, type Token, useAutoSession, withoutClaim, withoutSession, withRegistry, writeRegistry } from "../src/browse/session.ts";
 import { closeDir } from "../src/privatefs.ts";
 import { Secrets } from "../src/redact.ts";
 import { Call } from "../src/telemetry.ts";
@@ -193,15 +193,48 @@ test("an independent caller for the same automatic session waits while another c
   await until(() => Object.keys(registryOf(root).claims ?? {}).length === 0, 2_000, "every claim to be released");
 });
 
-test("tokens are never reissued, even within one second, and still say when they were made", () => {
-  const now = 1_800_000_000;
-  const seen = new Set<string>();
-  for (let round = 0; round < 10_000; round += 1) seen.add(freshToken(now));
-  expect(seen.size).toBe(10_000);
-  const token = freshToken(now);
-  expect(token).toMatch(/^1800000000\.[0-9a-f]{16}$/);
-  expect(reservedAt(token)).toBe(now);
-  expect(reservedAt(now * 1000 + 999)).toBe(now);
+test("tokens are JSON numbers the previous build reads, count up across releases, and are never issued twice", async () => {
+  const { root, victim, keys, asked } = await fullOfAutomaticSessions();
+  const now = Math.trunc(Date.now() / 1000);
+  const dir = openBrowseDir(root);
+  const issued: number[] = [];
+  try {
+    for (let round = 0; round < 1_500; round += 1) issued.push(issueToken(dir.fd, now));
+  } finally {
+    closeDir(dir);
+  }
+  expect(new Set(issued).size).toBe(issued.length);
+  expect(issued.every((token, index) => index === 0 || token > (issued[index - 1] as number))).toBe(true);
+  expect(issued[0]).toBeGreaterThanOrEqual(now * 1000);
+  expect(reservedAt(issued[0] as number)).toBeGreaterThanOrEqual(now);
+
+  const { found } = splitGlobals(["--port", "9", "--data-dir", root, "stdio"]);
+  const session = await openPersistentSession(found, new Secrets(), new Call(["stdio"]), null);
+  const stop = new AbortController();
+  const connecting = session.connect(stop.signal).then(
+    () => null,
+    (error: unknown) => error,
+  );
+  await until(() => asked() === 1, 10_000, "the eviction to ask the victim to close");
+  const raw = fs.readFileSync(path.join(root, "Browse", ".auto-sessions.json"), "utf8");
+  const held = (JSON.parse(raw) as { reserved: Record<string, unknown> }).reserved[victim];
+  expect(typeof held).toBe("number");
+  expect(Number.isSafeInteger(held)).toBe(true);
+  expect(Math.floor((held as number) / 1000) - now).toBeLessThan(5);
+  expect(held as number).toBeGreaterThan(issued[issued.length - 1] as number);
+  stop.abort();
+  await connecting;
+  await until(() => !Object.hasOwn(registryOf(root).reserved ?? {}, victim), 2_000, "the reservation to be released");
+
+  const legacy = openBrowseDir(root);
+  try {
+    const registry = readRegistry(legacy.fd);
+    writeRegistry(legacy.fd, { sessions: registry.sessions, evicted: registry.evicted, reserved: registry.reserved ?? {} });
+    expect(issueToken(legacy.fd, now)).toBeGreaterThan(held as number);
+  } finally {
+    closeDir(legacy);
+  }
+  expect(keys.length).toBe(AUTO_SESSION_CAP);
 });
 
 test("a claim belongs to the caller that made it: a same-key caller waits on it, and only the owner's cleanup removes the entry", () => {
