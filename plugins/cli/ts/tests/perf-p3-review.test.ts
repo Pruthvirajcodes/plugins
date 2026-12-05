@@ -725,23 +725,28 @@ describe("PR P3 review hardening regressions", () => {
       }
     });
     try {
-      const child = spawn(CORE, ["browse", "--session", "p3r-r2-drain-s", "--data-dir", srv.dir, "stdio"], {
+      const child = Bun.spawn([CORE, "browse", "--session", "p3r-r2-drain-s", "--data-dir", srv.dir, "stdio"], {
         env: { ...process.env, ARDIA_BROWSE_BUILD: build, ARDIA_TELEMETRY: "off" },
-        stdio: ["pipe", "pipe", "pipe"],
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
       });
       const replies: Record<string, unknown>[] = [];
       let buf = "";
-      let notify: (() => void) | null = null;
-      child.stdout.on("data", (chunk: Buffer) => {
-        buf += chunk.toString("utf8");
-        for (;;) {
-          const nl = buf.indexOf("\n");
-          if (nl < 0) break;
-          replies.push(JSON.parse(buf.slice(0, nl)) as Record<string, unknown>);
-          buf = buf.slice(nl + 1);
+      let notify = null as (() => void) | null;
+      const decoder = new TextDecoder();
+      const pumped = (async () => {
+        for await (const chunk of child.stdout) {
+          buf += decoder.decode(chunk, { stream: true });
+          for (;;) {
+            const nl = buf.indexOf("\n");
+            if (nl < 0) break;
+            replies.push(JSON.parse(buf.slice(0, nl)) as Record<string, unknown>);
+            buf = buf.slice(nl + 1);
+          }
+          notify?.();
         }
-        notify?.();
-      });
+      })();
       const waitForCount = async (n: number) => {
         const deadline = Date.now() + 5000;
         while (replies.length < n && Date.now() < deadline) {
@@ -753,11 +758,13 @@ describe("PR P3 review hardening regressions", () => {
       };
       child.stdin.write(`${JSON.stringify({ id: "old", argv: ["slow"] })}\n`);
       child.stdin.write(`${JSON.stringify({ id: "cls", argv: ["close"] })}\n`);
+      await child.stdin.flush();
       await waitForCount(1);
       child.stdin.write(`${JSON.stringify({ id: "new", argv: ["get", "url"] })}\n`);
-      child.stdin.end();
-      const exitCode = await new Promise<number>((r) => child.once("close", (c) => r(c ?? -1)));
-      expect(exitCode).toBe(0);
+      await child.stdin.flush();
+      await child.stdin.end();
+      const [exitCode, stderr] = await Promise.all([child.exited, new Response(child.stderr).text(), pumped]);
+      expect(exitCode, `signal ${child.signalCode ?? "none"}, replies ${JSON.stringify(replies)}, stderr ${JSON.stringify(stderr.slice(-2000))}`).toBe(0);
       expect(srv.connections()).toBe(2);
       const byId = new Map(replies.map((r) => [r["id"], r]));
       expect(byId.get("cls")?.["ok"]).toBe(true);

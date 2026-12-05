@@ -4,7 +4,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { parseConfig } from "../src/browse/daemon/config.ts";
 import { Daemon } from "../src/browse/daemon/server.ts";
@@ -555,20 +555,18 @@ describe("Wave 7 zero-fork stdio coprocess", () => {
       const readFd = fs.openSync(fifoPath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
       const writeFd = fs.openSync(fifoPath, fs.constants.O_WRONLY);
       try {
-        const child = spawn(CORE, ["browse", "--session", "s-r3", "stdio"], {
+        const child = Bun.spawn([CORE, "browse", "--session", "s-r3", "stdio"], {
           env: { ...process.env, ARDIA_DATA_DIR: srv.dir, ARDIA_BROWSE_BUILD: "w7-r3", NO_COLOR: "1" },
-          stdio: ["pipe", writeFd, "pipe"],
+          stdin: Buffer.from(`${JSON.stringify({ id: "drain-int", argv: ["big"] })}\n`, "utf8"),
+          stdout: writeFd,
+          stderr: "pipe",
         });
         fs.closeSync(writeFd);
         let exited: number | null = null;
-        const exitPromise = new Promise<number | null>((resolve) => {
-          child.once("exit", (code) => {
-            exited = code;
-            resolve(code);
-          });
+        const exitPromise = child.exited.then((code) => {
+          exited = code;
+          return code;
         });
-        child.stdin!.write(`${JSON.stringify({ id: "drain-int", argv: ["big"] })}\n`);
-        child.stdin!.end();
         await new Promise((r) => setTimeout(r, 350));
         expect(exited).toBeNull();
         const t0 = Date.now();
@@ -582,7 +580,10 @@ describe("Wave 7 zero-fork stdio coprocess", () => {
             }, 2000);
           }),
         ]);
-        expect(exitCode).toBe(130);
+        const stderr = await new Response(child.stderr).text();
+        const sigintReport = `exit ${exitCode}, signal ${child.signalCode ?? "none"}, mock daemon received ${srv.stats.receivedLines} requests and sent ${srv.stats.sent} replies, stderr ${JSON.stringify(stderr.slice(-2000))}`;
+        expect(exitCode, sigintReport).toBe(130);
+        expect(child.signalCode, sigintReport).toBeNull();
         expect(Date.now() - t0).toBeLessThan(1500);
       } finally {
         fs.closeSync(readFd);

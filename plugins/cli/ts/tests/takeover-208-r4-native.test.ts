@@ -97,6 +97,8 @@ describe("native stdio caps a string id at exactly 256 decoded UTF-8 bytes, coun
   const cases: [string, string, boolean][] = [
     ["256 ASCII bytes", "a".repeat(256), true],
     ["257 ASCII bytes", "a".repeat(257), false],
+    ["256 escaped ASCII bytes", "\\u0061".repeat(256), true],
+    ["257 escaped ASCII bytes", "\\u0061".repeat(257), false],
     ["128 escaped two-byte characters", "\\u00e9".repeat(128), true],
     ["128 escaped two-byte characters and one more byte", `${"\\u00e9".repeat(128)}a`, false],
     ["85 escaped three-byte characters and one byte", `${"\\u20ac".repeat(85)}a`, true],
