@@ -6,7 +6,7 @@ import "./libc-loaded.ts";
 import { splitGlobals } from "../src/browse/args.ts";
 import { closeFd, takeLock } from "../src/browse/paths.ts";
 import { openPersistentSession } from "../src/browse/serve.ts";
-import { AUTO_SESSION_CAP, type AutoRegistry, freshToken, openBrowseDir, readRegistry, useAutoSession, withoutClaim, withoutSession, writeRegistry } from "../src/browse/session.ts";
+import { AUTO_SESSION_CAP, type AutoRegistry, freshToken, openBrowseDir, readRegistry, reservedAt, type Token, useAutoSession, withoutClaim, withoutSession, withRegistry, writeRegistry } from "../src/browse/session.ts";
 import { closeDir } from "../src/privatefs.ts";
 import { Secrets } from "../src/redact.ts";
 import { Call } from "../src/telemetry.ts";
@@ -28,7 +28,7 @@ async function until(check: () => boolean, ms: number, what: string): Promise<vo
   }
 }
 
-type Victim = { root: string; victim: string; keys: string[]; asked: () => number; tokens: () => string[]; hangUps: () => number };
+type Victim = { root: string; victim: string; keys: string[]; asked: () => number; tokens: () => string[]; hangUps: () => number; answerClose: () => void };
 
 async function fullOfAutomaticSessions(): Promise<Victim> {
   const root = fs.realpathSync(fs.mkdtempSync(path.join("/tmp", "ardia-t208-evict-")));
@@ -59,8 +59,10 @@ async function fullOfAutomaticSessions(): Promise<Victim> {
   const asked: string[] = [];
   let closes = 0;
   const sockets = new Set<net.Socket>();
+  let latest: net.Socket | null = null;
   const server = net.createServer((socket) => {
     sockets.add(socket);
+    latest = socket;
     socket.on("error", () => {});
     socket.on("data", (chunk: Buffer) => asked.push(chunk.toString("utf8")));
     socket.on("close", () => (closes += 1));
@@ -78,8 +80,11 @@ async function fullOfAutomaticSessions(): Promise<Victim> {
     victim,
     keys,
     asked: () => asked.join("").split('"close"').length - 1,
-    tokens: () => [...asked.join("").matchAll(/"evict_token":\s*"(\d+)"/g)].map((match) => match[1] as string),
+    tokens: () => [...asked.join("").matchAll(/"evict_token":\s*"([0-9a-f.]+)"/g)].map((match) => match[1] as string),
     hangUps: () => closes,
+    answerClose: () => {
+      (latest as net.Socket | null)?.end(`${JSON.stringify({ exit: 0, out: "", err: "" })}\n`);
+    },
   };
 }
 
@@ -188,13 +193,15 @@ test("an independent caller for the same automatic session waits while another c
   await until(() => Object.keys(registryOf(root).claims ?? {}).length === 0, 2_000, "every claim to be released");
 });
 
-test("a fresh token never repeats one the registry still holds, even when only one value is left in its second", () => {
+test("tokens are never reissued, even within one second, and still say when they were made", () => {
   const now = 1_800_000_000;
-  const taken = Array.from({ length: 999 }, (_, index) => now * 1000 + index);
-  expect(freshToken(now, taken)).toBe(now * 1000 + 999);
-  const many = new Set<number>();
-  for (let round = 0; round < 500; round += 1) many.add(freshToken(now, many));
-  expect(many.size).toBe(500);
+  const seen = new Set<string>();
+  for (let round = 0; round < 10_000; round += 1) seen.add(freshToken(now));
+  expect(seen.size).toBe(10_000);
+  const token = freshToken(now);
+  expect(token).toMatch(/^1800000000\.[0-9a-f]{16}$/);
+  expect(reservedAt(token)).toBe(now);
+  expect(reservedAt(now * 1000 + 999)).toBe(now);
 });
 
 test("a claim belongs to the caller that made it: a same-key caller waits on it, and only the owner's cleanup removes the entry", () => {
@@ -205,12 +212,12 @@ test("a claim belongs to the caller that made it: a same-key caller waits on it,
   const first = useAutoSession(full, "mine", now, (key) => live.has(key));
   expect(first.evict.length).toBe(1);
   expect(first.claim).not.toBeNull();
-  const claim = first.claim as number;
+  const claim = first.claim as Token;
   expect(first.registry.claims?.["mine"]).toBe(claim);
   const second = useAutoSession(first.registry, "mine", now, (key) => live.has(key));
   expect(second.pending).toBe(true);
   expect(second.registry).toBe(first.registry);
-  expect(withoutSession(first.registry, "mine", claim + 1)).toBe(first.registry);
+  expect(withoutSession(first.registry, "mine", freshToken(now))).toBe(first.registry);
   const cleaned = withoutSession(first.registry, "mine", claim);
   expect(Object.hasOwn(cleaned.sessions, "mine")).toBe(false);
   expect(Object.hasOwn(cleaned.claims ?? {}, "mine")).toBe(false);
@@ -220,4 +227,50 @@ test("a claim belongs to the caller that made it: a same-key caller waits on it,
   expect(useAutoSession(admitted, "mine", now, (key) => live.has(key)).pending).toBe(false);
   const expired = useAutoSession(first.registry, "mine", now + 1000, (key) => live.has(key));
   expect(expired.pending).toBe(false);
+});
+
+test("an eviction that throws releases the caller's claim, its entry and the victim's reservation", async () => {
+  const { root, victim, keys } = await fullOfAutomaticSessions();
+  process.env["AGENT_BROWSER_DEFAULT_TIMEOUT"] = "not a number";
+  const { found } = splitGlobals(["--port", "9", "--data-dir", root, "stdio"]);
+  const session = await openPersistentSession(found, new Secrets(), new Call(["stdio"]), null);
+  const stop = new AbortController();
+  cleanups.push(() => stop.abort());
+  const failure = await session.connect(stop.signal).then(
+    () => null,
+    (error: unknown) => error,
+  );
+  expect(failure).not.toBeNull();
+  const registry = registryOf(root);
+  expect(registry.claims ?? {}).toEqual({});
+  expect(Object.hasOwn(registry.reserved ?? {}, victim)).toBe(false);
+  expect(Object.keys(registry.sessions).filter((key) => !keys.includes(key))).toEqual([]);
+  expect(Object.hasOwn(registry.sessions, victim)).toBe(true);
+});
+
+test("a caller whose claim was taken over while it evicted fails without starting a session, and leaves the new owner's entry", async () => {
+  const { root, keys, asked, answerClose } = await fullOfAutomaticSessions();
+  const { found } = splitGlobals(["--port", "9", "--data-dir", root, "stdio"]);
+  const session = await openPersistentSession(found, new Secrets(), new Call(["stdio"]), null);
+  const stop = new AbortController();
+  cleanups.push(() => stop.abort());
+  const connecting = session.connect(stop.signal).then(
+    () => "connected",
+    (error: unknown) => String(error),
+  );
+  await until(() => asked() === 1, 10_000, "the eviction to ask the victim to close");
+  const own = Object.keys(registryOf(root).sessions).find((key) => !keys.includes(key)) as string;
+  const takeover = freshToken(Math.trunc(Date.now() / 1000));
+  const dir = openBrowseDir(root);
+  try {
+    withRegistry(dir, (registry) => ({ registry: { ...registry, claims: { ...(registry.claims ?? {}), [own]: takeover } }, value: null }));
+  } finally {
+    closeDir(dir);
+  }
+  answerClose();
+  const outcome = await connecting;
+  expect(outcome).toContain("took over");
+  const registry = registryOf(root);
+  expect(registry.claims?.[own]).toBe(takeover);
+  expect(Object.hasOwn(registry.sessions, own)).toBe(true);
 });

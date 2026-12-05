@@ -6,7 +6,9 @@ export function listenPrivate(server: net.Server, sockPath: string): Promise<voi
   return new Promise<void>((resolve, reject) => {
     let staging: string | null = null;
     const fail = (error: unknown) => {
-      if (staging !== null) fs.rmSync(staging, { recursive: true, force: true });
+      try {
+        if (staging !== null) fs.rmSync(staging, { recursive: true, force: true });
+      } catch {}
       reject(error);
     };
     try {
