@@ -69,8 +69,10 @@ time awaits `proc.stdin.flush()` after each write and before `end()`.
 Nothing passes `"pipe"` past stdio 2 to `node:child_process` (`stdio: [.., .., .., "pipe"]`, `child.stdio[3]`). Bun 1.3
 wraps that descriptor in a socket that closes it, and its subprocess closes the same number again when it's garbage
 collected, by which time the number belongs to something else: a folder, a socket, Bun's own kqueue.
-`tests/no-extra-child-pipes.test.ts` fails on any such spawn. To hand a child a descriptor past 2, redirect it from one
-of 0-2 in a shell (`sh -c 'exec "$0" daemon 3>&1 1>&2'`).
+`tests/no-extra-child-pipes.test.ts` parses every file under `ts/src` and `ts/tests` with the TypeScript compiler and
+fails on a `stdio` option whose array has `"pipe"` past index 2, or on `stdio[3]` and later read as `.stdio[n]`,
+`.stdio?.[n]` or `["stdio"][n]`. To hand a child a descriptor past 2, redirect it from one of 0-2 in a shell, with the
+program as the shell's `$0`: `sh -c 'exec "$0" daemon 3>&1 1>&2' /path/to/ardia-core`.
 
 The command and Ardia talk over the control socket, whose protocol both sides check at `hello`
 (`ts/src/protocol.ts` `PROTOCOL`, `MIN_APP_PROTOCOL`; ardia's `automationMethods.ts` `PROTOCOL`,

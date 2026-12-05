@@ -49,6 +49,7 @@ describe("Wave 4 cold daemon readiness pipe", () => {
     const data = path.join(root, "data");
     fs.mkdirSync(data, { mode: 0o700 });
     const dir = browseDir(data);
+    let child: Bun.Subprocess<Buffer, "pipe", number> | null = null;
     try {
       const directKey = keyOf("ready-byte");
       const directCfg = config(data, "ready-byte");
@@ -56,14 +57,17 @@ describe("Wave 4 cold daemon readiness pipe", () => {
       const logFd = openPrivateFile(`${directKey}.log`, dir, O_WRONLY | O_CREAT | O_TRUNC);
       const choice = tsChoice();
       if (choice.kind !== "ts") throw new Error("expected ts daemon choice");
-      const child = Bun.spawn(["/bin/sh", "-c", 'exec "$0" daemon 3>&1 1>&2', choice.program], {
-        stdin: Buffer.from(dumps(directCfg, "spaced"), "utf8"),
-        stdout: "pipe",
-        stderr: logFd,
-        detached: true,
-        cwd: "/",
-      });
-      closeFd(logFd);
+      try {
+        child = Bun.spawn(["/bin/sh", "-c", 'exec "$0" daemon 3>&1 1>&2', choice.program], {
+          stdin: Buffer.from(dumps(directCfg, "spaced"), "utf8"),
+          stdout: "pipe",
+          stderr: logFd,
+          detached: true,
+          cwd: "/",
+        });
+      } finally {
+        closeFd(logFd);
+      }
       child.unref();
       let timer: ReturnType<typeof setTimeout> | undefined;
       const gotSignal = await Promise.race([
@@ -86,6 +90,15 @@ describe("Wave 4 cold daemon readiness pipe", () => {
       const failure = await awaitDaemon(dir, badKey, badSpawn, () => connectSession(data, badKey)).catch((error: unknown) => error);
       expect(failure).toBeInstanceOf(DaemonDidNotStart);
     } finally {
+      const started = child;
+      if (started !== null && started.exitCode === null && started.signalCode === null) {
+        try {
+          process.kill(-started.pid, "SIGKILL");
+        } catch {
+          started.kill("SIGKILL");
+        }
+        await started.exited;
+      }
       closeFd(dir);
     }
   });
