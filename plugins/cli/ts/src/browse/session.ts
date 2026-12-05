@@ -4,7 +4,7 @@ import { existsSync, constants as fsConstants, lstatSync, readFileSync, realpath
 import { readPrivateJson, writePrivateJson } from "./paths.ts";
 import { constants } from "node:os";
 import { codeOf, errnoOf, join, uid } from "../paths.ts";
-import { close, type Dir, O_CREAT, O_RDONLY, O_RDWR, openPrivate, openPrivateFile, PathError } from "../privatefs.ts";
+import { close, type Dir, O_CREAT, O_RDONLY, O_RDWR, openPrivate, openPrivateFile, PathError, readPrivate } from "../privatefs.ts";
 import { BrowseError, PythonCrash } from "./errors.ts";
 import { osCrash } from "../crash.ts";
 import { pythonOsError } from "../printable.ts";
@@ -300,14 +300,33 @@ export function reservedAt(token: Token): number {
 
 export const AUTO_TOKEN = ".auto-token";
 
+const TOKEN_TEXT = /^(0|[1-9][0-9]*)$/;
+
+function tokenFailure(why: string): BrowseError {
+  return new BrowseError(`The automatic session token counter (Browse/${AUTO_TOKEN}) ${why}; move it away to reset it`, 1, "session_registry");
+}
+
 export function issueToken(dir: number, now: number): Token {
-  let last = 0;
+  let raw: Buffer | undefined;
   try {
-    const stored = readPrivateJson(AUTO_TOKEN, dir);
-    if (typeof stored === "bigint" || typeof stored === "number") last = Number(stored);
-  } catch {}
+    raw = readPrivate(AUTO_TOKEN, { fd: dir }, 64);
+  } catch (error) {
+    throw tokenFailure(`couldn't be read (${codeOf(error) ?? String(error)})`);
+  }
+  let last = 0;
+  if (raw !== undefined) {
+    const text = raw.toString("utf8");
+    if (!TOKEN_TEXT.test(text)) throw tokenFailure("doesn't hold a whole number");
+    last = Number(text);
+    if (!Number.isSafeInteger(last)) throw tokenFailure("is past the largest token");
+  }
   const token = Math.max(now * 1000, last + 1);
-  writePrivateJson(AUTO_TOKEN, dir, BigInt(token));
+  if (!Number.isSafeInteger(token) || token <= last) throw tokenFailure("is past the largest token");
+  try {
+    writePrivateJson(AUTO_TOKEN, dir, BigInt(token));
+  } catch (error) {
+    throw tokenFailure(`couldn't be written (${codeOf(error) ?? String(error)})`);
+  }
   return token;
 }
 

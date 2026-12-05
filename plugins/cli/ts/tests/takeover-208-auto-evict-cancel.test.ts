@@ -1,12 +1,13 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import "./libc-loaded.ts";
 import { splitGlobals } from "../src/browse/args.ts";
+import { BrowseError } from "../src/browse/errors.ts";
 import { closeFd, takeLock } from "../src/browse/paths.ts";
 import { openPersistentSession } from "../src/browse/serve.ts";
-import { AUTO_SESSION_CAP, type AutoRegistry, freshToken, issueToken, openBrowseDir, readRegistry, reservedAt, type Token, useAutoSession, withoutClaim, withoutSession, withRegistry, writeRegistry } from "../src/browse/session.ts";
+import { AUTO_SESSION_CAP, AUTO_TOKEN, type AutoRegistry, issueToken, openBrowseDir, readRegistry, reservedAt, type Token, useAutoSession, withoutClaim, withoutSession, withRegistry, writeRegistry } from "../src/browse/session.ts";
 import { closeDir } from "../src/privatefs.ts";
 import { Secrets } from "../src/redact.ts";
 import { Call } from "../src/telemetry.ts";
@@ -250,7 +251,7 @@ test("a claim belongs to the caller that made it: a same-key caller waits on it,
   const second = useAutoSession(first.registry, "mine", now, (key) => live.has(key));
   expect(second.pending).toBe(true);
   expect(second.registry).toBe(first.registry);
-  expect(withoutSession(first.registry, "mine", freshToken(now))).toBe(first.registry);
+  expect(withoutSession(first.registry, "mine", claim + 1)).toBe(first.registry);
   const cleaned = withoutSession(first.registry, "mine", claim);
   expect(Object.hasOwn(cleaned.sessions, "mine")).toBe(false);
   expect(Object.hasOwn(cleaned.claims ?? {}, "mine")).toBe(false);
@@ -293,7 +294,7 @@ test("a caller whose claim was taken over while it evicted fails without startin
   );
   await until(() => asked() === 1, 10_000, "the eviction to ask the victim to close");
   const own = Object.keys(registryOf(root).sessions).find((key) => !keys.includes(key)) as string;
-  const takeover = freshToken(Math.trunc(Date.now() / 1000));
+  const takeover = (registryOf(root).claims?.[own] as number) + 1;
   const dir = openBrowseDir(root);
   try {
     withRegistry(dir, (registry) => ({ registry: { ...registry, claims: { ...(registry.claims ?? {}), [own]: takeover } }, value: null }));
@@ -306,4 +307,99 @@ test("a caller whose claim was taken over while it evicted fails without startin
   const registry = registryOf(root);
   expect(registry.claims?.[own]).toBe(takeover);
   expect(Object.hasOwn(registry.sessions, own)).toBe(true);
+});
+
+describe("the token counter fails closed instead of starting over", () => {
+  const counterRoot = () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join("/tmp", "ardia-t208-token-")));
+    cleanups.push(() => {
+      fs.chmodSync(path.join(root, "Browse"), 0o700);
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+    fs.chmodSync(root, 0o700);
+    fs.mkdirSync(path.join(root, "Browse"), { mode: 0o700 });
+    return root;
+  };
+  const issueIn = (root: string) => {
+    const dir = openBrowseDir(root);
+    try {
+      return issueToken(dir.fd, 1_800_000_000);
+    } finally {
+      closeDir(dir);
+    }
+  };
+  const refusal = (root: string) => {
+    try {
+      issueIn(root);
+    } catch (error) {
+      return error;
+    }
+    return null;
+  };
+
+  test("a missing counter starts at the current second", () => {
+    const root = counterRoot();
+    expect(issueIn(root)).toBe(1_800_000_000_000);
+    expect(issueIn(root)).toBe(1_800_000_000_001);
+  });
+
+  for (const [label, text] of [
+    ["text", "abc"],
+    ["a fraction", "1800000000000.5"],
+    ["a negative number", "-1"],
+    ["leading zeros", "007"],
+    ["trailing space", "1800000000000 "],
+    ["an unsafe integer", "9007199254740993"],
+    ["the largest safe integer, with no room left", String(Number.MAX_SAFE_INTEGER)],
+  ] as const) {
+    test(`a counter holding ${label} is refused and left as it was`, () => {
+      const root = counterRoot();
+      const file = path.join(root, "Browse", AUTO_TOKEN);
+      fs.writeFileSync(file, text, { mode: 0o600 });
+      const error = refusal(root);
+      expect(error).toBeInstanceOf(BrowseError);
+      expect((error as BrowseError).code).toBe("session_registry");
+      expect(fs.readFileSync(file, "utf8")).toBe(text);
+    });
+  }
+
+  test("a counter that can't be read is refused, not treated as missing", () => {
+    const root = counterRoot();
+    fs.mkdirSync(path.join(root, "Browse", AUTO_TOKEN), { mode: 0o700 });
+    const error = refusal(root);
+    expect(error).toBeInstanceOf(BrowseError);
+    expect((error as BrowseError).code).toBe("session_registry");
+    expect(fs.statSync(path.join(root, "Browse", AUTO_TOKEN)).isDirectory()).toBe(true);
+  });
+
+  test("a counter that can't be written is refused, and keeps its value", () => {
+    const root = counterRoot();
+    const file = path.join(root, "Browse", AUTO_TOKEN);
+    fs.writeFileSync(file, "1800000000005", { mode: 0o600 });
+    fs.chmodSync(path.join(root, "Browse"), 0o500);
+    const error = refusal(root);
+    fs.chmodSync(path.join(root, "Browse"), 0o700);
+    expect(error).toBeInstanceOf(BrowseError);
+    expect((error as BrowseError).code).toBe("session_registry");
+    expect(fs.readFileSync(file, "utf8")).toBe("1800000000005");
+  });
+});
+
+test("an admission whose token counter is corrupt fails without reserving a victim or registering itself", async () => {
+  const { root, victim, keys, asked } = await fullOfAutomaticSessions();
+  fs.writeFileSync(path.join(root, "Browse", AUTO_TOKEN), "not a number", { mode: 0o600 });
+  const { found } = splitGlobals(["--port", "9", "--data-dir", root, "stdio"]);
+  const session = await openPersistentSession(found, new Secrets(), new Call(["stdio"]), null);
+  const stop = new AbortController();
+  cleanups.push(() => stop.abort());
+  const failure = await session.connect(stop.signal).then(
+    () => null,
+    (error: unknown) => error,
+  );
+  expect(failure).toBeInstanceOf(BrowseError);
+  expect((failure as BrowseError).code).toBe("session_registry");
+  expect(asked()).toBe(0);
+  const registry = registryOf(root);
+  expect(Object.hasOwn(registry.reserved ?? {}, victim)).toBe(false);
+  expect(Object.keys(registry.sessions).filter((key) => !keys.includes(key))).toEqual([]);
 });
