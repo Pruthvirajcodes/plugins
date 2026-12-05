@@ -66,6 +66,12 @@ userspace buffer, reports them as written, and `end()` can close the pipe before
 empty stdin and EOF. The stdin of `node:child_process` in Bun is the same FileSink. A test that writes to a child over
 time awaits `proc.stdin.flush()` after each write and before `end()`.
 
+Nothing passes `"pipe"` past stdio 2 to `node:child_process` (`stdio: [.., .., .., "pipe"]`, `child.stdio[3]`). Bun 1.3
+wraps that descriptor in a socket that closes it, and its subprocess closes the same number again when it's garbage
+collected, by which time the number belongs to something else: a folder, a socket, Bun's own kqueue.
+`tests/no-extra-child-pipes.test.ts` fails on any such spawn. To hand a child a descriptor past 2, redirect it from one
+of 0-2 in a shell (`sh -c 'exec "$0" daemon 3>&1 1>&2'`).
+
 The command and Ardia talk over the control socket, whose protocol both sides check at `hello`
 (`ts/src/protocol.ts` `PROTOCOL`, `MIN_APP_PROTOCOL`; ardia's `automationMethods.ts` `PROTOCOL`,
 `MIN_CLIENT_PROTOCOL`): raise your minimum when you need the other side's newer behaviour, and the mismatch says which

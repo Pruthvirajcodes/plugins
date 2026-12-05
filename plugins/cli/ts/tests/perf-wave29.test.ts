@@ -470,29 +470,31 @@ describe("Wave 29: direct thin-client daemon spawn and deferred command load", (
         ws: null,
         data_dir: null,
       });
-      const res = await new Promise<{ byte: string; code: number | null; signal: string | null }>((resolve) => {
-        const child = spawn(CORE, ["daemon"], { stdio: ["pipe", "pipe", "pipe", "pipe"], cwd: "/", env: { ...process.env } });
-        const killChild = () => {
-          try {
-            child.kill("SIGKILL");
-          } catch {}
-        };
-        const timer = setTimeout(killChild, 8000);
-        cleanups.push(killChild);
-        let byte = "";
-        child.stdio[3]?.once("data", (d) => {
-          byte = d.toString("utf8");
-          child.kill("SIGTERM");
-        });
-        child.on("exit", (code, signal) => {
-          clearTimeout(timer);
-          resolve({ byte, code, signal });
-        });
-        child.stdin.end(cfg);
+      const child = Bun.spawn(["/bin/sh", "-c", 'exec "$0" daemon 3>&1 1>&2', CORE], {
+        stdin: Buffer.from(cfg, "utf8"),
+        stdout: "pipe",
+        stderr: "pipe",
+        cwd: "/",
+        env: { ...process.env },
       });
-      expect(res.byte).toBe("R");
-      expect(res.signal).toBeNull();
-      expect(res.code).toBe(0);
+      const killChild = () => {
+        try {
+          child.kill("SIGKILL");
+        } catch {}
+      };
+      const timer = setTimeout(killChild, 8000);
+      cleanups.push(killChild);
+      const reader = child.stdout.getReader();
+      const first = await reader.read();
+      const byte = first.done ? "" : new TextDecoder().decode(first.value);
+      if (byte.length > 0) child.kill("SIGTERM");
+      reader.releaseLock();
+      const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+      clearTimeout(timer);
+      const res = { byte, code, signal: child.signalCode ?? null, stderr };
+      expect(res.byte, res.stderr).toBe("R");
+      expect(res.signal, res.stderr).toBeNull();
+      expect(res.code, res.stderr).toBe(0);
       expect(fs.existsSync(path.join(data, "Browse", `${key}.sock`))).toBe(false);
       expect(fs.existsSync(path.join(data, "Browse", `${key}.json`))).toBe(false);
     }

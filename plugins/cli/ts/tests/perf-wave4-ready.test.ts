@@ -1,5 +1,4 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -57,25 +56,24 @@ describe("Wave 4 cold daemon readiness pipe", () => {
       const logFd = openPrivateFile(`${directKey}.log`, dir, O_WRONLY | O_CREAT | O_TRUNC);
       const choice = tsChoice();
       if (choice.kind !== "ts") throw new Error("expected ts daemon choice");
-      const child = spawn(choice.program, ["daemon"], { stdio: ["pipe", logFd, logFd, "pipe"], detached: true, cwd: "/" });
-      closeFd(logFd);
-      const pipe = child.stdio[3] as NodeJS.ReadableStream;
-      const chunks: Buffer[] = [];
-      const gotSignal = new Promise<string>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error("timed out waiting for ready byte")), 10_000);
-        pipe.on("data", (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
-        pipe.once("end", () => {
-          clearTimeout(timer);
-          resolve(Buffer.concat(chunks).toString("utf8"));
-        });
-        pipe.once("error", (error) => {
-          clearTimeout(timer);
-          reject(error);
-        });
+      const child = Bun.spawn(["/bin/sh", "-c", 'exec "$0" daemon 3>&1 1>&2', choice.program], {
+        stdin: Buffer.from(dumps(directCfg, "spaced"), "utf8"),
+        stdout: "pipe",
+        stderr: logFd,
+        detached: true,
+        cwd: "/",
       });
-      child.stdin?.end(dumps(directCfg, "spaced"));
+      closeFd(logFd);
       child.unref();
-      expect(await gotSignal).toBe("R");
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const gotSignal = await Promise.race([
+        new Response(child.stdout).text(),
+        new Promise<string>((resolve) => {
+          timer = setTimeout(() => resolve("timed out waiting for the ready byte"), 10_000);
+        }),
+      ]);
+      clearTimeout(timer);
+      expect(gotSignal).toBe("R");
       const directSock = await connectSession(data, directKey);
       expect(directSock).not.toBeNull();
       directSock?.destroy();
