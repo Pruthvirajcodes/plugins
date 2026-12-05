@@ -34,6 +34,16 @@ export class Node {
 
 export type AxNode = Record<string, unknown>;
 
+export type Lineage = { backend: number; up: Lineage | null };
+export const lineages = new WeakMap<Node, Lineage>();
+export const MAX_ANCESTRY = 16;
+
+export function ancestryOf(node: Node): number[] {
+  const out: number[] = [];
+  for (let at = lineages.get(node) ?? null; at !== null && out.length < MAX_ANCESTRY; at = at.up) out.push(at.backend);
+  return out;
+}
+
 export function axValue(item: unknown): string {
   if (!truthy(item)) return "";
   const value = get(item, "value");
@@ -77,15 +87,21 @@ export function buildTree(axNodes: readonly AxNode[], scopeBackend: number | nul
     if (scoped.length === 0) return [];
     roots = scoped;
   }
-  const convert = (raw: AxNode): Node[] => {
+  const placed = (node: Node, up: Lineage | null): Node => {
+    if (up !== null) lineages.set(node, up);
+    return node;
+  };
+  const convert = (raw: AxNode, up: Lineage | null): Node[] => {
     const role = axValue(raw.role);
-    if (Object.hasOwn(VALUE_FIELDS, role) && !truthy(raw.ignored)) return [valueField(raw, role)];
+    if (Object.hasOwn(VALUE_FIELDS, role) && !truthy(raw.ignored)) return [placed(valueField(raw, role), up)];
+    const own = backendOf(raw);
+    const here = own === null ? up : { backend: own, up };
     const children: Node[] = [];
     const childIds = raw.childIds;
     if (truthy(childIds) && Array.isArray(childIds)) {
       for (const childId of childIds) {
         const child = byId.get(childId);
-        if (child !== undefined) for (const converted of convert(child)) children.push(converted);
+        if (child !== undefined) for (const converted of convert(child, here)) children.push(converted);
       }
     }
     if (truthy(raw.ignored) || SKIPPED.has(role)) return children;
@@ -95,10 +111,20 @@ export function buildTree(axNodes: readonly AxNode[], scopeBackend: number | nul
     const node = new Node(shownRole, clipped(name), clipped(axValue(raw.value)), props, backendOf(raw), children);
     const backend = raw.backendDOMNodeId ?? null;
     if (LIFTED.has(shownRole) && !name && scopeBackend !== backend) node.role = "generic";
-    return [node];
+    return [placed(node, up)];
+  };
+  const above = (raw: AxNode): Lineage | null => {
+    const chain: number[] = [];
+    for (let at = byId.get(raw.parentId); at !== undefined && chain.length < MAX_ANCESTRY; at = byId.get(at.parentId)) {
+      const backend = backendOf(at);
+      if (backend !== null) chain.push(backend);
+    }
+    let up: Lineage | null = null;
+    for (let index = chain.length - 1; index >= 0; index -= 1) up = { backend: chain[index] as number, up };
+    return up;
   };
   const out: Node[] = [];
-  for (const root of roots) for (const node of convert(root)) out.push(node);
+  for (const root of roots) for (const node of convert(root, above(root))) out.push(node);
   const flat: Node[] = [];
   for (const node of out) {
     if (node.role === "RootWebArea" || node.role === "WebArea") flat.push(...node.children);

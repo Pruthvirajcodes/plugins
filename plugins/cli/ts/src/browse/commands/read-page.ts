@@ -76,6 +76,12 @@ export async function pageScope(page: Page, frame: string): Promise<string> {
 
 export async function cmdRead(ctx: Ctx, argv: string[]): Promise<Result> {
   const [options, args] = parse(argv, pages.flags(), pages.ALIASES);
+  pages.refuseAutoConflicts(options);
+  if (options["auto"]) {
+    if (options["data"]) throw new Usage("--auto reads pages over HTTP, so it can't go with --data, which reads this tab's embedded JSON; drop one of them");
+    if (scrolls(options)) throw new Usage("--auto reads pages over HTTP, so it can't go with --scroll, which scrolls this tab's list; drop one of them");
+    if (!pages.wantsPages(options, args)) throw new Usage("read --auto needs URLs to read (or --stdin), or --links <pattern>");
+  }
   if (options["data"]) {
     if (args.length || options["links"] !== undefined) throw new Usage("read --data reads this tab's embedded JSON; open the page first, then run `read --data`");
     const page = await ctx.state.page();

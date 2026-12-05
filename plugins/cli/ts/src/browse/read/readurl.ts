@@ -77,7 +77,12 @@ function resolveHref(raw: string | null, baseUrl: string): string | null {
   try {
     parsed = baseUrl ? new URL(trimmed, baseUrl) : new URL(trimmed);
   } catch {}
-  if (parsed !== null) return LINK_SCHEMES.has(parsed.protocol) ? linkDestination(parsed.href) : null;
+  if (parsed !== null) {
+    if (!LINK_SCHEMES.has(parsed.protocol)) return null;
+    parsed.username = "";
+    parsed.password = "";
+    return linkDestination(parsed.href);
+  }
   if (/^[a-z][a-z0-9+.-]*:/iu.test(trimmed.replace(/[\u0000-\u0020]/gu, ""))) return null;
   return linkDestination(trimmed.replace(/\s+/gu, "%20"));
 }
@@ -352,6 +357,48 @@ export function extractHtml(html: string, readable = false, keepChrome = false, 
   extractor.feed(html);
   const content = extractor.text();
   return { content, title: pyStrip(collapseSpaces(extractor.title)) };
+}
+
+export function htmlLinks(html: string, pageUrl: string): string[] {
+  let base: string | null = null;
+  let templates = 0;
+  const hrefs: string[] = [];
+  const take = (tag: string, attrs: Attr[]) => {
+    if (templates > 0) return;
+    const href = attrValue(attrs, "href");
+    if (href === null) return;
+    if (tag === "base") base ??= pyStrip(href);
+    else if (tag === "a") hrefs.push(pyStrip(href));
+  };
+  const parser = new HTMLParser({
+    starttag: (tag, attrs) => {
+      take(tag, attrs);
+      if (tag === "template") templates += 1;
+    },
+    startendtag: (tag, attrs) => {
+      take(tag, attrs);
+      if (tag === "template") templates += 1;
+    },
+    endtag: (tag) => {
+      if (tag === "template" && templates > 0) templates -= 1;
+    },
+  });
+  parser.feed(html);
+  parser.close();
+  let resolved = pageUrl;
+  if (base !== null) {
+    try {
+      resolved = new URL(base, pageUrl).href;
+    } catch {}
+  }
+  const out: string[] = [];
+  for (const href of hrefs) {
+    try {
+      const url = new URL(href, resolved);
+      if (url.protocol === "http:" || url.protocol === "https:") out.push(url.href);
+    } catch {}
+  }
+  return out;
 }
 
 export function sections(markdown: string): [string, string[]][] {

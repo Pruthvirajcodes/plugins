@@ -97,7 +97,7 @@ describe("an unconfirmed replay never presses Escape", () => {
 });
 
 describe("one lookup per hop", () => {
-  test("a guarded fetch resolves each hop's name exactly once, redirects included", async () => {
+  test("a guarded fetch resolves each hop's name at most once and reuses the home address it pinned", async () => {
     let port = 0;
     const server = Bun.serve({
       port: 0,
@@ -115,7 +115,7 @@ describe("one lookup per hop", () => {
     expect(pinned).toEqual({ url: `http://docs.local-test:${port}/start`, address: "127.0.0.1" });
     lookups.length = 0;
     const code = await codeOf(fetchUrl(`http://docs.local-test:${port}/start`, 2, "text/plain", "skip", guard));
-    expect(lookups).toEqual(["docs.local-test", "next.local-test"]);
+    expect(lookups).toEqual(["next.local-test"]);
     expect(code).toBe("unsafe_address");
   });
 });

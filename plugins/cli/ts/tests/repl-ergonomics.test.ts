@@ -320,7 +320,7 @@ describe("target-bound Page handles, multi-tab helpers, fast allTexts and snapsh
       expect(val["fallback"]).toEqual([
         { url: "https://docs.test/a", finalUrl: "https://docs.test/a", ok: true, title: "Doc", content: "abcd", text: "abcd", chars: 6, truncated: true, error: null },
       ]);
-      expect(t3.requests.some((r) => Array.isArray(r["argv"]) && r["argv"][0] === "select" && r["argv"][2] === "opt-b")).toBe(true);
+      expect(t3.requests.some((r) => Array.isArray(r["argv"]) && r["argv"][0] === "select" && r["argv"][2] === "--index" && r["argv"][3] === "1")).toBe(true);
       expect(t3.requests.some((r) => Array.isArray(r["argv"]) && r["argv"][0] === "tab" && r["argv"][1] === "close" && r["argv"][2] === "T9")).toBe(true);
 
       runner.send({ type: "closed", targets: ["T1"] });
@@ -1262,8 +1262,9 @@ describe("server-side target isolation, borrowed tab safety, reactions, get text
       expect(state.current).toBe("T_OWN");
       expect(String(out["failedMsg"])).toContain("taken");
       expect(closedTargets).toContain("T_NEW_10");
-      expect(closedTargets).toContain("T_NEW_11");
+      expect(closedTargets).not.toContain("T_NEW_11");
       expect(state.targetInfos.has("T_NEW_11")).toBe(false);
+      expect(state.labels.get("taken")).toBe("T_OWN");
     } finally {
       dropRepl(state);
     }

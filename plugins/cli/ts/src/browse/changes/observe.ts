@@ -20,16 +20,16 @@ import { Refs } from "../state/refs.ts";
 import { activeTarget, type Listener, type State } from "../state/state.ts";
 import { monotonic, waitWake } from "../state/wait.ts";
 import { tokenHex } from "../tokens.ts";
-import { backendsOf } from "../snapshot/collect.ts";
+import { backendsOf, collectedTitles, linkUrls, sameIdentity } from "../snapshot/collect.ts";
 import { capture, readableType, type WatchLike } from "../flows/flowlog.ts";
 import { hint } from "../flows/flows.ts";
 import { noteHeader } from "../../notes-files.ts";
 import { pageSite } from "../../notes.ts";
 import { background, knownCollector } from "./background.ts";
 import { cleanUrl } from "./urls.ts";
-import { diff, freshRows, moved, NAVIGATED_TEXT, OPENED_TEXT, type Report, type TextBlock, type View, type Write } from "./report.ts";
+import { chromeLinks, diff, foldsArrivalChrome, foldSameOriginChrome, freshRows, moved, NAVIGATED_TEXT, OPENED_TEXT, type Report, type TextBlock, type View, type Write } from "./report.ts";
 import { addsText, asData, openedAnchors, renderReport } from "./text.ts";
-import { markShown, remember, view, viewFrame } from "./views.ts";
+import { markBack, markShown, noteShownRows, remember, titleOf, view, viewFrame, viewOf } from "./views.ts";
 
 async function collect(state: State, page: Page): Promise<Node[]> {
   const snapshots = Refs.snapshots;
@@ -1122,37 +1122,96 @@ export async function settled<T>(page: Page, run: () => Promise<T>, fast = false
   }
 }
 
-export async function arrival(ctx: Ctx, page: Page, cameFrom: string): Promise<Report | null> {
+export async function arrival(ctx: Ctx, page: Page, cameFrom: string, priorView: View | null = null): Promise<Report | null> {
   const state = ctx.state;
   let nodes: Node[];
   let after: View;
+  let report: Report;
+  const journal = state.beginRefJournal(page);
+  let committed = false;
   try {
     await page.refreshFrames();
+    const frame = viewFrame(state, page);
+    const url = page.url;
+    const loader = page.loader(frame);
     nodes = await collect(state, page);
+    await readChromeDestinations(page, nodes);
+    const title = collectedTitles.get(nodes) ?? (await titleOf(page));
+    if ((await page.settledFrames()) === null) return null;
+    const textFrames = new Map<string, { loader: string | null; session: string | null }>();
+    const unchanged: TextGuard = Object.assign(
+      () => {
+        sameIdentity(page, nodes);
+        if (viewFrame(state, page) !== frame || page.url !== url || page.loader(frame) !== loader) throw new BrowseError(ARRIVAL_MOVED, null, "document_changed");
+        for (const [read, seen] of textFrames) {
+          if (!page.frames.has(read) || page.loader(read) !== seen.loader || page.sessionFor(read) !== seen.session) throw new BrowseError(ARRIVAL_MOVED, null, "document_changed");
+        }
+      },
+      {
+        reading: (read: string) => {
+          if (!textFrames.has(read)) textFrames.set(read, { loader: page.loader(read), session: page.sessionFor(read) });
+        },
+      },
+    );
+    unchanged();
+    after = viewOf(state, page, nodes, title);
+    report = diff(null, after);
+    if (foldsArrivalChrome(priorView, after.url, after.loader)) {
+      const { chromePrefix, chromeSuffix } = foldSameOriginChrome(priorView, report.added, after.url);
+      if (chromePrefix > 0) report.chromePrefix = chromePrefix;
+      if (chromeSuffix > 0) report.chromeSuffix = chromeSuffix;
+    }
+    markBack(state, report);
+    await addText(ctx, page, nodes, report, null, unchanged);
+    if ((await page.settledFrames()) === null) throw new BrowseError(ARRIVAL_MOVED, null, "document_changed");
+    unchanged();
+    report.notes = arrivalNotes(state, { ...errorView(page), url: cameFrom }, after);
+    state.views.set(page.targetId, after);
     adoptRefs(state, page, nodes);
-    after = await remember(state, page, nodes);
+    const batch = batches.get(state);
+    if (batch !== undefined) batch.current = { page, view: after, frame, loader, navigations: page.navigations };
+    noteShownRows(state, report, after);
+    committed = true;
   } catch (error) {
     if (error instanceof ConnectionLost || !(error instanceof BrowseError)) throw error;
     return null;
+  } finally {
+    state.endRefJournal(journal, committed);
   }
-  const batch = batches.get(state);
-  if (batch !== undefined) {
-    const frame = viewFrame(state, page);
-    batch.current = { page, view: after, frame, loader: page.loader(frame), navigations: page.navigations };
-  }
-  const report = diff(null, after);
-  report.notes = arrivalNotes(state, { ...errorView(page), url: cameFrom }, after);
-  markShown(state, report, after);
-  await addText(ctx, page, nodes, report, null);
   flag("open_report", true);
   return report;
+}
+
+async function readChromeDestinations(page: Page, nodes: readonly Node[]): Promise<void> {
+  const byFrame = new Map<string, Node[]>();
+  for (const link of chromeLinks(nodes)) {
+    const axUrl = link.props.get("url");
+    if (typeof axUrl === "string" && axUrl) {
+      link.url = axUrl;
+      continue;
+    }
+    byFrame.set(link.frame as string, [...(byFrame.get(link.frame as string) ?? []), link]);
+  }
+  for (const [frame, links] of byFrame) {
+    try {
+      await linkUrls(page, links, frame);
+    } catch (error) {
+      if (error instanceof ConnectionLost || error instanceof Cancelled || !(error instanceof BrowseError)) throw error;
+    }
+  }
 }
 
 function arrivalNotes(state: State, before: View | null, after: View): string | null {
   return observeHooks.arrivalNotes(state, before, after);
 }
 
-async function addText(ctx: Ctx, page: Page, nodes: Node[], report: Report, before: View | null): Promise<void> {
+const ARRIVAL_MOVED = "The page changed document while its arrival was being read, so nothing from it was kept";
+
+type TextGuard = (() => void) & { reading: (frame: string) => void };
+
+const UNGUARDED: TextGuard = Object.assign(() => {}, { reading: () => {} });
+
+async function addText(ctx: Ctx, page: Page, nodes: Node[], report: Report, before: View | null, unchanged: TextGuard = UNGUARDED): Promise<void> {
   if (ctx.options["no_text"] || report.document === "unknown") return;
   const frame = viewFrame(ctx.state, page);
   let anchors: Node[];
@@ -1169,7 +1228,7 @@ async function addText(ctx: Ctx, page: Page, nodes: Node[], report: Report, befo
   for (const node of walk(nodes)) if (node.ref && node.backend !== null) refs.set(JSON.stringify([node.frame, node.backend]), node.ref);
   let text: TextBlock | null;
   try {
-    text = await pageText(ctx.state, page, frame, budget, anchors, refs);
+    text = await pageText(ctx.state, page, frame, budget, anchors, refs, false, unchanged);
   } catch (error) {
     if (error instanceof ConnectionLost || !(error instanceof BrowseError)) throw error;
     return;
@@ -1205,16 +1264,19 @@ async function resolveAnchors(page: Page, anchors: readonly Node[]): Promise<Ele
   return results.filter((element): element is Element => element !== null);
 }
 
-async function pageText(state: State, page: Page, frame: string, budget: number, anchors: readonly Node[], refs: Map<string, string>, nested = false): Promise<TextBlock | null> {
+async function pageText(state: State, page: Page, frame: string, budget: number, anchors: readonly Node[], refs: Map<string, string>, nested = false, unchanged: TextGuard = UNGUARDED): Promise<TextBlock | null> {
+  unchanged.reading(frame);
   const elements = await resolveAnchors(page, anchors);
   if (anchors.length > 0 && elements.length === 0) return null;
   const found = dict(await page.call(CHANGES_TEXT_JS, [budget, ...elements], { frame, read: true }));
+  unchanged();
   if (!found["text"]) return null;
   const kinds = Array.isArray(found["kinds"]) ? (found["kinds"] as unknown[]) : [];
   const names = Array.isArray(found["names"]) ? (found["names"] as unknown[]) : [];
   let marked: Element[] = [];
   if (kinds.length > 0) {
     const ids = await backendsOf(page, frame, "ardiaBrowseTextEls", MAX_TEXT_MARKS);
+    unchanged();
     const usable = ids.indexOf(0);
     marked = (usable < 0 ? ids : ids.slice(0, usable)).map((id) => new Element(frame, "", id, "text"));
   }
@@ -1251,8 +1313,9 @@ async function pageText(state: State, page: Page, frame: string, budget: number,
   let left = budget - lines.reduce((total, line) => total + pyLen(line) + 1, 0);
   for (const [at, index] of nested ? [] : [...framesAt].reverse()) {
     const child = await frameOf(page, marked[index] as Element);
+    unchanged();
     if (child === null || left < MIN_FRAME_TEXT) continue;
-    const sub = await pageText(state, page, child, left, [], refs, true);
+    const sub = await pageText(state, page, child, left, [], refs, true, unchanged);
     if (sub) {
       lines.splice(at, 0, ...sub.lines);
       for (const ref of sub.refs) inline.add(ref);

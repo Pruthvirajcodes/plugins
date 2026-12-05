@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { liveFormLabelUpdate } from "../src/browse/act/drift.ts";
-import { diff, type Row, type View } from "../src/browse/changes/report.ts";
+import { diff, entry, type Row, type View } from "../src/browse/changes/report.ts";
 import { renderReport } from "../src/browse/changes/text.ts";
+import { Node } from "../src/browse/snapshot/tree.ts";
 import { deltaRead } from "../src/browse/read/delta.ts";
 
 test("deltaRead omits unchanged runs on same-tab re-reads while keeping new content", () => {
@@ -34,12 +35,16 @@ function row(ref: string, role: string, name: string): Row {
   return { ref, level: 0, role, name, value: "", attrs: [], line: `${role} "${name}" [ref=${ref}]` };
 }
 
+function chromeLink(ref: string, name: string): Row {
+  return entry(0, new Node("link", name, "", new Map(), null, [], ref, null, `http://shop.test/${name}`), true);
+}
+
 test("diff folds unchanged same-origin header and footer chrome on new-document navigation", () => {
-  const header = [row("e1", "link", "Home"), row("e2", "link", "Docks"), row("e3", "link", "Cart"), row("e4", "link", "Account")];
-  const footer = [row("e9", "link", "Privacy"), row("e10", "link", "Terms")];
+  const header = [chromeLink("e1", "Home"), chromeLink("e2", "Docks"), chromeLink("e3", "Cart"), chromeLink("e4", "Account")];
+  const footer = [chromeLink("e9", "Privacy"), chromeLink("e10", "Terms")];
   const before: View = { target: "t1", loader: "L1", url: "http://shop.test/c/docks", title: "Docks", entries: [...header, row("e5", "link", "Harbor H12"), ...footer], containers: new Set() };
-  const afterHeader = [row("e11", "link", "Home"), row("e12", "link", "Docks"), row("e13", "link", "Cart"), row("e14", "link", "Account")];
-  const afterFooter = [row("e19", "link", "Privacy"), row("e20", "link", "Terms")];
+  const afterHeader = [chromeLink("e11", "Home"), chromeLink("e12", "Docks"), chromeLink("e13", "Cart"), chromeLink("e14", "Account")];
+  const afterFooter = [chromeLink("e19", "Privacy"), chromeLink("e20", "Terms")];
   const after: View = { target: "t1", loader: "L2", url: "http://shop.test/p/harbor", title: "Harbor", entries: [...afterHeader, row("e15", "button", "Add to cart"), ...afterFooter], containers: new Set() };
   const report = diff(before, after, null, true);
   expect((report.chromePrefix ?? 0) + (report.chromeSuffix ?? 0)).toBe(6);

@@ -1,4 +1,4 @@
-import { BrowseError, Usage } from "../daemon-errors.ts";
+import { BrowseError, StaleRef, Usage } from "../daemon-errors.ts";
 import { ALIASES, canonical, MUTATING, SKIPPED } from "../daemon/names.ts";
 import { Result } from "../daemon/render.ts";
 import { commandHelp } from "../help.ts";
@@ -159,7 +159,9 @@ export async function dispatch(ctx: Ctx, name: string, argv: string[]): Promise<
   try {
     result = await handler(ctx, argv);
   } catch (error) {
-    if (error instanceof BrowseError) {
+    const willHeal = ctx.options["will_heal_stale_ref"] as ((err: StaleRef) => boolean) | undefined;
+    const healing = error instanceof StaleRef && typeof willHeal === "function" && willHeal(error);
+    if (error instanceof BrowseError && !healing) {
       if (hooks.end) await hooks.end(ctx, step, error);
     } else {
       hooks.abandon?.(ctx, step);

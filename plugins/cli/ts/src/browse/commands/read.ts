@@ -33,7 +33,7 @@ export const mediaHooks: {
   hydration: (page: Page) => Promise<unknown>;
 } = {
   diffScreenshot: (ctx, argv) => diffScreenshot(ctx, argv),
-  capturePng: (page, full) => capturePng(page, full),
+  capturePng: (page, full) => capturePng(page, full, null, "png", null, 1, true, true),
   comparePngs: (before, after) => comparison(before, after, 0.1, null),
   hydration: (page) => hydration(page),
 };

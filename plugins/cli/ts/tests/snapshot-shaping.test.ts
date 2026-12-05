@@ -280,10 +280,14 @@ test("walk still visits a compacted tree in document order", () => {
 test("refs are labeled only while every collected frame keeps its document and its renderer", () => {
   const loaders = new Map([["MAIN", "L1"], ["OOPIF", "L2"]]);
   const frameSessions = new Map([["OOPIF", "S1"]]);
-  const fake = { loader: (frame: string) => loaders.get(frame) ?? null, frameSessions } as unknown as Page;
+  let pageSession = "PAGE";
+  const fake = { loader: (frame: string) => loaders.get(frame) ?? null, frameSessions, sessionFor: (frame: string) => frameSessions.get(frame) ?? pageSession } as unknown as Page;
   const nodes = [node("button", "Go", [], "e1")];
-  collectedIdentity.set(nodes, new Map([["MAIN", { loader: "L1", session: null }], ["OOPIF", { loader: "L2", session: "S1" }]]));
+  collectedIdentity.set(nodes, new Map([["MAIN", { loader: "L1", session: "PAGE" }], ["OOPIF", { loader: "L2", session: "S1" }]]));
   sameIdentity(fake, nodes);
+  pageSession = "PAGE-2";
+  expect(() => sameIdentity(fake, nodes)).toThrow("changed document while the snapshot was being taken");
+  pageSession = "PAGE";
   frameSessions.set("OOPIF", "S2");
   expect(() => sameIdentity(fake, nodes)).toThrow("changed document while the snapshot was being taken");
   frameSessions.set("OOPIF", "S1");
@@ -355,7 +359,7 @@ test("a collect whose frame changed document during the accessibility read fails
   loaders.set("MAIN", "L1");
   const steady = { ...fake, send: async () => ({ nodes: [{ nodeId: "1", role: { value: "button" }, name: { value: "Go" }, backendDOMNodeId: 5, childIds: [] }] }) } as unknown as Page;
   const nodes = await collect(state, steady, null, false);
-  expect(collectedIdentity.get(nodes)?.get("MAIN")).toEqual({ loader: "L1", session: null });
+  expect(collectedIdentity.get(nodes)?.get("MAIN")).toEqual({ loader: "L1", session: "PAGE" });
 });
 
 test("the paired line is measured as it will print, shortened when the path doesn't fit, and left out when nothing does", () => {
@@ -380,6 +384,7 @@ test("verifying identity reads the frame tree again, past its short cache, so a 
   const fake = {
     loader: (frame: string) => loaders.get(frame) ?? null,
     frameSessions: new Map<string, string>(),
+    sessionFor: () => "PAGE",
     frameTreeSettled: true,
     refreshFrames: async (force?: boolean) => {
       forced.push(force);
@@ -388,10 +393,10 @@ test("verifying identity reads the frame tree again, past its short cache, so a 
     },
   } as unknown as Page;
   const nodes = [node("button", "In child", [], "e1")];
-  collectedIdentity.set(nodes, new Map([["MAIN", { loader: "L1", session: null }], ["CHILD", { loader: "C2", session: null }]]));
+  collectedIdentity.set(nodes, new Map([["MAIN", { loader: "L1", session: "PAGE" }], ["CHILD", { loader: "C2", session: "PAGE" }]]));
   await verifyIdentity(fake, nodes);
   loaders.set("CHILD", "C1");
-  collectedIdentity.set(nodes, new Map([["MAIN", { loader: "L1", session: null }], ["CHILD", { loader: "C1", session: null }]]));
+  collectedIdentity.set(nodes, new Map([["MAIN", { loader: "L1", session: "PAGE" }], ["CHILD", { loader: "C1", session: "PAGE" }]]));
   await expect(verifyIdentity(fake, nodes)).rejects.toThrow("changed document");
   expect(forced).toEqual([true, true]);
 });

@@ -382,7 +382,7 @@ describe("a detach is settled by what Chrome did, never by sending again", () =>
       return result;
     };
     const { error } = await run(state, "read", [DEST, SECOND]);
-    expect(error).toBeNull();
+    expect(error?.code).toBe("outcome_unknown");
     expect(acted).toBe(1);
   });
 

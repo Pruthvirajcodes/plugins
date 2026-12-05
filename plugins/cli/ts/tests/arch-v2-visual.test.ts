@@ -202,11 +202,13 @@ describe("batch follows a ref across a same-site reload", () => {
     const origins: NavOrigins = new Map();
     noteOrigins({ pages: new Map([["T", { url: "http://127.0.0.1:8821/shop", mainFrame: "MAIN" }]]) }, origins);
     noteOrigins(state, origins);
-    const found = await navSuccessor(state, superseded("e65"), "hover", origins, new Set(["e65"]));
+    const found = await navSuccessor(state, superseded("e65"), "get", origins, new Set(["e65"]));
     expect(found?.id).toBe("e131");
-    expect(await navSuccessor(state, superseded("e65"), "get", origins, new Set(["e65"]))).toBe(fresh);
-    expect(await navSuccessor(state, superseded("e65"), "click", origins, new Set(["e65"]))).toBeNull();
-    expect(rebound(["hover", "@e65"], "e65", "e131")).toEqual(["hover", "@e131"]);
+    expect(await navSuccessor(state, superseded("e65"), "is", origins, new Set(["e65"]))).toBe(fresh);
+    for (const action of ["click", "hover", "focus", "scrollintoview"]) {
+      expect(await navSuccessor(state, superseded("e65"), action, origins, new Set(["e65"]))).toBeNull();
+    }
+    expect(rebound(["get", "text", "@e65"], "e65", "e131")).toEqual(["get", "text", "@e131"]);
   });
 
   test("nothing is followed when the site changed, the name repeats, or the action can change state", async () => {
@@ -215,23 +217,23 @@ describe("batch follows a ref across a same-site reload", () => {
     const live = new Set(["e65"]);
     const sameSite: NavOrigins = new Map([["T", new Set(["http://127.0.0.1:8821"])]]);
     const crossSite: NavOrigins = new Map([["T", new Set(["http://127.0.0.1:8821", "http://127.0.0.1:8822"])]]);
-    expect(await navSuccessor(navState(old, { unique: fresh, same: ["e131"] }), superseded("e65"), "hover", crossSite, live)).toBeNull();
-    expect(await navSuccessor(navState(old, { unique: null, same: ["e131", "e140"] }), superseded("e65"), "hover", sameSite, live)).toBeNull();
-    expect(await navSuccessor(navState(old, { unique: fresh, same: ["e131"] }, "http://127.0.0.1:9999/"), superseded("e65"), "hover", sameSite, live)).toBeNull();
-    expect(await navSuccessor(navState(old, { unique: fresh, same: ["e131"] }), superseded("e65"), "hover", sameSite, new Set())).toBeNull();
+    expect(await navSuccessor(navState(old, { unique: fresh, same: ["e131"] }), superseded("e65"), "get", crossSite, live)).toBeNull();
+    expect(await navSuccessor(navState(old, { unique: null, same: ["e131", "e140"] }), superseded("e65"), "get", sameSite, live)).toBeNull();
+    expect(await navSuccessor(navState(old, { unique: fresh, same: ["e131"] }, "http://127.0.0.1:9999/"), superseded("e65"), "get", sameSite, live)).toBeNull();
+    expect(await navSuccessor(navState(old, { unique: fresh, same: ["e131"] }), superseded("e65"), "get", sameSite, new Set())).toBeNull();
     expect(await navSuccessor(navState(old, { unique: fresh, same: ["e131"] }), superseded("e65"), "eval", sameSite, live)).toBeNull();
     const plainStale = new StaleRef("e65", "the element was removed from the page");
-    expect(await navSuccessor(navState(old, { unique: fresh, same: ["e131"] }), plainStale, "hover", sameSite, live)).toBeNull();
+    expect(await navSuccessor(navState(old, { unique: fresh, same: ["e131"] }), plainStale, "get", sameSite, live)).toBeNull();
     const page = { url: "http://127.0.0.1:8821/x", mainFrame: "MAIN" };
     for (const cmd of ["click", "dblclick", "fill", "type", "check", "uncheck", "select"]) {
       expect(navHealable(cmd, old, ref("e2", { loader: "L2" }), page, sameSite, live)).toBe(false);
     }
     for (const name of ["Place order", "Delete account", "Pay now", "Confirm purchase", "Submit"]) {
-      expect(navHealable("hover", ref("e1", { name }), ref("e2", { name, loader: "L2" }), page, sameSite, new Set(["e1"]))).toBe(false);
+      expect(navHealable("get", ref("e1", { name }), ref("e2", { name, loader: "L2" }), page, sameSite, new Set(["e1"]))).toBe(false);
     }
-    expect(navHealable("hover", old, ref("e2", { role: "link", loader: "L2" }), page, sameSite, live)).toBe(false);
-    expect(navHealable("hover", old, ref("e2", { frame: "CHILD", loader: "L2" }), page, sameSite, live)).toBe(false);
-    expect(navHealable("hover", old, ref("e2", { loader: "L2" }), page, sameSite, live)).toBe(true);
+    expect(navHealable("get", old, ref("e2", { role: "link", loader: "L2" }), page, sameSite, live)).toBe(false);
+    expect(navHealable("get", old, ref("e2", { frame: "CHILD", loader: "L2" }), page, sameSite, live)).toBe(false);
+    expect(navHealable("get", old, ref("e2", { loader: "L2" }), page, sameSite, live)).toBe(true);
   });
 
   test("origins come from each page's URL, and opaque ones are skipped", () => {

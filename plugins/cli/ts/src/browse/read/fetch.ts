@@ -8,8 +8,8 @@ import { BrowseError } from "../daemon-errors.ts";
 import { Result } from "../daemon/render.ts";
 import { normalizeUrl } from "../commands/parse.ts";
 import { decode } from "./charset.ts";
-import { type FastResult, fastRead, type Probe } from "./fastpath.ts";
-import { type HopGuard, UnsafeAddress } from "./netguard.ts";
+import { type FastResult, type Fetcher, fastRead, type Probe } from "./fastpath.ts";
+import { type HopGuard, UnsafeAddress, UrlCredentials } from "./netguard.ts";
 import { textFromBytes } from "./pdftext.ts";
 import { extractHtml, llmsCandidates, llmsHrefs, llmsLinks, MARKDOWN_TYPES, MAX_BODY, postProcess, sameDocument } from "./readurl.ts";
 
@@ -74,6 +74,38 @@ export function reasonOf(error: unknown): string {
 }
 
 class FetchTimeout extends Error {}
+
+export class AutoPdf extends BrowseError {
+  constructor(url: string) {
+    super(`${url} is a PDF, and read --auto doesn't extract PDFs; read it without --auto (ardia browse read ${url})`, null, "auto_pdf");
+  }
+}
+
+function kindOf(headers: Headers): string {
+  return pyStrip((headers.get("content-type") ?? "").split(";")[0] as string).toLowerCase();
+}
+
+const REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
+
+function nextHop(from: string, hop: number, status: number, headers: Headers): string | null {
+  const location = headers.get("location");
+  if (!REDIRECT_STATUSES.has(status) || !location || hop >= REDIRECTS) return null;
+  try {
+    const joined = urljoin(from, locationText(location));
+    if (!WEB_SCHEMES.has(urlsplit(joined).scheme.toLowerCase())) return null;
+    return requestUrl(joined);
+  } catch {
+    return null;
+  }
+}
+
+function pdfType(headers: Headers): boolean {
+  return kindOf(headers) === "application/pdf";
+}
+
+function declaredKind(response: Response): string {
+  return kindOf(response.headers);
+}
 
 async function readBody(response: Response, limit: number, arm: () => void): Promise<Uint8Array> {
   const reader = (response.body as ReadableStream<Uint8Array> | null)?.getReader();
@@ -153,7 +185,35 @@ export function requestUrl(url: string): string {
   }
 }
 
-export async function fetchUrl(url: string, timeout: number, accept = ACCEPT, binary: BinaryMode = "refuse", guard: HopGuard | null = null): Promise<Fetched> {
+function raceSignal<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    work.catch(() => {});
+    return Promise.reject(signal.reason);
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+export async function fetchUrl(
+  url: string,
+  timeout: number,
+  accept = ACCEPT,
+  binary: BinaryMode = "refuse",
+  guard: HopGuard | null = null,
+  speculative = false,
+): Promise<Fetched> {
   const parts = urlsplit(url);
   if (parts.scheme !== "http" && parts.scheme !== "https") throw new BrowseError(`read fetches http(s) URLs only, not ${url}`);
   const requested = requestUrl(url);
@@ -162,7 +222,10 @@ export async function fetchUrl(url: string, timeout: number, accept = ACCEPT, bi
   const stop = () => controller.abort(new Cancelled());
   outer?.addEventListener("abort", stop, { once: true });
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let armedOnce = false;
   const arm = () => {
+    if (speculative && armedOnce) return;
+    armedOnce = true;
     clearTimeout(timer);
     timer = setTimeout(() => controller.abort(new FetchTimeout("timed out")), Math.max(1, timeout * 1000));
   };
@@ -175,11 +238,20 @@ export async function fetchUrl(url: string, timeout: number, accept = ACCEPT, bi
       let target = requested;
       let landed = url;
       for (let hop = 0; ; hop += 1) {
-        const pinned = guard === null ? null : await untilCancelled(guard.check(target));
+        const from = target;
+        const onward = (status: number, headers: Headers): string | null => nextHop(from, hop, status, headers);
+        const pinned = guard === null ? null : await untilCancelled(raceSignal(guard.check(target), controller.signal));
         if (guard !== null && pinned === null) throw new UnsafeAddress(target);
         response = await untilCancelled(
           guard !== null && pinned !== null
-            ? guard.request(pinned, { headers: { Accept: accept, "User-Agent": USER_AGENT }, signal: controller.signal, ca })
+            ? guard.request(pinned, {
+                headers: { Accept: accept, "User-Agent": USER_AGENT },
+                signal: controller.signal,
+                ca,
+                maxBytes: MAX_BODY + 1,
+                connectMs: Math.max(1, timeout * 1000),
+                ...(speculative ? { responseMs: Math.max(1, timeout * 1000), screen: (status: number, headers: Headers) => (onward(status, headers) === null && pdfType(headers) ? new AutoPdf(url) : null) } : {}),
+              })
             : fetch(target, {
                 headers: { Accept: accept, "User-Agent": USER_AGENT },
                 redirect: "manual",
@@ -187,20 +259,16 @@ export async function fetchUrl(url: string, timeout: number, accept = ACCEPT, bi
                 ...(ca ? { tls: { ca } } : {}),
               } as RequestInit),
         );
-        const location = response.headers.get("location");
-        if (![301, 302, 303, 307, 308].includes(response.status) || !location || hop >= REDIRECTS) break;
-        let next: string;
-        try {
-          const joined = urljoin(target, locationText(location));
-          if (!WEB_SCHEMES.has(urlsplit(joined).scheme.toLowerCase())) break;
-          next = requestUrl(joined);
-        } catch {
-          break;
-        }
+        const next = onward(response.status, response.headers);
+        if (next === null) break;
         response.body?.cancel().catch(() => {});
         target = next;
         landed = next;
         arm();
+      }
+      if (speculative && pdfType(response.headers)) {
+        response.body?.cancel().catch(() => {});
+        throw new AutoPdf(url);
       }
       if (response.status < 200 || response.status >= 300) {
         response.body?.cancel().catch(() => {});
@@ -210,15 +278,19 @@ export async function fetchUrl(url: string, timeout: number, accept = ACCEPT, bi
       body = await readBody(response, MAX_BODY + 1, arm);
       Object.defineProperty(response, "finalUrl", { value: landed });
     } catch (error) {
-      if (error instanceof UnsafeAddress) throw error;
+      if (error instanceof UnsafeAddress || error instanceof UrlCredentials || error instanceof AutoPdf) throw error;
       if (error instanceof Cancelled || controller.signal.reason instanceof Cancelled) throw new Cancelled();
       if (controller.signal.reason instanceof FetchTimeout) throw new BrowseError(`Couldn't fetch ${url}: timed out`);
       throw new BrowseError(`Couldn't fetch ${url}: ${reasonOf(error)}`);
     }
     const contentType = response.headers.get("content-type") ?? "";
     const final = (response as unknown as { finalUrl: string }).finalUrl;
-    const kind = pyStrip(contentType.split(";")[0] as string).toLowerCase();
-    const pdf = kind === "application/pdf" || (body[0] === 0x25 && body[1] === 0x50 && body[2] === 0x44 && body[3] === 0x46);
+    const sentKind = declaredKind(response);
+    const pdf = sentKind === "application/pdf" || (body[0] === 0x25 && body[1] === 0x50 && body[2] === 0x44 && body[3] === 0x46);
+    if (speculative && pdf) throw new AutoPdf(url);
+    const readableKind = speculative ? speculativeKind(sentKind, body) : sentKind;
+    if (readableKind === null) throw new BrowseError(`${url} sent ${sentKind || "no content type"}, which HTTP reads don't take as a page`, null, "http_incomplete");
+    const kind = readableKind;
     if (pdf && binary === "skip") return [response.status, "application/pdf", "", final, new Uint8Array()];
     if (pdf && binary === "keep") {
       if (body.length > MAX_BODY) throw new BrowseError(`${url} sent a binary file over ${groupThousands(String(MAX_BODY))} bytes; read --http --out saves files up to that size`, null, "result_too_large");
@@ -239,11 +311,81 @@ export async function fetchUrl(url: string, timeout: number, accept = ACCEPT, bi
     }
     if (binary === "keep" && body.length > MAX_BODY) throw new BrowseError(`${url} sent over ${groupThousands(String(MAX_BODY))} bytes; read --http --out saves responses up to that size`, null, "result_too_large");
     if (binary === "skip" && body.length > MAX_BODY) return [response.status, kind, "", final];
-    const text = decode(body.subarray(0, MAX_BODY), declared ?? "utf-8");
+    if (speculative && body.length > MAX_BODY) throw new BrowseError(`${url} sent over ${groupThousands(String(MAX_BODY))} bytes, more than HTTP reads whole`, null, "http_incomplete");
+    const text = speculative ? speculativeText(url, body, kind, declared) : decode(body.subarray(0, MAX_BODY), declared ?? "utf-8");
+    if (speculative && text.includes("\uFFFD")) throw new BrowseError(`${url} isn't valid text in the charset it declares`, null, "http_incomplete");
     return [response.status, kind, text, final];
   } finally {
     clearTimeout(timer);
     outer?.removeEventListener("abort", stop);
+  }
+}
+
+const SPECULATIVE_KINDS: ReadonlyMap<string, string> = new Map([
+  ["text/html", "text/html"],
+  ["application/xhtml+xml", "text/html"],
+  ["text/plain", "text/plain"],
+  ["text/markdown", "text/markdown"],
+  ["text/x-markdown", "text/markdown"],
+]);
+const HTML_START = /^\s*(?:<!doctype\s+html|<html[\s>]|<head[\s>]|<body[\s>])/iu;
+
+export function speculativeKind(kind: string, body: Uint8Array): string | null {
+  if (holdsControlBytes(body.subarray(0, MAX_BODY))) return null;
+  if (kind === "") return HTML_START.test(Buffer.from(body.subarray(0, 512)).toString("latin1").replace(/^\uFEFF|^\xEF\xBB\xBF/u, "")) ? "text/html" : null;
+  return SPECULATIVE_KINDS.get(kind) ?? null;
+}
+
+const META_SNIFF_BYTES = 1024;
+const META_OR_COMMENT = /<!--[\s\S]*?(?:-->|$)|<meta\b([^>]*)>/giu;
+const META_ATTRIBUTE = /([^\s"'=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/gu;
+const CONTENT_CHARSET = /charset\s*=\s*["']?\s*([\w.:-]+)/iu;
+const UTF8_LABEL = /^(?:utf-?8|unicode-1-1-utf-8)$/iu;
+
+function metaAttributes(source: string): Map<string, string> {
+  const attributes = new Map<string, string>();
+  for (const match of source.matchAll(META_ATTRIBUTE)) {
+    const name = (match[1] as string).toLowerCase();
+    if (!attributes.has(name)) attributes.set(name, match[2] ?? match[3] ?? match[4] ?? "");
+  }
+  return attributes;
+}
+
+export function metaCharset(body: Uint8Array): string | null {
+  const head = Buffer.from(body.subarray(0, META_SNIFF_BYTES)).toString("latin1");
+  for (const match of head.matchAll(META_OR_COMMENT)) {
+    if (match[1] === undefined) continue;
+    const attributes = metaAttributes(match[1]);
+    const charset = attributes.get("charset")?.trim();
+    if (charset) return charset;
+    if (attributes.get("http-equiv")?.trim().toLowerCase() !== "content-type") continue;
+    const declared = CONTENT_CHARSET.exec(attributes.get("content") ?? "")?.[1];
+    if (declared) return declared;
+  }
+  return null;
+}
+
+function validUtf8(body: Uint8Array): boolean {
+  try {
+    new TextDecoder("utf-8", { fatal: true }).decode(body);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function speculativeText(url: string, body: Uint8Array, kind: string, declared: string | null): string {
+  const charset = declared ?? (kind === "text/html" ? metaCharset(body) : null);
+  if (charset === null || UTF8_LABEL.test(charset)) return decode(body, "utf-8");
+  const unicode = UNICODE_CHARSETS.test(charset.toLowerCase().replaceAll(/[-_]/gu, ""));
+  if (!unicode && body.some((byte) => byte > 0x7f) && validUtf8(body)) {
+    throw new BrowseError(`${url} declares ${charset} but its bytes read as UTF-8, so HTTP can't tell how to read it`, null, "http_incomplete");
+  }
+  try {
+    return decode(body, charset);
+  } catch (error) {
+    if (error instanceof BrowseError || !(error instanceof Error)) throw error;
+    throw new BrowseError(`${url} declares a charset HTTP can't decode (${charset})`, null, "http_incomplete");
   }
 }
 
@@ -268,17 +410,21 @@ export function fastResult(url: string, found: FastResult): Result {
   );
 }
 
+const SPA_HTML_MARKER = /<div[^>]+id=["'](?:root|app|__next|__nuxt)["'][^>]*>\s*<\/div>|<noscript[^>]*>[\s\S]{0,240}(?:enable javascript|javascript (?:is )?required|turn javascript on)/iu;
+
 export async function run(given: string, options: ReadOptions, globalOptions: ReadOptions, guard: HopGuard | null = null): Promise<Result> {
   const url = normalizeUrl(given);
   const timeout = Number(options["timeout"] || 10000) / 1000;
+  const speculative = Boolean(options["speculative"]);
   const filter = (options["filter"] as string | undefined) ?? null;
   if (options["fast"]) {
     const probe: Probe = { tried: [], binary: null, guard: null };
-    const found = await fastRead(url, timeout, fetchUrl, { outline: options["outline"], filter }, true, probe);
+    const fetcher: Fetcher = guard === null ? fetchUrl : (target, seconds, accept, binary) => fetchUrl(target, seconds, accept, binary, guard);
+    const found = await fastRead(url, timeout, fetcher, { outline: options["outline"], filter }, true, probe);
     if (found !== null) return fastResult(url, found);
     if (probe.binary === null) throw new BrowseError(`Couldn't read ${url}: it sent no Markdown, llms.txt, ard.json or HTML`, null, "navigation_failed");
     const { fast, ...plain } = options;
-    const read = await run(given, plain, globalOptions, probe.guard);
+    const read = await run(given, plain, globalOptions, guard ?? probe.guard);
     const data = read.data as Record<string, unknown>;
     data["method"] = "raw";
     data["tried"] = [...probe.tried, "raw"];
@@ -293,7 +439,7 @@ export async function run(given: string, options: ReadOptions, globalOptions: Re
     return new Result({ content, source, contentType: "text/plain", url }, content, true);
   }
   const saving = Boolean(globalOptions["out_body"]);
-  let [status, kind, text, final, binary] = await fetchUrl(url, timeout, ACCEPT, saving ? "keep" : "refuse", guard);
+  let [status, kind, text, final, binary] = await fetchUrl(url, timeout, ACCEPT, saving ? "keep" : "refuse", guard, speculative);
   if (status >= 400) throw new BrowseError(`${url} answered HTTP ${status}`);
   if (binary !== undefined) {
     if (options["require_md"]) throw new BrowseError(`${url} didn't answer with text/markdown (got ${kind})`);
@@ -302,7 +448,7 @@ export async function run(given: string, options: ReadOptions, globalOptions: Re
     return result;
   }
   let source = "response";
-  if (!MARKDOWN_TYPES.includes(kind) && !options["raw"]) {
+  if (!speculative && !MARKDOWN_TYPES.includes(kind) && !options["raw"]) {
     if (!urlsplit(final).path.endsWith(".md")) {
       const [mdStatus, mdKind, mdText, mdFinal] = await fetchUrl(`${rstripSlash(final)}.md`, timeout, ACCEPT, "skip", guard);
       if (mdStatus === 200 && mdText && (MARKDOWN_TYPES.includes(mdKind) || (mdKind === "text/plain" && mdText && !mdText.slice(0, 300).toLowerCase().includes("<html")))) {
@@ -326,8 +472,10 @@ export async function run(given: string, options: ReadOptions, globalOptions: Re
   if (options["require_md"] && !MARKDOWN_TYPES.includes(kind)) throw new BrowseError(`${url} didn't answer with text/markdown (got ${kind || "nothing"})`);
   let content = text;
   let title = "";
+  let spaHint = false;
   if (!options["raw"] && kind === "text/html") {
-    const extracted = extractHtml(text, true, false, final);
+    spaHint = SPA_HTML_MARKER.test(text);
+    const extracted = extractHtml(text, true, Boolean(options["nav"]), final);
     content = extracted.content;
     title = extracted.title;
     source = "html-extract";
@@ -335,5 +483,7 @@ export async function run(given: string, options: ReadOptions, globalOptions: Re
   if (!options["raw"]) content = postProcess(content, { outline: options["outline"], filter });
   const maxOutput = globalOptions["max_output"];
   const truncated = Boolean(maxOutput && [...content].length > Number(maxOutput));
-  return new Result({ content, contentType: kind, finalUrl: final, source, title, truncated, url }, content, true);
+  const payload: Record<string, unknown> = { content, contentType: kind, finalUrl: final, source, title, truncated, url };
+  if (speculative && spaHint) payload["spaHint"] = true;
+  return new Result(payload, content, true);
 }

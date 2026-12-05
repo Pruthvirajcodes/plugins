@@ -472,27 +472,22 @@ describe("Wave 5 selector wait --text and --regex", () => {
   });
 });
 
-describe("Wave 5 prelude batched select, bulk getters, and waitForText", () => {
-  test("page.select batches multiple { index } entries into a single $eval call", async () => {
+describe("Wave 5 prelude select by position, bulk getters, and waitForText", () => {
+  test("page.select sends { index } entries as one --index list, so the daemon picks options by position with no page round trip", async () => {
     const { page, sent } = makePreludeHost((req) => {
-      if (req["op"] === "$eval") {
-        expect(req["args"]).toEqual([[0, 2]]);
-        return { ok: true, data: { result: ["alpha", "gamma"] } };
-      }
-      if (req["op"] === "call") {
-        expect(req["argv"]).toEqual(["select", "#multi", "alpha", "beta", "gamma"]);
-        return { ok: true, text: "Selected" };
-      }
+      if (req["op"] === "call") return { ok: true, text: "Selected" };
       return { ok: false, error: "unexpected" };
     });
-    await page["select"]!("#multi", [{ index: 0 }, "beta", { index: 2 }]);
-    expect(sent.filter((r) => r["op"] === "$eval").length).toBe(1);
-    expect(sent.filter((r) => r["op"] === "call").length).toBe(1);
+    await page["select"]!("#multi", [{ index: 0 }, { index: 2 }]);
+    expect(sent.filter((r) => r["op"] === "$eval").length).toBe(0);
+    expect(sent.filter((r) => r["op"] === "call").map((r) => r["argv"])).toEqual([["select", "#multi", "--index", "0,2"]]);
   });
 
-  test("page.select throws RangeError on out-of-range index", async () => {
-    const { page } = makePreludeHost(() => ({ ok: true, data: { result: ["alpha", null] } }));
-    await expect(page["select"]!("#multi", [{ index: 0 }, { index: 9 }])).rejects.toThrow("Option index 9 out of range");
+  test("page.select refuses a negative index and a mix of values and positions before sending anything", async () => {
+    const { page, sent } = makePreludeHost(() => ({ ok: true, text: "Selected" }));
+    await expect(page["select"]!("#multi", [{ index: -1 }])).rejects.toThrow(RangeError);
+    await expect(page["select"]!("#multi", [{ index: 0 }, "beta"])).rejects.toThrow("not both");
+    expect(sent.length).toBe(0);
   });
 
   test("locator and page bulk getters send single get attrs/values/boxes commands, expose allAttributes, and never fall back to unmasked get value", async () => {

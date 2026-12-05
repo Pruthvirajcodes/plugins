@@ -805,6 +805,19 @@ export async function select(page: Page, element: Element, values: string[]): Pr
   return page.call("(el, values) => ardiaBrowse.selectOptions(el, values)", [element, chosen], { frame: element.frame });
 }
 
+const SELECT_AT =
+  "(el, wanted) => { if (!(el instanceof HTMLSelectElement)) return { notSelect: true }; if (!el.isConnected) return { detached: true }; const options = Array.from(el.options); const missing = wanted.filter((at) => !options[at]); if (missing.length > 0) return { missing }; if (!el.multiple && wanted.length > 1) throw new Error('The <select> takes one option, got ' + wanted.length); const picked = wanted.map((at) => options[at]); for (const option of options) option.selected = picked.includes(option); el.dispatchEvent(new Event('input', { bubbles: true, composed: true })); el.dispatchEvent(new Event('change', { bubbles: true })); return { selected: Array.from(el.options).filter((option) => option.selected).map((option) => (option.value !== '' ? option.value : option.textContent.trim())) }; }";
+
+export async function selectAt(page: Page, element: Element, indexes: readonly number[], selector: string = element.label): Promise<string[]> {
+  await waitEnabled(page, element);
+  await page.focusElement(element);
+  const outcome = (await page.call(SELECT_AT, [element, [...indexes]], { frame: element.frame })) as { notSelect?: true; detached?: true; missing?: number[]; selected?: string[] } | null;
+  if (outcome?.notSelect) throw new BrowseError(`--index picks options of a <select>, and ${selector} isn't one; give the option's text instead`, null, "usage");
+  if (outcome?.detached) throw new BrowseError(`${selector} was replaced or removed from the page when it was focused, so nothing was selected; find it again and retry`, null, "element_replaced");
+  if (outcome?.missing) throw new BrowseError(`${selector} has no option at index ${outcome.missing.join(", ")}, so nothing was selected`, null, "not_found");
+  return outcome?.selected ?? [];
+}
+
 export function plain(text: unknown): string {
   return casefold(joinedWords(text === null || text === undefined || text === "" ? "" : String(text)));
 }

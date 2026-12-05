@@ -108,6 +108,8 @@ function answeredByTheClient(rest: readonly string[]): boolean {
   return hasHelpFlag(rest);
 }
 
+const OPEN_EXTRA_FLAGS: Readonly<Record<string, Kind>> = { "--here": "bool", "--lean": "bool", "--instant-motion": "bool" };
+
 export function pluginVerdict(rest: readonly string[]): Verdict {
   if (answeredByTheClient(rest)) return { allowed: true };
   const command = rest[0] ?? "";
@@ -115,7 +117,8 @@ export function pluginVerdict(rest: readonly string[]): Verdict {
   const argv = rest.slice(1);
   if (name === "batch") return { allowed: false, why: `\`${command}\``, nested: true };
   if (name === "open") {
-    const parsed = daemonParse(argv, DAEMON_GRAMMAR.open as Grammar);
+    const openGrammar = DAEMON_GRAMMAR.open as Grammar;
+    const parsed = daemonParse(argv, { flags: { ...openGrammar.flags, ...OPEN_EXTRA_FLAGS }, aliases: openGrammar.aliases });
     if ("options" in parsed && parsed.options.get("read") === true) return { allowed: false, why: `\`${command} --read\``, nested: true };
   }
   const allowed = PLUGIN_FLAGS[name];

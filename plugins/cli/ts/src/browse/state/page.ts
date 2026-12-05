@@ -35,6 +35,8 @@ export const SETUP_NAMES: Readonly<Record<string, string>> = {
   "Emulation.setEmulatedMedia": "the emulated media",
   "Network.emulateNetworkConditions": "offline mode",
   "Network.setExtraHTTPHeaders": "the extra headers",
+  "Ardia.setLeanMode": "lean mode",
+  "Animation.setPlaybackRate": "instant motion",
 };
 export const ROUTE_PATTERNS = [{ urlPattern: "*", requestStage: "Request" }];
 const BUSY_WHY = (probe: number) =>
@@ -141,6 +143,7 @@ export class Page {
   readonly scriptSources = new Map<string, string>();
   readonly scriptIds = new Map<string, string>();
   readonly overrides = new Map<string, CdpResult | null>();
+  userMediaFeatures: Record<string, string>[] | null = null;
   attaches = 0;
   navigationsSent = 0;
   needsRestore = false;
@@ -367,16 +370,36 @@ export class Page {
       }
       done.add(step);
     }
-    for (const [method, params] of [...this.overrides]) {
+    const orderedOverrides = [...this.overrides].sort(([a], [b]) =>
+      a === "Animation.setPlaybackRate" ? -1 : b === "Animation.setPlaybackRate" ? 1 : 0,
+    );
+    for (const [method] of orderedOverrides) {
       const step = `override\u0000${method}`;
-      if (done.has(step)) continue;
+      if (done.has(step) || !this.overrides.has(method)) continue;
+      const params = this.overrides.get(method) ?? null;
       try {
+        if (method === "Animation.setPlaybackRate") await this.send("Animation.enable");
         await this.send(method, params);
         restored += 1;
       } catch (error) {
         if (!ignorable(error)) throw error;
         lost.push(SETUP_NAMES[method] ?? method);
         this.overrides.delete(method);
+        if (method === "Ardia.setLeanMode") {
+          if (![...this.state.pages.values()].some((other) => other.overrides.has("Ardia.setLeanMode"))) {
+            this.state.leases.delete("lean");
+          }
+        } else if (method === "Animation.setPlaybackRate") {
+          this.state.registry.motionClaim(this.targetId, "release");
+          if (this.userMediaFeatures === null) {
+            this.overrides.delete("Emulation.setEmulatedMedia");
+          } else {
+            this.overrides.set("Emulation.setEmulatedMedia", { features: this.userMediaFeatures.map((item) => ({ ...item })) });
+          }
+          if (![...this.state.pages.values()].some((other) => other.overrides.has("Animation.setPlaybackRate"))) {
+            this.state.leases.delete("motion");
+          }
+        }
       }
       done.add(step);
     }
@@ -514,7 +537,16 @@ export class Page {
   }
 
   async refreshFrames(force = false): Promise<Map<string, Frame>> {
-    if (!force && monotonic() < this.framesFreshUntil && this.mainFrame !== null) return this.frames;
+    return (await this.loadFrames(force)).frames;
+  }
+
+  async settledFrames(): Promise<Map<string, Frame> | null> {
+    const loaded = await this.loadFrames(true);
+    return loaded.settled ? loaded.frames : null;
+  }
+
+  private async loadFrames(force: boolean): Promise<{ frames: Map<string, Frame>; settled: boolean }> {
+    if (!force && monotonic() < this.framesFreshUntil && this.mainFrame !== null) return { frames: this.frames, settled: true };
     let events = this.frameEvents;
     let session = this.session;
     let tree: Json = {};
@@ -535,14 +567,15 @@ export class Page {
       sessions = this.oopifs.size > 0 ? await oopif.childFrames(this, frames, frameOf) : null;
       if (events === this.frameEvents && session === this.session) break;
     }
-    this.frameTreeSettled = events === this.frameEvents && session === this.session;
-    if (!this.frameTreeSettled && this.mainFrame !== null) return this.frames;
+    const settled = events === this.frameEvents && session === this.session;
+    this.frameTreeSettled = settled;
+    if (!settled && this.mainFrame !== null) return { frames: this.frames, settled };
     if (sessions !== null) oopif.useSessions(this, sessions);
     this.frames = frames;
     this.mainFrame = String(record(tree["frame"])["id"]);
     this.url = frames.get(this.mainFrame)?.url ?? "";
-    if (events === this.frameEvents && session === this.session) this.framesFreshUntil = monotonic() + FRAMES_FRESH;
-    return frames;
+    if (settled) this.framesFreshUntil = monotonic() + FRAMES_FRESH;
+    return { frames, settled };
   }
 
   loader(frameId: string | null): string | null {

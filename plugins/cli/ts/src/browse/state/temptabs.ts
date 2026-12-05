@@ -323,11 +323,11 @@ export async function gone(state: TempTabState, targetId: string, watch?: Destro
   }
 }
 
-export async function closeOne(state: TempTabState, targetId: string): Promise<void> {
+export async function closeOne(state: TempTabState, targetId: string): Promise<boolean> {
   const registry = state.registry;
   const app = state.appTabOf?.(targetId);
+  let closed = false;
   if (registry.reserveClose(state.instance, targetId)) {
-    let closed = false;
     const watch = watchDestroyed(state, [targetId]);
     try {
       if (state.connected) {
@@ -346,6 +346,7 @@ export async function closeOne(state: TempTabState, targetId: string): Promise<v
     if (closed) state.dropRecorded?.(app);
   }
   state.forgetTarget(targetId);
+  return closed;
 }
 
 async function goneBatch(state: TempTabState, targetIds: readonly string[], watch?: DestroyWatch): Promise<Set<string>> {

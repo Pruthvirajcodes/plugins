@@ -6,20 +6,33 @@ import { quiet } from "../state/page.ts";
 import type { Ref } from "../state/refs.ts";
 import { record } from "../state/records.ts";
 import type { State } from "../state/state.ts";
-import { type Tier, tierOf } from "./budget.ts";
+import { type Tier, type TierCounts, tierOf } from "./budget.ts";
 import { type Collected, collect, collectedInfo, linkUrls, refsOf, sameIdentity, settledAll, verifyIdentity } from "./collect.ts";
 export { verifyIdentity } from "./collect.ts";
 import { ambiguousControls, type Clue, CLUE_OF, compactTree, noteOf, type Trimmed } from "./compact.ts";
 import { add, flag } from "../metrics.ts";
 import { advance } from "./epoch.ts";
+import { foldLines } from "./fold.ts";
 import { interactiveRows, labelsForRepeats, type Listed, render, renderListed, renderRows } from "./render.ts";
 import { type Node, walk } from "./tree.ts";
 
 export const MAX_CLUES = 24;
 
 export type TakeOptions = { interactive?: boolean; compact?: boolean; depth?: number | null; selector?: string | null; urls?: boolean; cursor?: boolean };
-export type ShootOptions = TakeOptions & { modal?: boolean; visible?: boolean; tidy?: boolean; lean?: boolean; cached?: boolean };
-export type Line = { text: string; level: number; ref: string | null; node: Node | null; tier: Tier };
+export type ShootOptions = TakeOptions & { modal?: boolean; visible?: boolean; tidy?: boolean; lean?: boolean; cached?: boolean; fold?: boolean };
+export type Line = {
+  text: string;
+  level: number;
+  ref: string | null;
+  refs?: readonly string[] | undefined;
+  bare?: boolean | undefined;
+  counts?: TierCounts | undefined;
+  near?: string | null | undefined;
+  note?: string | null | undefined;
+  source?: readonly Line[] | undefined;
+  node: Node | null;
+  tier: Tier;
+};
 export type Shot = {
   nodes: Node[];
   shown: Node[];
@@ -29,6 +42,10 @@ export type Shot = {
   whole: boolean;
   tidy: boolean;
 };
+
+export function lineRefs(line: Line): readonly string[] {
+  return line.refs ?? (line.ref ? [line.ref] : []);
+}
 
 export async function take(state: State, page: Page, options: TakeOptions = {}): Promise<[string, Ref[], Listed[] | null]> {
   const { interactive = false, compact = false, depth = null, selector = null, urls = false, cursor = true } = options;
@@ -138,7 +155,7 @@ export async function disambiguators(page: Page, shown: readonly Node[], interac
 }
 
 export async function shoot(state: State, page: Page, options: ShootOptions = {}): Promise<Shot> {
-  const { interactive = false, compact = false, depth = null, selector = null, urls = false, cursor = true, modal = false, visible = false, tidy = false, lean = false, cached = false } = options;
+  const { interactive = false, compact = false, depth = null, selector = null, urls = false, cursor = true, modal = false, visible = false, tidy = false, lean = false, cached = false, fold = false } = options;
   const nodes = await collect(state, page, selector, cursor, { modal: modal && !selector, visible, cached });
   if (urls) await linkAll(page, nodes);
   const info = collectedInfo.get(nodes) ?? null;
@@ -153,10 +170,26 @@ export async function shoot(state: State, page: Page, options: ShootOptions = {}
   let listed: Listed[] | null = null;
   if (interactive) {
     listed = renderListed(shown, depth, urls, notes);
-    lines = listed.map((entry) => ({ text: entry.text, level: entry.level ?? 0, ref: entry.ref, node: entry.node ?? null, tier: tierOf(entry.node, entry.ref) }));
+    lines = listed.map((entry) => ({
+      text: entry.text,
+      level: entry.level ?? 0,
+      ref: entry.ref,
+      near: entry.near ?? null,
+      note: entry.note ?? null,
+      node: entry.node ?? null,
+      tier: tierOf(entry.node, entry.ref),
+    }));
   } else {
-    lines = renderRows(shown, { compact, depth, urls }, notes).map((row) => ({ text: row.text, level: row.level, ref: row.node.ref, node: row.node, tier: tierOf(row.node, row.node.ref) }));
+    lines = renderRows(shown, { compact, depth, urls }, notes).map((row) => ({
+      text: row.text,
+      level: row.level,
+      ref: row.node.ref,
+      note: row.note ?? null,
+      node: row.node,
+      tier: tierOf(row.node, row.node.ref),
+    }));
   }
+  if (fold) lines = foldLines(lines, urls, shown);
   const whole = !(depth !== null || selector) && info?.modal == null;
   return { nodes, shown, lines, listed, info, whole, tidy };
 }
@@ -183,14 +216,16 @@ export async function commit(state: State, page: Page, shot: Shot, text: string,
 }
 
 export function contentLines(shot: Shot): Line[] {
-  if (shot.listed === null) return shot.lines;
+  if (shot.listed === null) return shot.lines.flatMap((line) => (line.source ? line.source : [line]));
   return renderRows(shot.shown).map((row) => ({ text: row.text, level: row.level, ref: row.node.ref, node: row.node, tier: tierOf(row.node, row.node.ref) }));
 }
 
 export function refsLeftOut(lines: readonly Line[], kept: readonly boolean[]): Set<string> {
   const out = new Set<string>();
   lines.forEach((line, index) => {
-    if (line.ref && !kept[index]) out.add(line.ref);
+    if (!kept[index]) {
+      for (const ref of lineRefs(line)) out.add(ref);
+    }
   });
   return out;
 }

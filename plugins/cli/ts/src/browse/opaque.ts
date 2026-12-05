@@ -8,6 +8,7 @@ export function opaqueSlot(command: string | undefined, positionals: readonly st
       return SECRET_SUBCOMMANDS.includes(first ?? "") && (positionals.length === 1 || positionals.length === 2);
     case "fill":
     case "type":
+    case "edit-cell":
       return positionals.length === 1;
     case "keyboard":
       return TYPED_TEXT.includes(first ?? "") && positionals.length === 1;

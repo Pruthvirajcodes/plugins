@@ -122,7 +122,7 @@ export function renderPlain(options: Options, result: Result | null, error: Brow
   const scrubbed = redact(stripLoneSurrogates(done.text));
   const plainText = done.pageContent ? neutralize(scrubbed) : scrubbed;
   if (plainText !== scrubbed) flag("boundary_marker_removed", true);
-  let text = done.whole ? plainText : cap(plainText, options, name, done.outputCap);
+  let text = done.whole ? plainText : cap(plainText, options, name, done.outputCap, done.pageContent);
   const capped = text !== plainText ? capNotice(text) : "";
   if (capped) text = text.slice(0, text.length - capped.length).replace(/\n$/u, "");
   const notice = [done.notice, capped].filter((part) => part).join("\n");
@@ -134,6 +134,16 @@ export function renderPlain(options: Options, result: Result | null, error: Brow
 
 export function boundary(text: string): string {
   return wrapUntrusted(text);
+}
+
+export function pageContentArtifact(text: string, options: Options): string {
+  const clean = neutralize(redact(stripLoneSurrogates(text)));
+  if (!options["content_boundaries"]) return clean;
+  return options["compact_boundaries"] ? wrapCompactUntrusted(clean) : boundary(clean);
+}
+
+export function spillPageContent(text: string, options: Options): string | null {
+  return spill(pageContentArtifact(text, options));
 }
 
 function limitOf(options: Options, name: string, fallback: number | null): number {
@@ -163,7 +173,7 @@ function unitOfPoint(text: string, point: number): number {
   return at;
 }
 
-export function cap(text: string, options: Options, name = "", fallback: number | null = null): string {
+export function cap(text: string, options: Options, name = "", fallback: number | null = null, pageContent = false): string {
   if (options["full"]) return text;
   const limit = limitOf(options, name, fallback);
   if (limit <= 0 || text.length <= limit) return text;
@@ -184,7 +194,7 @@ export function cap(text: string, options: Options, name = "", fallback: number 
     }
   }
   const narrower = (name === "snapshot" ? regionNarrower(text) : null) ?? (Object.hasOwn(NARROWER, name) ? NARROWER[name] : NARROW_ANY);
-  const saved = spill(text);
+  const saved = pageContent ? spillPageContent(text, options) : spill(text);
   const where = saved ? ` (full output: ${saved})` : "";
   return (
     text.slice(0, cutAt) +
@@ -277,7 +287,7 @@ export function spill(text: string): string | null {
       }
     }
     if (fd === undefined) return null;
-    writeAllFd(fd, Buffer.from(wellFormed(text), "utf8"));
+    writeAllFd(fd, Buffer.from(wellFormed(inert(text)), "utf8"));
     closeFd(fd);
     fd = undefined;
     const outputs: [number, string][] = [];

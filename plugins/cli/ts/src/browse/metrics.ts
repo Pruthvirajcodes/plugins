@@ -16,13 +16,13 @@ export const COUNTS = new Set([
   "script_calls", "script_concurrent_peak", "script_receipts_skipped", "script_repl_autoclosed", "script_repl_runs",
   "snapshot_oopif_count", "snapshot_lines_dropped", "snapshot_new_lines", "snapshot_find_matches",
   "fill_otp_boxes", "hover_revealed_items", "script_display_images", "snapshot_child_frame_count",
-  "batch_refs_healed", "form_fields", "query_rows", "read_urls_count", "read_urls_failed", "snapshot_lean_lines", "snapshot_cache_hit",
+  "batch_refs_healed", "form_fields", "query_rows", "read_urls_count", "read_urls_failed", "snapshot_lean_lines", "snapshot_cache_hit", "read_auto_browser", "read_auto_http",
 ]);
 export const READ_FLAGS = new Set([
   "read_data", "read_data_shaped", "read_scrolled", "read_matched", "read_virtualized_grid", "read_pdf", "read_waited_for_content", "read_reread_after_navigation", "read_beside_busy",
   "read_bot_check", "read_scroll_guessed", "read_scope_shown", "read_scope_empty", "read_waited_for_requests", "read_partial_page", "read_frame_text",
   "read_scroll_waited_at_end", "read_links_from_url", "read_binary_saved", "read_oopif_frames", "snapshot_oopif_frames", "dom_snapshot_used", "dom_snapshot_refused", "selector_in_shadow_root", "oopif_attach_refused", "snapshot_document_changed",
-  "read_fast_doc", "read_fast_raw",
+  "read_fast_doc", "read_fast_raw", "read_lean_mode",
 ]);
 export const ACT_FLAGS = new Set([
   "waited_for_enabled", "fill_picked_option", "fill_inserted_text", "drag_side_given", "drag_list_position", "select_opened_list", "press_targeted",
@@ -61,7 +61,7 @@ export const FLAGS = new Set([
   "find_visible_text_match", "find_within", "act_within", "borrowed_nav_tracked",
   "batch_parallel", "batch_ref_healed", "batch_ref_ambiguous", "batch_ref_missing", "here", "here_read", "form", "query", "query_fields", "read_urls", "find_is", "field_label_fallback", "script_steps_shown", "snapshot_lean_trimmed", "help_in_daemon", "read_urls_deadline", "batch_ref_not_followed",
   "drag_interception_unavailable", "drag_synthetic", "edit_cell", "fill_otp", "hover_revealed", "mcp_session_registered",
-  "script_display_capped", "script_display_refused", "fill_otp_profile", "snapshot_child_frames",
+  "script_display_capped", "script_display_refused", "fill_otp_profile", "snapshot_child_frames", "lean_mode", "instant_motion",
 ]);
 export const SAFETY_FLAGS = new Set([
   "boundary_marker_removed", "click_with_position", "mouse_click", "notes_promoted", "notes_quarantined_shown", "otp_not_asked", "otp_split_boxes", "otp_typed", "scheduler_parallel", "scheduler_read_lane", "session_auto", "session_reset", "snapshot_masked_fields", "tab_diagnostics_used", "tab_input_used",
