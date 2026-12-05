@@ -951,26 +951,51 @@ async function frameAncestorsClear(page: Page, frame: string, rx: number, ry: nu
   return true;
 }
 
+const CHECK_SUGGESTION = `(el, x, y) => {
+  if (!el.isConnected) return { state: "gone" };
+  if (!ardiaBrowse.visible(el)) return { state: "hidden" };
+  let hit = ardiaBrowse.hitTest(el, x, y) === null;
+  if (!hit) {
+    const root = el.getRootNode();
+    if (root instanceof ShadowRoot) {
+      const inner = root.elementFromPoint(x, y);
+      let through = !!inner && (inner === el || el.contains(inner));
+      for (let host = root.host; host && through; ) {
+        const outer = host.getRootNode();
+        const found = outer.elementFromPoint(x, y);
+        through = found === host || (!!found && host.contains(found));
+        host = outer instanceof ShadowRoot ? outer.host : null;
+      }
+      hit = through;
+    }
+  }
+  return { state: "shown", facts: ardiaBrowse.optionFacts(el), hit };
+}`;
+
 async function sameSuggestion(page: Page, option: Element, chosen: string, wanted: string, expectedLevel: number): Promise<void> {
   const [px, py] = inputOf(page).pointer.position;
   const rx = roundCoordinate(px);
   const ry = roundCoordinate(py);
   const local = await mapTopPoint(page, option.frame, rx, ry);
   if (local === null) throw new SuggestionMoved(SUGGESTION_MOVED.replace("{was}", chosen), null, "target_replaced");
+  if (option.frame !== page.mainFrame && !(await frameAncestorsClear(page, option.frame, rx, ry))) {
+    throw new SuggestionMoved(SUGGESTION_MOVED.replace("{was}", chosen), null, "target_replaced");
+  }
   const [fx, fy] = local;
-  const now = await page.call(
-    "(el, x, y) => { if (!el.isConnected) return { state: 'gone' }; if (!ardiaBrowse.visible(el)) return { state: 'hidden' }; return { state: 'shown', facts: ardiaBrowse.optionFacts(el), hit: ardiaBrowse.hitTest(el, x, y) === null }; }",
-    [option, fx, fy],
-    { frame: option.frame, read: true },
-  );
+  const now = await page.call(CHECK_SUGGESTION, [option, fx, fy], { frame: option.frame, read: true });
   const rec = asRecord(now);
   if (rec["state"] === "hidden") throw new SuggestionMoved(SUGGESTION_MOVED.replace("{was}", chosen), null, "target_replaced");
   const facts = rec["facts"] as Item | undefined;
   const text = facts?.text ?? null;
   const stillMatches = rec["state"] === "shown" && text === chosen && facts !== undefined && matchLevel(wanted, facts) === expectedLevel;
   if (stillMatches && rec["hit"] === true) {
-    if (await frameAncestorsClear(page, option.frame, rx, ry)) return;
-    throw new SuggestionMoved(SUGGESTION_MOVED.replace("{was}", chosen), null, "target_replaced");
+    if (option.frame !== page.mainFrame) {
+      const after = await mapTopPoint(page, option.frame, rx, ry);
+      if (after === null || Math.hypot(after[0] - fx, after[1] - fy) > 1) {
+        throw new SuggestionMoved(SUGGESTION_MOVED.replace("{was}", chosen), null, "target_replaced");
+      }
+    }
+    return;
   }
   if (stillMatches) throw new SuggestionMoved(SUGGESTION_MOVED.replace("{was}", chosen), null, "target_replaced");
   const nowLabel = typeof text === "string" && text !== chosen ? text : (facts?.exact?.find((v) => v !== chosen) ?? text ?? "gone");

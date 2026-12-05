@@ -9,7 +9,7 @@ import { PROGRAM } from "./daemon-helpers.ts";
 setDefaultTimeout(60_000);
 
 const CHROME = process.env["ARDIA_M3_CHROME"];
-const PORT = Number(process.env["ARDIA_M3_PORT_BASE"] ?? "9400") + 13;
+const PORT = Number(process.env["ARDIA_M3_PORT_BASE"] ?? "9400") + 22;
 const PAGE =
   "<!doctype html><title>Checkout</title><main><h1>Checkout</h1><p>Total due today: $120.</p>" +
   "<details><summary>Fee breakdown</summary><h3>Fees</h3><p>Service fee: $15.</p>" +
@@ -20,7 +20,7 @@ const PAGE =
   "<section><h3>Recommended</h3><p>Extra warranty</p></section></details>" +
   "<details open><summary>Specs</summary><ul><li>Weight 2 kg</li></ul></details><p>Questions? Read the FAQ.</p></main>" +
   "<script>const host = document.getElementById('shadow-box'); const sr = host.attachShadow({ mode: 'open' }); " +
-  "sr.innerHTML = '<h4>Shadow Notes</h4><ul><li>Shadow item 1</li></ul><pre>shadow_code = 1</pre>';</script>";
+  "sr.innerHTML = '<h4>Shadow Notes</h4><h3>Visible<slot><slot hidden>SLOT_SECRET</slot></slot></h3><ul><li>Shadow item 1</li></ul><pre>shadow_code = 1</pre>';</script>";
 
 let root = "";
 let chrome: ChildProcess | null = null;
@@ -81,6 +81,8 @@ describe.skipIf(!CHROME)("read on a page with collapsed <details> against headle
     expect(read.out).toContain("```\nfee = 0.05 * total\ntax = 0.02 * total\n```");
     expect(read.out).toContain("```\none\ntwo\n```");
     expect(read.out).toContain("#### Shadow Notes");
+    expect(read.out).toContain("### Visible");
+    expect(read.out).not.toContain("SLOT_SECRET");
     expect(read.out).toContain("- Shadow item 1");
     expect(read.out).toContain("```\nshadow_code = 1\n```");
     expect(read.out).toContain("- Weight 2 kg");

@@ -248,6 +248,7 @@ describe.skipIf(!CHROME)("select on a typeahead against headless Chrome", () => 
     const childHtml = REGION.replace(
       "</body>",
       "<script>const eu=document.getElementById('region-eu');const list=document.getElementById('region-list');" +
+        "list.addEventListener('mouseover',(e)=>{if(e.target===eu)window.parent.postMessage('cover','*');});" +
         "list.addEventListener('mousemove',(e)=>{if(e.target===eu)window.parent.postMessage('cover','*');});" +
         "list.addEventListener('click',(e)=>{const opt=e.target.closest('[role=option]');if(opt)window.parent.postMessage({clicked:opt.textContent.trim()},'*');});" +
         "</script></body>",
@@ -299,7 +300,7 @@ describe.skipIf(!CHROME)("select on a typeahead against headless Chrome", () => 
     };
     const innerHtml = REGION.replace(
       "</body>",
-      "<script>const eu=document.getElementById('region-eu');document.getElementById('region-list').addEventListener('mousemove',(e)=>{if(e.target===eu&&window.armOverlay){const r=eu.getBoundingClientRect();window.parent.postMessage({cover:[r.left,r.top,r.width,r.height]},'*');}});</script></body>",
+      "<script>const eu=document.getElementById('region-eu');document.getElementById('region-list').addEventListener('mousemove',(e)=>{if(e.target===eu&&window.armOverlay){const r=eu.getBoundingClientRect();const pw=window.parent;const ov=pw.document.getElementById('ov');ov.style.left=(200+r.left)+'px';ov.style.top=(200+r.top)+'px';ov.style.width=r.width+'px';ov.style.height=r.height+'px';ov.style.display='block';pw.overlayShown=true;}});</script></body>",
     );
     const outerHtml =
       "<!doctype html><style>body{margin:0}#inner{position:absolute;left:200px;top:200px;width:420px;height:320px;border:0}" +
@@ -355,5 +356,24 @@ describe.skipIf(!CHROME)("select on a typeahead against headless Chrome", () => 
     } finally {
       server.close();
     }
+  });
+
+  test("an unobstructed option inside a closed shadow root is clicked", () => {
+    const page =
+      "<!doctype html><div id='host'></div><script>window.clicks=[];" +
+      "const sr=document.getElementById('host').attachShadow({mode:'closed'});" +
+      "sr.innerHTML=`<style>ul{display:none;list-style:none;padding:0;margin:0}ul.open{display:block}li{padding:8px 12px}</style>" +
+      "<div role='combobox'><button id='combo' aria-haspopup='listbox' aria-expanded='false'>Pick</button>" +
+      "<ul id='list' role='listbox'><li role='option'>US</li><li role='option'>EU</li></ul></div>`;" +
+      "const btn=sr.getElementById('combo');const list=sr.getElementById('list');" +
+      "btn.addEventListener('click',()=>{list.classList.add('open');btn.setAttribute('aria-expanded','true');});" +
+      "list.addEventListener('click',(e)=>{const opt=e.target.closest('[role=option]');if(!opt)return;window.clicks.push(opt.textContent.trim());btn.textContent=opt.textContent.trim();list.classList.remove('open');});" +
+      "</script>";
+    expect(browse("open", `data:text/html,${encodeURIComponent(page)}`).status).toBe(0);
+    expect(browse("mouse", "move", "5", "5").status).toBe(0);
+    const picked = browse("select", "#combo", "EU");
+    expect(picked.status).toBe(0);
+    expect(picked.out).toContain('✓ Picked "EU"');
+    expect(browse("eval", "window.clicks.join('|')").out).toContain('\n"EU"\n');
   });
 });

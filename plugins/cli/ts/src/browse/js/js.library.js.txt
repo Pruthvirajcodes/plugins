@@ -638,7 +638,7 @@
           if (block && out) needBreak = true;
           const before = out.length;
           const children = tag === "SLOT" && typeof node.assignedNodes === "function"
-            ? node.assignedNodes({ flatten: true })
+            ? ((a) => (a.length ? a : node.childNodes))(node.assignedNodes())
             : node.shadowRoot
               ? node.shadowRoot.childNodes
               : node.childNodes;
