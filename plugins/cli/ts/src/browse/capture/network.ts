@@ -14,13 +14,16 @@ import { pyValue, Result } from "../daemon/render.ts";
 import { flag } from "../metrics.ts";
 import { pyIntArg } from "../pyerror.ts";
 import { type Page, quiet, ROUTE_PATTERNS } from "../state/page.ts";
-import { type Json, record } from "../state/records.ts";
+import { clipHeaders, type Json, record } from "../state/records.ts";
 import type { Listener } from "../state/state.ts";
 import { MAX_DIAGNOSTICS_LIMIT, readTabDiagnostics, watermarksOf } from "../state/tabtools.ts";
+import { monotonic } from "../state/wait.ts";
 import { defaultPath } from "../media/paths.ts";
 import { activate, captureOf, credentialsOf, type Route, releaseClaim, removeListener } from "./store.ts";
 
 export const BODY_LIMIT = 1024 * 1024;
+export const BODY_FINISH_WAIT = 2.0;
+export const BODY_FINISH_POLL = 0.025;
 export const HAR_BODY_LIMIT = 2 * 1024 * 1024;
 export const HAR_TOTAL_LIMIT = 64 * 1024 * 1024;
 export const TEXT_TYPES = ["text/", "application/json", "application/javascript", "application/xml", "application/x-javascript", "+json", "+xml"];
@@ -63,7 +66,9 @@ export function requestRow(entry: Json): Json {
   const row: Json = {};
   for (const key of ROW_KEYS) {
     const value = entry[key];
-    if (value !== null && value !== undefined) row[key] = value;
+    if (value !== null && value !== undefined) {
+      row[key] = key === "headers" || key === "responseHeaders" ? clipHeaders(value) : value;
+    }
   }
   return row;
 }
@@ -181,21 +186,53 @@ function shownValue(value: unknown): string {
   return String(value);
 }
 
+function isTextualMime(mimeType: string): boolean {
+  const lowered = pyLower(mimeType);
+  return TEXT_TYPES.some((marker) => lowered.includes(marker));
+}
+
+function limitCodePoints(content: string, limit: number): string {
+  if (content.length <= limit) return content;
+  const points = codePoints(content);
+  return points.length > limit ? points.slice(0, limit).join("") : content;
+}
+
 export async function responseBody(page: Page, requestId: string, limit: number): Promise<[string | null, boolean]> {
+  const [content, encoded] = await responseBodyWithError(page, requestId, limit);
+  return [content, encoded];
+}
+
+async function responseBodyWithError(page: Page, requestId: string, limit: number, decodeText = false): Promise<[string | null, boolean, string | null]> {
   let body: Json;
   try {
     body = await page.send("Network.getResponseBody", { requestId });
   } catch (error) {
-    if (quiet(error)) return [null, false];
+    if (quiet(error)) return [null, false, error instanceof BrowseError ? error.message : String(error)];
     throw error;
   }
-  const content = body["body"] ? String(body["body"]) : "";
+  const raw = body["body"] ? String(body["body"]) : "";
   const encoded = Boolean(body["base64Encoded"]);
-  if (content.length > limit) {
-    const points = codePoints(content);
-    if (points.length > limit) return [points.slice(0, limit).join(""), encoded];
+  if (encoded && decodeText) {
+    const decoded = strictUtf8(Buffer.from(raw, "base64"));
+    if (decoded !== null) return [limitCodePoints(decoded, limit), false, null];
   }
-  return [content, encoded];
+  return [limitCodePoints(raw, limit), encoded, null];
+}
+
+function strictUtf8(bytes: Uint8Array): string | null {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+async function waitForFinished(entry: Json, timeout = BODY_FINISH_WAIT): Promise<void> {
+  if (entry["finished"] || entry["failed"]) return;
+  const deadline = monotonic() + timeout;
+  while (!entry["finished"] && !entry["failed"] && monotonic() < deadline) {
+    await sleep(BODY_FINISH_POLL);
+  }
 }
 
 async function networkRequest(ctx: Ctx, argv: string[]): Promise<Result> {
@@ -212,20 +249,23 @@ async function networkRequest(ctx: Ctx, argv: string[]): Promise<Result> {
     }
     throw new BrowseError(`No captured request ${id}; run \`ardia browse network requests\` first`);
   }
+  await waitForFinished(entry);
   const detail = requestRow(entry);
   detail["postData"] = given(entry, "postData");
-  const [body, encoded] = await responseBody(page, id, BODY_LIMIT);
+  const [body, encoded, bodyError] = await responseBodyWithError(page, id, BODY_LIMIT, isTextualMime(text(entry["mimeType"] ?? "")));
   detail["body"] = body;
   detail["base64Encoded"] = encoded;
+  if (body === null && bodyError !== null) detail["bodyError"] = bodyError;
   const lines = [
     `${shownValue(given(entry, "method"))} ${shownValue(given(entry, "url"))}`,
     pyRstrip(`status: ${shownValue(given(entry, "status"))} ${shownValue(entry["statusText"] ?? "")}`),
     "request headers:",
   ];
-  for (const [key, value] of Object.entries(record(entry["headers"]))) lines.push(`  ${key}: ${shownValue(value)}`);
+  for (const [key, value] of Object.entries(record(detail["headers"]))) lines.push(`  ${key}: ${shownValue(value)}`);
   lines.push("response headers:");
-  for (const [key, value] of Object.entries(record(entry["responseHeaders"]))) lines.push(`  ${key}: ${shownValue(value)}`);
+  for (const [key, value] of Object.entries(record(detail["responseHeaders"]))) lines.push(`  ${key}: ${shownValue(value)}`);
   if (body !== null) lines.push("body:", !encoded ? body : `(base64, ${codePoints(body).length} chars)`);
+  else if (bodyError !== null) lines.push(`body: (unavailable: ${bodyError})`);
   return new Result(detail, lines.join("\n"), true);
 }
 
@@ -264,8 +304,8 @@ async function harEntry(page: Page, requestId: string, entry: Json, mode: string
       if (encoded) content.set("encoding", "base64");
     }
   }
-  const headers = record(entry["headers"]);
-  const responseHeaders = record(entry["responseHeaders"]);
+  const headers = clipHeaders(entry["headers"]);
+  const responseHeaders = clipHeaders(entry["responseHeaders"]);
   const postData = entry["postData"];
   const request = new Map<string, Value>([
     ["method", pyValue(entry["method"])],

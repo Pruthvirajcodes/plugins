@@ -1,7 +1,7 @@
 import { isIP } from "node:net";
 import { formatG } from "../../pylib/format.ts";
 import { Cancelled, checkCancelled, currentSignal, later, untilCancelled } from "./cancel.ts";
-import { ATTACH_METHODS, checkEnvelope, checkMethod, ForbiddenCommand } from "./guard.ts";
+import { ATTACH_METHODS, checkMethod, ForbiddenCommand } from "./guard.ts";
 import { pyText, pyTruthy } from "./pyvalue.ts";
 
 export type Message = Record<string, unknown>;
@@ -11,6 +11,7 @@ export type EventCallback = (method: string, params: unknown, session: unknown) 
 
 const OPEN = 1;
 const CLOSE_WAIT = 3;
+export const MAX_IN_FLIGHT = 256;
 
 export const linkLog: { problem(what: string, error: unknown): void } = { problem() {} };
 
@@ -187,6 +188,8 @@ type State = "idle" | "connecting" | "open" | "closing" | "closed";
 
 export class CdpLink {
   readonly pending = new Map<number, Pending>();
+  private readonly unanswered = new Set<number>();
+  private readonly backlog: { id: number; start: () => void; lost: () => void }[] = [];
   readonly attaching = new Set<number>();
   private readonly unsent = new Set<number>();
   readonly listeners: EventCallback[] = [];
@@ -340,11 +343,17 @@ export class CdpLink {
     }
     return new Promise<Message>((resolve, reject) => {
       let stopTimer = () => {};
+      let sent = false;
       const stop = () => fail(new Cancelled());
       const done = () => {
         this.pending.delete(id);
         stopTimer();
         signal?.removeEventListener("abort", stop);
+        if (sent) return;
+        const queued = this.backlog.findIndex((entry) => entry.id === id);
+        if (queued < 0) return;
+        this.backlog.splice(queued, 1);
+        if (consumed) this.attaching.delete(id);
       };
       const fail = (error: Error) => {
         done();
@@ -363,32 +372,67 @@ export class CdpLink {
       });
       signal?.addEventListener("abort", stop, { once: true });
       const ms = timerMs(timeout);
-      if (ms !== null) stopTimer = later(ms, () => fail(new CommandTimeout(method, timeout as number)));
-      if (socket.readyState !== OPEN || this.state !== "open") {
-        this.attaching.delete(id);
-        fail(new ConnectionLost());
-        return;
-      }
-      try {
-        socket.send(text);
-      } catch (error) {
-        fail(new ConnectionLost());
-        this.drop(error);
-      }
+      if (ms !== null) stopTimer = later(ms, () => fail(new CommandTimeout(method, timeout as number, sent)));
+      const start = () => {
+        if (!this.pending.has(id)) return;
+        if (socket.readyState !== OPEN || this.state !== "open") {
+          this.attaching.delete(id);
+          fail(new ConnectionLost());
+          return;
+        }
+        sent = true;
+        this.unanswered.add(id);
+        try {
+          socket.send(text);
+        } catch (error) {
+          fail(new ConnectionLost());
+          this.drop(error);
+        }
+      };
+      if (this.hasRoom()) start();
+      else this.backlog.push({ id, start, lost: () => {} });
     });
+  }
+
+  withdraw(id: number, error: Error): boolean {
+    if (!this.backlog.some((entry) => entry.id === id)) return false;
+    this.pending.get(id)?.fail(error);
+    return true;
+  }
+
+  private hasRoom(): boolean {
+    return this.unanswered.size < MAX_IN_FLIGHT && this.backlog.length === 0;
+  }
+
+  private pump(): void {
+    while (this.unanswered.size < MAX_IN_FLIGHT && this.backlog.length > 0) (this.backlog.shift() as { start: () => void }).start();
   }
 
   async executeNoWait(command: Command): Promise<void> {
     const taken = snapshot(command);
     const socket = this.usable();
-    const text = this.envelope(taken, this.nextId++, false);
+    const id = this.nextId++;
+    const text = this.envelope(taken, id, false);
     if (socket.readyState !== OPEN) throw new ConnectionLost();
-    try {
-      socket.send(text);
-    } catch (error) {
-      this.drop(error);
-      throw new ConnectionLost();
-    }
+    await new Promise<void>((resolve, reject) => {
+      const start = () => {
+        if (socket.readyState !== OPEN || this.state !== "open") {
+          reject(new ConnectionLost());
+          return;
+        }
+        this.unanswered.add(id);
+        try {
+          socket.send(text);
+        } catch (error) {
+          this.drop(error);
+          reject(new ConnectionLost());
+          return;
+        }
+        resolve();
+      };
+      if (this.hasRoom()) start();
+      else this.backlog.push({ id, start, lost: () => reject(new ConnectionLost()) });
+    });
   }
 
   close(): Promise<void> {
@@ -416,15 +460,13 @@ export class CdpLink {
   }
 
   private envelope(taken: Snapshot, id: number, reserved: boolean): string {
-    const params = taken.params === undefined ? "" : `,"params":${taken.params}`;
-    const session = taken.sessionId === undefined ? "" : `,"sessionId":${JSON.stringify(taken.sessionId)}`;
-    const text = `{"method":${JSON.stringify(taken.method)}${params}${session},"id":${id}}`;
-    const sent = checkEnvelope(text);
-    if (sent["id"] !== id || sent["method"] !== taken.method) throw new ForbiddenCommand("ardia only sends one whole command at a time");
+    if (!Number.isSafeInteger(id)) throw new ForbiddenCommand("ardia only sends one whole command at a time");
     if (ATTACH_METHODS.has(taken.method) && !reserved) {
       throw new ForbiddenCommand(`${taken.method} goes through claimedAttach, which bounds the attaches left unanswered`);
     }
-    return text;
+    const params = taken.params === undefined ? "" : `,"params":${taken.params}`;
+    const session = taken.sessionId === undefined ? "" : `,"sessionId":${JSON.stringify(taken.sessionId)}`;
+    return `{"method":${JSON.stringify(taken.method)}${params}${session},"id":${id}}`;
   }
 
   private release(id: number): void {
@@ -473,6 +515,7 @@ export class CdpLink {
       const waiting = this.pending.get(id);
       this.pending.delete(id);
       waiting?.settle(message);
+      if (this.unanswered.delete(id)) this.pump();
     } else if (typeof message["method"] === "string") {
       this.dispatch(message["method"], message);
     }
@@ -510,8 +553,11 @@ export class CdpLink {
     this.attaching.clear();
     this.unsent.clear();
     const waiting = [...this.pending.values()];
-    this.pending.clear();
+    const queued = this.backlog.splice(0);
+    this.unanswered.clear();
     for (const one of waiting) one.fail(new ConnectionLost());
+    for (const entry of queued) entry.lost();
+    this.pending.clear();
     this.markLost();
   }
 }

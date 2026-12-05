@@ -22,7 +22,7 @@ import type { Element, Page } from "../state/page.ts";
 import type { State } from "../state/state.ts";
 import { canUseNativeInput, nativeKey, nativeMouseClick, nativeMouseMove, nativeWheel } from "../state/tabtools.ts";
 import { monotonic } from "../state/wait.ts";
-import { asRecord, type Counts, expectInput, mouseButton, overFrame, poll, rect, viewport, type Viewport } from "./common.ts";
+import { asRecord, clickStateChanged, type Counts, expectInput, mouseButton, overFrame, poll, rect, viewport, type Viewport } from "./common.ts";
 import { type Blocker, blockerPhrase, type CoverAt, findBlocker, noteObstruction, type Obstruction } from "./obstruction.ts";
 
 export const CLEANUP_TIMEOUT = 2.0;
@@ -1154,7 +1154,16 @@ export async function click(
     }
     for (let number = 1; number <= count; number += 1) await mouse.click(x, y, which, number, false, false);
   };
-  await expectInput(page, element.frame, () => input.gesture("click", press, { allowHidden: allowNativeClick }), { "mousedown|pointerdown": count, "mouseup|pointerup": count }, "The click", element, primed);
+  await expectInput(
+    page,
+    element.frame,
+    () => input.gesture("click", press, { allowHidden: allowNativeClick }),
+    { "mousedown|pointerdown": count, "mouseup|pointerup|pointercancel": count },
+    "The click",
+    element,
+    primed,
+    clickStateChanged(page, element, count),
+  );
 }
 
 export async function mouseClickAt(page: Page, x: number, y: number, button: string, count: number, humanize: boolean): Promise<void> {
@@ -1182,7 +1191,7 @@ export async function mouseClickAt(page: Page, x: number, y: number, button: str
     page,
     page.mainFrame,
     () => input.gesture("mouse click", press, { allowHidden: allowNativeClick }),
-    over ? {} : { "mousedown|pointerdown": count, "mouseup|pointerup": count },
+    over ? {} : { "mousedown|pointerdown": count, "mouseup|pointerup|pointercancel": count },
     "The mouse click",
   );
 }

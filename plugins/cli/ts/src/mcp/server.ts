@@ -192,7 +192,7 @@ export class McpServer {
       return { content: [{ type: "text", text }], isError: true };
     }
     const content: ToolContent[] = [];
-    const header = signal.aborted ? null : await this.tabChange(nonce, signal);
+    const header = signal.aborted ? null : await this.tabChange(nonce, signal, answer);
     const text = answerText(answer, nonce);
     content.push({ type: "text", text: neutralizeDisplayTags(header === null ? text : `${header}\n${text}`) });
     if (screenshot && answer.exit === 0) {
@@ -233,9 +233,8 @@ export class McpServer {
     }
   }
 
-  private async tabChange(nonce: string, signal: AbortSignal): Promise<string | null> {
-    const probe = await this.probeTabs(signal);
-    const active = probe?.active ?? null;
+  private async tabChange(nonce: string, signal: AbortSignal, answer: DaemonAnswer): Promise<string | null> {
+    const active = answer.activeTab !== undefined ? answer.activeTab : ((await this.probeTabs(signal))?.active ?? null);
     if (active === null) return null;
     const seen = `${active.id}\0${active.url}\0${active.title}`;
     if (seen === this.seenTab) return null;
@@ -336,6 +335,24 @@ function privateFolder(folder: string): boolean {
 }
 
 export async function readDisplayImage(shot: DisplayRef, roots: readonly string[] = screenshotRoots()): Promise<{ data: string; mimeType: string; width: number | null; height: number | null } | null> {
+  if (typeof shot.data === "string" && typeof shot.mimeType === "string") {
+    const allowedMimes = Object.values(DISPLAY_EXTENSION);
+    const maxInlineBase64 = Math.ceil(MAX_INLINE_IMAGE_BYTES / 3) * 4 + 4;
+    if (
+      allowedMimes.includes(shot.mimeType) &&
+      shot.data.length > 0 &&
+      shot.data.length <= maxInlineBase64 &&
+      shot.data.length % 4 === 0 &&
+      /^[A-Za-z0-9+/]+={0,2}$/u.test(shot.data)
+    ) {
+      const decoded = Buffer.from(shot.data, "base64");
+      if (decoded.length > 0 && decoded.length <= MAX_INLINE_IMAGE_BYTES && validImageMagic(decoded, shot.mimeType)) {
+        const size = imageSize(decoded);
+        return { data: decoded.toString("base64"), mimeType: shot.mimeType, width: size?.width ?? shot.image?.width ?? null, height: size?.height ?? shot.image?.height ?? null };
+      }
+    }
+    return null;
+  }
   const given = shot.path;
   if (typeof given !== "string" || given === "" || given.length > 4096 || given.includes("\0") || !path.isAbsolute(given)) return null;
   if (shot.dev === null || shot.ino === null || shot.size === null || shot.size > MAX_INLINE_IMAGE_BYTES) return null;

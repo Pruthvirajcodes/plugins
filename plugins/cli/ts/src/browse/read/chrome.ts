@@ -12,7 +12,7 @@ function nonEmptyLines(text: string): string[] {
 const DATA_LINE = /^(?:[A-Za-z][A-Za-z0-9 _/-]{0,36}:\s+\S|[$€£¥]?\d[\d,.:/%-]*$)/u;
 
 function chromeCandidate(line: string): boolean {
-  return line.length > 0 && !DATA_LINE.test(line);
+  return line.length > 0 && !DATA_LINE.test(line) && !line.startsWith("```");
 }
 
 function sharedPrefix(pages: readonly (readonly string[])[], threshold: number): string[] {

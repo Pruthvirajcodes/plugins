@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { COMMANDS, OVERVIEW } from "../../src/browse/help-text.ts";
 import { TAGGED_CODES } from "../../src/browse/remedies.ts";
 import { SKILL_FILES } from "../../src/skill-files.ts";
-import { codePoints } from "../../src/pystr.ts";
+import { codePointCount } from "../../src/pystr.ts";
 import type { Body, Comparable } from "./compare.ts";
 import type { Py } from "./pyjson.ts";
 import { stripEnvelopeRemedies } from "../remedy-strip.ts";
@@ -95,8 +95,9 @@ export function withoutRemedies(text: string): string {
 
 export function designedText(text: string): { text: string; delta: number } {
   const plain = withoutRemedies(text);
-  const out = swapped(withoutNewSkillSections(plain.startsWith(ROOT_USAGE) ? plain.replace(TRIAGE_HELP, "") : plain));
-  return { text: out, delta: codePoints(out).length - codePoints(plain).length };
+  const comparable = plain.startsWith(ROOT_USAGE) ? plain.replace(TRIAGE_HELP, "") : plain;
+  const out = swapped(withoutNewSkillSections(comparable));
+  return { text: out, delta: out === plain ? 0 : codePointCount(out) - codePointCount(plain) };
 }
 
 function textOf(body: Body): string | null {

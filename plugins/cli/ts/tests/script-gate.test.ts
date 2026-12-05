@@ -3,6 +3,7 @@ import { overBytes } from "../src/browse/script/runner.ts";
 import { Cancelled, currentSignal, sleep, untilCancelled, withSignal } from "../src/browse/cdp/cancel.ts";
 import { Dropped, Gate, SharedWait } from "../src/browse/script/host.ts";
 import { ArgumentsTooDeep, evaluateExpression, frameFunction, literal, selectorExpression, validEvaluate } from "../src/browse/script/page-calls.ts";
+import { refusedCall } from "../src/browse/script/script.ts";
 
 function deferred(): { promise: Promise<void>; resolve: () => void } {
   let resolve = () => {};
@@ -219,5 +220,12 @@ describe("page calls a script makes", () => {
     expect(validEvaluate({ op: "$eval", fn: "(e) => e", isFunction: true, args: [], selector: "" })).toBe("page.$eval() takes a CSS selector first");
     expect(validEvaluate({ op: "evaluate", fn: "x".repeat(300 * 1024), isFunction: false })).toContain("over 256 KB");
     expect(validEvaluate({ op: "$$eval", fn: "(e) => e", isFunction: true, args: [], selector: "a" })).toBeNull();
+  });
+
+  test("browse('close') inside a script explains --close and closeTabs()", () => {
+    const refused = refusedCall(["close"]);
+    expect(refused?.ok).toBe(false);
+    expect(refused?.error).toContain("--close");
+    expect(refused?.error).toContain("closeTabs()");
   });
 });

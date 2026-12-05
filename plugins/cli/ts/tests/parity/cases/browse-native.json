@@ -9159,12 +9159,12 @@
    "namespace": ""
   },
   "expected": {
-   "status": 2,
+   "status": 1,
    "stdout": {
     "text": ""
    },
    "stderr": {
-    "text": "✗ the ardia browse daemon closed the connection without answering (it may have exited; see the session log)\n"
+    "text": "✗ the ardia browse daemon went away after it took the command (see the session log); the outcome of `snapshot` is unknown, so it wasn't retried\n"
    },
    "requests": [],
    "daemon_requests": [
@@ -9210,8 +9210,8 @@
      "properties": {
       "command": "browse",
       "subcommand": "snapshot",
-      "exit_code": 2,
-      "error_code": null,
+      "exit_code": 1,
+      "error_code": "outcome_unknown",
       "flags": "",
       "cli_version": "0.0.0.dev0",
       "$environment": "dev"
@@ -9235,8 +9235,8 @@
      "properties": {
       "command": "browse",
       "subcommand": "snapshot",
-      "exit_code": 2,
-      "error_code": null,
+      "exit_code": 1,
+      "error_code": "outcome_unknown",
       "flags": "",
       "cli_version": "0.0.0.dev0",
       "$environment": "dev"
@@ -9245,7 +9245,7 @@
    ],
    "usage": {
     "recent": [
-     "browse snapshot (exit 2)"
+     "browse snapshot (exit 1)"
     ],
     "tasks": {}
    },
@@ -19775,7 +19775,7 @@
     }
    ],
    "endpoint": {
-    "ws": "ws://127.0.0.1:9/devtools/browser/abc"
+    "ws": "ws://127.0.0.1:9/devtools/browser/abc?x=1"
    },
    "session": "default",
    "namespace": ""

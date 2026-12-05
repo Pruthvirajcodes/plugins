@@ -18,8 +18,9 @@ export async function currentOrNew(ctx: Ctx): Promise<Page> {
   await state.connect();
   const scoped = targetScope.getStore() ?? null;
   if (scoped !== null) return state.page(scoped);
-  const borrowed = borrowedTab(state);
   const target = activeTarget(state);
+  if (target && !state.opened.has(target)) await state.readoptOpenedTabs();
+  const borrowed = borrowedTab(state) ?? (target && state.targetInfos.has(target) && !state.opened.has(target) ? target : null);
   if (target && state.targetInfos.has(target) && !borrowed) return state.page();
   const page = await newTab(ctx, null);
   if (borrowed) noteOwnTab(state, page, borrowed);

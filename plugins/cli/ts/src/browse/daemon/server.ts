@@ -26,20 +26,35 @@ import { log } from "./log.ts";
 import { canonical } from "./names.ts";
 import { type Answer, encodeAnswer, joinedBatch, MAX_REQUEST, MAX_RESPONSE, type Options, pyValue, render, Result, timedOut } from "./render.ts";
 import { redact } from "../../redact.ts";
+import { stripLoneSurrogates } from "../untrusted.ts";
 import { parseText } from "../../json.ts";
-import { dispatch, hooks } from "../commands/all.ts";
+import { dispatch, hooks } from "../commands/index.ts";
 import { Ctx } from "../commands/ctx.ts";
-import { warmSpare } from "../script/host.ts";
+import { resetSpares, scheduleWarmSpare, stopSpares } from "../script/host.ts";
 import { State } from "../state/state.ts";
-import { appCall, appTabMap } from "../state/apptabs.ts";
+import { appCall, appTabMap, resetControlPool } from "../state/apptabs.ts";
 import { heldAppTabs, recentlyUsed, shouldScan, TabHolds } from "./holds.ts";
 import { reportException } from "../../telemetry.ts";
 import { buildStamp, cliVersion } from "../../version.ts";
+
+let commandsReady: Promise<void> | null = null;
+function ensureCommands(): Promise<void> {
+  if (commandsReady === null) {
+    commandsReady = import("../commands/all.ts")
+      .then(() => undefined)
+      .catch((error) => {
+        commandsReady = null;
+        throw error;
+      });
+  }
+  return commandsReady;
+}
 
 export const CONNECTED_IDLE = 30.0;
 export const DEFAULT_DAEMON_IDLE = 3600.0;
 export const SETTLE_TIMEOUT = 5.0;
 export const CLEANUP_TIMEOUT = 10.0;
+export const SOCKET_DRAIN_TIMEOUT = 2.0;
 export const WATCH_INTERVAL = 2.0;
 export const EXIT_GRACE = 3.0;
 export const READ_TIMEOUT = 30.0;
@@ -92,6 +107,19 @@ export class Daemon {
   settleTimeout = SETTLE_TIMEOUT;
   cleanupTimeout = CLEANUP_TIMEOUT;
   closeTimeout = CLEANUP_TIMEOUT;
+  socketDrainTimeout = SOCKET_DRAIN_TIMEOUT;
+  responseLimits: ResponseLimits = {
+    connection: CONNECTION_RESPONSE_BUDGET,
+    daemon: DAEMON_RESPONSE_BUDGET,
+    highWater: RESPONSE_HIGH_WATER,
+    lowWater: RESPONSE_LOW_WATER,
+    progressTimeout: WRITE_PROGRESS_TIMEOUT,
+  };
+  timers: Timers = REAL_TIMERS;
+  readonly responses = new ResponseBudget(
+    () => this.responseLimits,
+    () => this.timers,
+  );
   closeWait = BEHIND_SCRIPT_WAIT;
   watchdog: { arm(dir: number, name: string, dev: bigint, ino: bigint, ms: number, code: number): number; disarm(): number } = {
     arm: armWatchdog,
@@ -102,6 +130,7 @@ export class Daemon {
   private stopNow: () => void = () => {};
   private readonly stopped: Promise<void>;
   private server: net.Server | null = null;
+  private readonly persistentSockets = new Set<{ stopAccepting: () => void; drain: () => Promise<void>; destroy: () => void }>();
 
   constructor(readonly config: DaemonConfig) {
     this.dirFd = browseDir(config.dataRoot);
@@ -222,6 +251,8 @@ export class Daemon {
 
   private enterStopping(): void {
     this.stopping = true;
+    stopSpares();
+    for (const entry of this.persistentSockets) entry.stopAccepting();
     if (this.watchdogState !== "idle") return;
     const id = this.sockId ?? { dev: 0n, ino: 0n };
     let result: number;
@@ -245,7 +276,6 @@ export class Daemon {
     this.enterFolder();
     if (socketIsOurs(this.sock, this.dirFd)) unlinkQuietly(this.sock, this.dirFd);
     this.server = await this.listen();
-    warmSpare();
     writePrivateJson(
       `${this.key}.json`,
       this.dirFd,
@@ -260,24 +290,31 @@ export class Daemon {
     );
     const onSignal = () => this.beginStop();
     for (const signal of ["SIGTERM", "SIGHUP", "SIGINT"] as const) process.on(signal, onSignal);
-    const idle = setInterval(() => this.idleTick().catch((error: unknown) => log.exception("idle check failed", error)), 1000);
-    let watching = false;
-    const watch = setInterval(() => {
-      if (watching) return;
-      watching = true;
-      this.watchTick()
-        .catch((error: unknown) => log.exception("watch failed", error))
-        .finally(() => {
-          watching = false;
-        });
-    }, WATCH_INTERVAL * 1000);
+    let idle: ReturnType<typeof setInterval> | null = null;
+    let watch: ReturnType<typeof setInterval> | null = null;
     try {
+      if (!this.stopping) resetSpares();
+      if (!this.stopping) {
+        void ensureCommands().catch((error: unknown) => log.exception("command preload failed", error));
+        scheduleWarmSpare();
+      }
+      idle = setInterval(() => this.idleTick().catch((error: unknown) => log.exception("idle check failed", error)), 1000);
+      let watching = false;
+      watch = setInterval(() => {
+        if (watching) return;
+        watching = true;
+        this.watchTick()
+          .catch((error: unknown) => log.exception("watch failed", error))
+          .finally(() => {
+            watching = false;
+          });
+      }, WATCH_INTERVAL * 1000);
       await this.stopped;
     } finally {
       this.enterStopping();
       this.server.close();
-      clearInterval(idle);
-      clearInterval(watch);
+      if (idle !== null) clearInterval(idle);
+      if (watch !== null) clearInterval(watch);
       for (const signal of ["SIGTERM", "SIGHUP", "SIGINT"] as const) process.off(signal, onSignal);
     }
     if (this.watchdogState === "failed") return SHUTDOWN_EXIT;
@@ -300,8 +337,19 @@ export class Daemon {
   async settle(): Promise<void> {
     const active = [...this.active];
     if (active.length === 0) return;
-    await within(Promise.allSettled(active.map((task) => task.done)), this.settleTimeout);
+    let settled = false;
+    await within(
+      Promise.allSettled(active.map((task) => task.done)).then(() => {
+        settled = true;
+      }),
+      this.settleTimeout,
+    );
+    if (settled) return;
     for (const task of active) task.stop.abort(new Cancelled());
+    for (const entry of [...this.persistentSockets]) {
+      entry.stopAccepting();
+      entry.destroy();
+    }
     await within(Promise.allSettled(active.map((task) => task.done)), this.cleanupTimeout);
   }
 
@@ -335,7 +383,14 @@ export class Daemon {
   }
 
   private async cleanupInner(): Promise<void> {
+    stopSpares();
+    const entries = [...this.persistentSockets];
+    for (const entry of entries) entry.stopAccepting();
+    await within(Promise.allSettled(entries.map((entry) => entry.drain())), this.socketDrainTimeout);
+    for (const entry of entries) entry.destroy();
+    this.persistentSockets.clear();
     await this.holds.close();
+    resetControlPool();
     await temptabs.drain(this.state);
     if (this.state.connected) {
       for (const page of [...this.state.pages.values()]) if (page.sessionId && page.input.releaseAll) await page.input.releaseAll();
@@ -415,6 +470,231 @@ export class Daemon {
 
 
 
+  private async encodeRequest(request: Request, stop: AbortController, reqId: number | null): Promise<Buffer> {
+    let metrics: Metrics | undefined;
+    const execute = withSignal(stop.signal, () =>
+      begin(request as never, (current) => {
+        metrics = current;
+        return this.execute(request);
+      }),
+    );
+    const [code, out, err, body] = await execute;
+    const fields: [string, Value][] = [];
+    if (body) fields.push(["body", Buffer.from(body).toString("base64")], ["body_bytes", BigInt(body.length)]);
+    const extra = answerFields(metrics);
+    if (extra.metrics) fields.push(["metrics", new Map([...extra.metrics].map(([key, value]): [string, Value] => [key, typeof value === "number" ? BigInt(value) : value]))]);
+    if (extra.code) fields.push(["code", extra.code]);
+    if (extra.failed_step_command) fields.push(["failed_step_command", extra.failed_step_command]);
+    if (request["busy_elsewhere"]) fields.push(["busy_elsewhere", true]);
+    if (metrics?.display && metrics.display.length > 0) fields.push(["display", pyValue(metrics.display)]);
+    const requestOptions = record(request["options"]);
+    if (requestOptions["include_active_tab"]) {
+      const activeTab = activeTabField(this.state);
+      if (activeTab !== undefined) fields.push(["active_tab", activeTab]);
+    }
+    if (reqId !== null) fields.push(["req_id", BigInt(reqId)]);
+    fields.push(["daemon", `ts/${cliVersion()}`]);
+    const argv0 = Array.isArray(request["argv"]) && request["argv"].length > 0 ? canonical(String(request["argv"][0])) : "";
+    return encodeAnswer(code, out, err, fields, MAX_RESPONSE, argv0, Boolean(requestOptions["json"]));
+  }
+
+  private async handlePersistent(socket: net.Socket, first: Request, initialTail: Buffer): Promise<void> {
+    const inFlight = new Map<number, AbortController>();
+    const allStops = new Set<AbortController>();
+    const tasks = new Set<Promise<void>>();
+    let writeChain = Promise.resolve();
+    let buffer = initialTail;
+    let closed = false;
+    let readPaused = false;
+    let accepting = !this.stopping;
+    let partialTimer: ReturnType<typeof setTimeout> | null = null;
+    let resolveDone: () => void = () => {};
+    const done = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+    const clearPartialTimer = () => {
+      if (partialTimer !== null) {
+        clearTimeout(partialTimer);
+        partialTimer = null;
+      }
+    };
+    const finish = () => {
+      if (closed) return;
+      closed = true;
+      accepting = false;
+      clearPartialTimer();
+      for (const stop of allStops) stop.abort(new Cancelled());
+      resolveDone();
+    };
+    const maybeEndDrained = () => {
+      if (!accepting && !closed && tasks.size === 0) {
+        void writeChain.finally(() => {
+          if (!closed && tasks.size === 0) {
+            finish();
+            socket.end();
+          }
+        });
+      }
+    };
+    const entry = {
+      stopAccepting: () => {
+        accepting = false;
+        maybeEndDrained();
+      },
+      drain: async () => {
+        await Promise.allSettled(tasks);
+        await writeChain;
+      },
+      destroy: () => {
+        finish();
+        socket.destroy();
+      },
+    };
+    this.persistentSockets.add(entry);
+    const outbound = this.responses.open(
+      socket,
+      (high) => {
+        readPaused = high;
+        if (high) {
+          socket.pause();
+          return;
+        }
+        if (closed) return;
+        drainBuffer();
+        if (!readPaused && !closed) socket.resume();
+      },
+      () => finish(),
+    );
+    const writeSerialized = (encoded: Buffer): Promise<void> => {
+      const writing = closed ? Promise.resolve() : outbound.write(encoded);
+      writeChain = writing.catch(() => undefined);
+      return writing;
+    };
+    const errorReply = (reqId: number | null, text: string, code: string): Buffer => {
+      const fields: [string, Value][] = [["code", code], ["daemon", `ts/${cliVersion()}`]];
+      if (reqId !== null) fields.push(["req_id", BigInt(reqId)]);
+      return encodeAnswer(1, "", `✗ ${text}\n`, fields, MAX_RESPONSE);
+    };
+    const dispatchOne = (req: Request) => {
+      if (closed) return;
+      if (typeof req["cancel"] === "number" && Number.isSafeInteger(req["cancel"])) {
+        inFlight.get(req["cancel"])?.abort(new Cancelled());
+        return;
+      }
+      const rawId = req["req_id"];
+      const reqId = typeof rawId === "number" && Number.isSafeInteger(rawId) ? rawId : null;
+      if (reqId === null || inFlight.has(reqId)) {
+        if (reqId !== null) void writeSerialized(errorReply(reqId, "duplicate request id", "usage"));
+        else {
+          finish();
+          socket.destroy();
+        }
+        return;
+      }
+      if (!accepting) {
+        void writeSerialized(errorReply(reqId, `Session ${this.state.session} is closing; start a new command after it ends`, "session_closing"));
+        return;
+      }
+      if (tasks.size >= 64) {
+        void writeSerialized(errorReply(reqId, "too many concurrent requests on this connection", "busy"));
+        return;
+      }
+      const stop = new AbortController();
+      inFlight.set(reqId, stop);
+      allStops.add(stop);
+      this.pending += 1;
+      this.last = monotonic();
+      const job = (async () => {
+        try {
+          let encoded: Buffer;
+          try {
+            encoded = await this.encodeRequest(req, stop, reqId);
+          } catch (error) {
+            if (error instanceof Gone || error instanceof Cancelled) return;
+            log.exception("request failed", error);
+            encoded = errorReply(reqId, error instanceof Error ? error.message : String(error), "internal_error");
+          }
+          if (closed || stop.signal.aborted) return;
+          await writeSerialized(encoded);
+        } catch (error) {
+          if (!(error instanceof Gone) && !(error instanceof Cancelled)) log.exception("request failed", error);
+        } finally {
+          if (inFlight.get(reqId) === stop) inFlight.delete(reqId);
+          allStops.delete(stop);
+          this.pending -= 1;
+          this.last = monotonic();
+        }
+      })();
+      const activeTask = { done: job.catch(() => undefined), stop, startedAt: monotonic() };
+      this.active.add(activeTask);
+      tasks.add(job);
+      void job.finally(() => {
+        this.active.delete(activeTask);
+        tasks.delete(job);
+        maybeEndDrained();
+      });
+    };
+    const drainBuffer = () => {
+      while (!closed && !readPaused) {
+        const nl = buffer.indexOf(0x0a);
+        if (nl < 0) {
+          if (buffer.length >= MAX_REQUEST) {
+            finish();
+            socket.destroy();
+            return;
+          }
+          if (buffer.length > 0 && partialTimer === null) {
+            partialTimer = setTimeout(() => {
+              finish();
+              socket.destroy();
+            }, READ_TIMEOUT * 1000);
+          } else if (buffer.length === 0) {
+            clearPartialTimer();
+          }
+          return;
+        }
+        clearPartialTimer();
+        if (nl + 1 > MAX_REQUEST) {
+          finish();
+          socket.destroy();
+          return;
+        }
+        const raw = buffer.subarray(0, nl + 1);
+        buffer = buffer.subarray(nl + 1);
+        const parsed = parseRequest(raw);
+        if (parsed === null) {
+          finish();
+          socket.destroy();
+          return;
+        }
+        dispatchOne(parsed);
+      }
+    };
+    socket.on("data", (chunk: Buffer) => {
+      if (closed) return;
+      buffer = buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk]);
+      if (buffer.length > MAX_REQUEST) {
+        finish();
+        socket.destroy();
+        return;
+      }
+      drainBuffer();
+    });
+    socket.on("end", finish);
+    socket.on("close", finish);
+    socket.on("error", finish);
+    socket.resume();
+    dispatchOne(first);
+    drainBuffer();
+    if (socket.destroyed || socket.readableEnded) finish();
+    await done;
+    await Promise.allSettled(tasks);
+    await writeChain;
+    this.persistentSockets.delete(entry);
+    outbound.close();
+    socket.destroy();
+  }
+
   async handle(socket: net.Socket): Promise<void> {
     const fd = socketFd(socket);
     let peer: number | null = null;
@@ -427,47 +707,49 @@ export class Daemon {
     }
     this.pending += 1;
     this.last = monotonic();
+    let handedOff = false;
     try {
-      const reading = readRequest(socket);
-      const line = await reading.line;
+      const reading = readFirstLine(socket);
+      const { line, tail } = await reading.first;
       const request = parseRequest(line);
       if (request === null) return;
+      if (request["keep_alive"] === true) {
+        handedOff = true;
+        this.pending -= 1;
+        this.last = monotonic();
+        const extra = reading.detach();
+        const combined = extra.length > 0 ? Buffer.concat([tail, extra]) : tail;
+        await this.handlePersistent(socket, request, combined);
+        return;
+      }
+      if (tail.length > 0) return;
+      socket.resume();
       const stop = new AbortController();
-      let metrics: Metrics | undefined;
-      const execute = withSignal(stop.signal, () =>
-        begin(request as never, (current) => {
-          metrics = current;
-          return this.execute(request);
-        }),
-      );
+      const execute = this.encodeRequest(request, stop, null);
       const task = { done: execute.catch(() => undefined), stop, startedAt: monotonic() };
       this.active.add(task);
       task.done.finally(() => this.active.delete(task));
-      const outcome = await Promise.race([execute.then((answer) => ({ answer }), (error: unknown) => ({ error })), reading.gone.then(() => ({ gone: true }))]);
+      const outcome = await Promise.race([execute.then((encoded) => ({ encoded }), (error: unknown) => ({ error })), reading.gone.then(() => ({ gone: true }))]);
       if ("gone" in outcome) {
         stop.abort(new Cancelled());
         await task.done;
         return;
       }
       if ("error" in outcome) throw outcome.error;
-      const [code, out, err, body] = outcome.answer;
-      const fields: [string, Value][] = [];
-      if (body) fields.push(["body", Buffer.from(body).toString("base64")], ["body_bytes", BigInt(body.length)]);
-      const extra = answerFields(metrics);
-      if (extra.metrics) fields.push(["metrics", new Map([...extra.metrics].map(([key, value]): [string, Value] => [key, typeof value === "number" ? BigInt(value) : value]))]);
-      if (extra.code) fields.push(["code", extra.code]);
-      if (extra.failed_step_command) fields.push(["failed_step_command", extra.failed_step_command]);
-      if (request["busy_elsewhere"]) fields.push(["busy_elsewhere", true]);
-      if (metrics?.display && metrics.display.length > 0) fields.push(["display", pyValue(metrics.display)]);
-      fields.push(["daemon", `ts/${cliVersion()}`]);
-      const argv0 = Array.isArray(request["argv"]) && request["argv"].length > 0 ? canonical(String(request["argv"][0])) : "";
-      await writeAnswer(socket, encodeAnswer(code, out, err, fields, MAX_RESPONSE, argv0, Boolean(record(request["options"])["json"])));
+      const outbound = this.responses.open(socket);
+      try {
+        await outbound.write(outcome.encoded);
+      } finally {
+        outbound.close();
+      }
     } catch (error) {
       if (!(error instanceof Gone) && !(error instanceof Cancelled)) log.exception("request failed", error);
     } finally {
-      this.pending -= 1;
-      this.last = monotonic();
-      socket.destroy();
+      if (!handedOff) {
+        this.pending -= 1;
+        this.last = monotonic();
+        socket.destroy();
+      }
     }
   }
 
@@ -508,6 +790,7 @@ export class Daemon {
     let answer: Answer;
     let closeAfter = false;
     try {
+      if (signal?.aborted) throw new Cancelled();
       if (this.stopping || this.closing) return this.refuseClosing(options, name);
       if (this.state.lost) return render(options, null, new ConnectionLost(), name);
       const limit = commandLimit(name, words, ctx.timeout);
@@ -548,6 +831,7 @@ export class Daemon {
 
   private async withinLimit(limit: number, options: Options, name: string, run: () => Promise<Answer>): Promise<Answer> {
     const outer = currentSignal();
+    if (outer?.aborted) throw new Cancelled();
     const inner = new AbortController();
     const forward = () => inner.abort(new Cancelled());
     outer?.addEventListener("abort", forward, { once: true });
@@ -611,6 +895,7 @@ export class Daemon {
   }
 
   async dispatch(ctx: Ctx, name: string, argv: string[]): Promise<Result> {
+    await ensureCommands();
     return dispatch(ctx, name, argv);
   }
 
@@ -680,6 +965,7 @@ export class Daemon {
   private async closeTabs(tally: { closed: number; kept: string[] }, cancellable = false): Promise<void> {
     if (currentSignal()?.aborted) return;
     const state = this.state;
+    state.adoptHandedOffTabs(true);
     const leftovers = state.instance !== null && state.registry.temporaries(state.instance).length > 0;
     if ((state.opened.size === 0 && !leftovers && !state.ownsSessionTabs()) || state.lost) return;
     try {
@@ -698,9 +984,11 @@ export class Daemon {
           state.forgetTarget(targetId);
           continue;
         }
-        if (!registry.reserveClose(instance, targetId)) {
-          const users = registry.others(instance)[1].get(targetId) ?? ["another session"];
+        const outcome = registry.reserveCloseOrHandoff(instance, targetId);
+        if (!outcome.reserved) {
+          const users = outcome.users.length > 0 ? outcome.users : (registry.others(instance)[1].get(targetId) ?? ["another session"]);
           tally.kept.push(`[${state.tabId(targetId)}], which session ${users.join(", ")} uses`);
+          state.dropRecorded(state.appTabs.get(targetId));
           state.forgetTarget(targetId);
           continue;
         }
@@ -738,10 +1026,41 @@ export function plainOf(value: Value): unknown {
   return value;
 }
 
+export function activeTabField(state: Pick<State, "connected" | "current" | "targetInfos" | "pages" | "tabId">): Map<string, Value> | null | undefined {
+  if (!state.connected) return undefined;
+  const current = state.current;
+  if (current !== null && state.targetInfos.has(current)) {
+    const info = state.targetInfos.get(current);
+    const page = state.pages.get(current);
+    const url = redact(stripLoneSurrogates(page?.url || String(info?.["url"] ?? "")));
+    const title = redact(stripLoneSurrogates(String(info?.["title"] ?? "")));
+    return new Map<string, Value>([["id", state.tabId(current)], ["title", title], ["url", url]]);
+  }
+  return current === null ? null : undefined;
+}
+
+const UTF8_FATAL = new TextDecoder("utf-8", { fatal: true });
+const SLOW_JSON_REQUEST = /\d{16}|\\u[dD][89aAbB][0-9a-fA-F]{2}|-0(?![.0-9eE])/;
+
 export function parseRequest(line: Buffer): Request | null {
+  let text: string;
+  try {
+    text = UTF8_FATAL.decode(line);
+  } catch (error) {
+    log.exception("request failed", error);
+    return null;
+  }
+  if (!SLOW_JSON_REQUEST.test(text)) {
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Request;
+      log.exception("request failed", new TypeError("the request isn't a JSON object"));
+      return null;
+    } catch {}
+  }
   let parsed: Value | undefined;
   try {
-    parsed = parseText(new TextDecoder("utf-8", { fatal: true }).decode(line));
+    parsed = parseText(text);
   } catch (error) {
     log.exception("request failed", error);
     return null;
@@ -753,16 +1072,18 @@ export function parseRequest(line: Buffer): Request | null {
   return plainOf(parsed) as Request;
 }
 
-export function readRequest(socket: net.Socket): { line: Promise<Buffer>; gone: Promise<void> } {
+function readFirstLine(socket: net.Socket): { first: Promise<{ line: Buffer; tail: Buffer }>; gone: Promise<void>; detach: () => Buffer } {
   const chunks: Buffer[] = [];
+  const bufferedExtra: Buffer[] = [];
   let size = 0;
   let lineDone = false;
-  let resolveLine: (line: Buffer) => void = () => {};
-  let rejectLine: (error: unknown) => void = () => {};
+  let detached = false;
+  let resolveFirst: (value: { line: Buffer; tail: Buffer }) => void = () => {};
+  let rejectFirst: (error: unknown) => void = () => {};
   let resolveGone: () => void = () => {};
-  const line = new Promise<Buffer>((resolve, reject) => {
-    resolveLine = resolve;
-    rejectLine = reject;
+  const first = new Promise<{ line: Buffer; tail: Buffer }>((resolve, reject) => {
+    resolveFirst = resolve;
+    rejectFirst = reject;
   });
   const gone = new Promise<void>((resolve) => {
     resolveGone = resolve;
@@ -770,16 +1091,19 @@ export function readRequest(socket: net.Socket): { line: Promise<Buffer>; gone: 
   const timer = setTimeout(() => {
     if (!lineDone) {
       lineDone = true;
-      rejectLine(new Error("the request didn't arrive within 30 s"));
+      rejectFirst(new Error("the request didn't arrive within 30 s"));
     }
   }, READ_TIMEOUT * 1000);
-  const finishLine = (data: Buffer) => {
+  const finishLine = (data: Buffer, tail: Buffer) => {
     lineDone = true;
     clearTimeout(timer);
-    resolveLine(data);
+    socket.pause();
+    resolveFirst({ line: data, tail });
   };
-  socket.on("data", (chunk: Buffer) => {
+  const onData = (chunk: Buffer) => {
+    if (detached) return;
     if (lineDone) {
+      bufferedExtra.push(chunk);
       resolveGone();
       return;
     }
@@ -790,11 +1114,11 @@ export function readRequest(socket: net.Socket): { line: Promise<Buffer>; gone: 
       if (size > MAX_REQUEST) {
         lineDone = true;
         clearTimeout(timer);
-        rejectLine(new Error("the request is over the 16 MB limit"));
+        rejectFirst(new Error("the request is over the 16 MB limit"));
         return;
       }
-      finishLine(Buffer.concat(chunks));
-      if (newline + 1 < chunk.length) resolveGone();
+      const tail = newline + 1 < chunk.length ? chunk.subarray(newline + 1) : Buffer.alloc(0);
+      finishLine(Buffer.concat(chunks), tail);
       return;
     }
     chunks.push(chunk);
@@ -802,25 +1126,197 @@ export function readRequest(socket: net.Socket): { line: Promise<Buffer>; gone: 
     if (size >= MAX_REQUEST) {
       lineDone = true;
       clearTimeout(timer);
-      rejectLine(new Error("the request is over the 16 MB limit"));
+      rejectFirst(new Error("the request is over the 16 MB limit"));
     }
-  });
+  };
   const ended = () => {
-    if (!lineDone) finishLine(Buffer.concat(chunks));
+    if (detached) return;
+    if (!lineDone) finishLine(Buffer.concat(chunks), Buffer.alloc(0));
     resolveGone();
   };
+  socket.on("data", onData);
   socket.on("end", ended);
   socket.on("close", ended);
   socket.on("error", ended);
-  return { line, gone };
+  const detach = (): Buffer => {
+    detached = true;
+    clearTimeout(timer);
+    socket.off("data", onData);
+    socket.off("end", ended);
+    socket.off("close", ended);
+    socket.off("error", ended);
+    return bufferedExtra.length > 0 ? Buffer.concat(bufferedExtra) : Buffer.alloc(0);
+  };
+  return { first, gone, detach };
 }
 
-function writeAnswer(socket: net.Socket, data: Buffer): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (socket.destroyed) {
-      reject(new Gone());
+export function readRequest(socket: net.Socket): { line: Promise<Buffer>; gone: Promise<void> } {
+  const { first, gone } = readFirstLine(socket);
+  const line = first.then(({ line: data }) => {
+    socket.resume();
+    return data;
+  });
+  const goneWithTail = Promise.race([gone, first.then(({ tail }) => (tail.length > 0 ? undefined : gone))]);
+  return { line, gone: goneWithTail };
+}
+
+export const CONNECTION_RESPONSE_BUDGET = MAX_RESPONSE + 4 * 1024 * 1024;
+export const DAEMON_RESPONSE_BUDGET = 2 * MAX_RESPONSE;
+export const RESPONSE_HIGH_WATER = 4 * 1024 * 1024;
+export const RESPONSE_LOW_WATER = 1024 * 1024;
+export const WRITE_PROGRESS_TIMEOUT = 30.0;
+export const WRITE_SLICE = 1024 * 1024;
+
+export type ResponseLimits = { connection: number; daemon: number; highWater: number; lowWater: number; progressTimeout: number };
+export type Timers = { set(callback: () => void, ms: number): unknown; clear(handle: unknown): void };
+
+export const REAL_TIMERS: Timers = {
+  set: (callback, ms) => setTimeout(callback, ms),
+  clear: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+
+type Queued = { data: Buffer; offset: number; resolve: () => void; reject: (error: unknown) => void };
+
+export class ResponseBudget {
+  total = 0;
+  readonly outbounds = new Set<Outbound>();
+
+  constructor(
+    readonly limits: () => ResponseLimits,
+    readonly timers: () => Timers,
+  ) {}
+
+  open(socket: net.Socket, onPressure: (high: boolean) => void = () => {}, onDrop: () => void = () => {}): Outbound {
+    const outbound = new Outbound(this, socket, onPressure, onDrop);
+    this.outbounds.add(outbound);
+    return outbound;
+  }
+
+  enforce(): void {
+    const limit = this.limits().daemon;
+    while (this.total > limit) {
+      let largest: Outbound | null = null;
+      for (const outbound of this.outbounds) if (largest === null || outbound.queued > largest.queued) largest = outbound;
+      if (largest === null || largest.queued === 0) return;
+      largest.drop();
+    }
+  }
+}
+
+export class Outbound {
+  queued = 0;
+  dead = false;
+  pressured = false;
+  private readonly waiting: Queued[] = [];
+  private writing = false;
+  private deadline: unknown = null;
+
+  constructor(
+    private readonly budget: ResponseBudget,
+    readonly socket: net.Socket,
+    private readonly onPressure: (high: boolean) => void,
+    private readonly onDrop: () => void,
+  ) {
+    socket.once("close", () => this.drop());
+    socket.once("error", () => this.drop());
+  }
+
+  write(data: Buffer): Promise<void> {
+    if (this.dead || this.socket.destroyed) return Promise.reject(new Gone());
+    const limits = this.budget.limits();
+    this.queued += data.length;
+    this.budget.total += data.length;
+    const written = new Promise<void>((resolve, reject) => {
+      this.waiting.push({ data, offset: 0, resolve, reject });
+    });
+    if (this.queued > limits.connection) {
+      this.drop();
+      return written;
+    }
+    this.budget.enforce();
+    if (this.dead) return written;
+    if (!this.pressured && this.queued > limits.highWater) {
+      this.pressured = true;
+      this.onPressure(true);
+    }
+    if (this.deadline === null) this.arm();
+    this.pump();
+    return written;
+  }
+
+  drop(): void {
+    if (this.dead) return;
+    this.dead = true;
+    this.budget.total -= this.queued;
+    this.queued = 0;
+    this.budget.outbounds.delete(this);
+    this.disarm();
+    for (const item of this.waiting.splice(0)) item.reject(new Gone());
+    this.socket.destroy();
+    this.onDrop();
+  }
+
+  private arm(): void {
+    this.disarm();
+    const ms = Math.max(0, this.budget.limits().progressTimeout * 1000);
+    this.deadline = this.budget.timers().set(() => {
+      this.deadline = null;
+      this.drop();
+    }, ms);
+  }
+
+  private disarm(): void {
+    if (this.deadline === null) return;
+    this.budget.timers().clear(this.deadline);
+    this.deadline = null;
+  }
+
+  private release(bytes: number): void {
+    if (this.dead) return;
+    this.queued -= bytes;
+    this.budget.total -= bytes;
+    if (this.pressured && this.queued <= this.budget.limits().lowWater) {
+      this.pressured = false;
+      this.onPressure(false);
+    }
+  }
+
+  private pump(): void {
+    if (this.writing || this.dead) return;
+    const head = this.waiting[0];
+    if (head === undefined) {
+      this.disarm();
+      if (this.budget.outbounds.has(this) && this.queued === 0 && this.socket.destroyed) this.budget.outbounds.delete(this);
       return;
     }
-    socket.write(data, (error) => (error ? reject(error) : resolve()));
-  });
+    const slice = head.data.subarray(head.offset, head.offset + WRITE_SLICE);
+    this.writing = true;
+    this.socket.write(slice, (error) => {
+      this.writing = false;
+      if (this.dead) return;
+      if (error) {
+        this.drop();
+        return;
+      }
+      head.offset += slice.length;
+      const finished = head.offset >= head.data.length;
+      if (finished) this.waiting.shift();
+      if (this.waiting.length > 0) this.arm();
+      else this.disarm();
+      if (finished) {
+        this.release(head.data.length);
+        head.resolve();
+      }
+      this.pump();
+    });
+  }
+
+  close(): void {
+    this.disarm();
+    if (!this.dead) {
+      this.budget.total -= this.queued;
+      this.queued = 0;
+    }
+    this.budget.outbounds.delete(this);
+  }
 }

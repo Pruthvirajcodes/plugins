@@ -1,5 +1,6 @@
-import { connect as bunConnect } from "bun";
-import { lstatSync, writeSync } from "node:fs";
+import { closeSync, constants as fsConstants, lstatSync, openSync, writeSync } from "node:fs";
+import { basename, dirname } from "node:path";
+import { connectAt, peerUid } from "../libc.ts";
 import { dumps, type JsonObject, object, type Value } from "../json.ts";
 import { closeDir } from "../privatefs.ts";
 import { uid } from "../paths.ts";
@@ -9,14 +10,14 @@ import { cliVersion } from "../version.ts";
 import { Found } from "../browse/args.ts";
 import { answerDeadline } from "../browse/deadline.ts";
 import { awaitDaemon, DaemonDidNotStart, spawnDaemon } from "../browse/daemon/spawn.ts";
-import { BrowseError, PythonCrash } from "../browse/errors.ts";
-import { Absent, CONNECT_WAIT_MS, connect, exchange, Link } from "../browse/exchange.ts";
+import { BrowseError, cancelledAfterSend, formatG, gone, mutatingCommand, PythonCrash, stalled, unreachable } from "../browse/errors.ts";
+import { Absent, CONNECT_WAIT_MS, connect, exchange, Link, linkOnFd, MAX_RESPONSE, type OutgoingFrame } from "../browse/exchange.ts";
 import { pluginMode } from "../browse/route.ts";
-import { agentEnv, type Endpoint, endpointChoice, endpointKey, namespaceName, optionsFrom, Refused, rootOf, sessionKey, sessionName, sessionOwner, splitUrl } from "../browse/request.ts";
+import { agentEnv, type Endpoint, endpointChoice, endpointKey, envSession, namespaceName, optionsFrom, Refused, rootOf, sessionKey, sessionName, sessionOwner, splitUrl } from "../browse/request.ts";
 import { autoSessionsOn, claimAutoSession } from "../browse/serve.ts";
 import { Call } from "../telemetry.ts";
 import { type ManageArgs, manageMain, MCP_MANAGE_HELP, parseManage } from "./install.ts";
-import { type DisplayRef, MAX_DISPLAY_IMAGES } from "./tools.ts";
+import { type DisplayRef, MAX_DISPLAY_IMAGES, type TabInfo } from "./tools.ts";
 import { checkSocket, deriveAutoSession, NoDaemon, openBrowseDir } from "../browse/session.ts";
 import { stripLoneSurrogates } from "../browse/untrusted.ts";
 import { McpServer, serveStdio } from "./server.ts";
@@ -113,13 +114,13 @@ function endpointLabel(endpoint: Endpoint): string {
   const url = endpoint.ws ? endpoint.ws : endpoint.port !== undefined ? undefined : process.env["ARDIA_CDP_URL"];
   if (url) {
     const parts = splitUrl(url);
-    return `${parts.netloc}${parts.path}`;
+    return `${parts.netloc.slice(parts.netloc.lastIndexOf("@") + 1)}${parts.path}`;
   }
   return endpoint.port !== undefined ? `--port ${endpoint.port}` : "Ardia";
 }
 
 function chooseSession(found: Found, derive: (cwd: string) => string | null = deriveAutoSession): string | null {
-  if (found.value("session") || process.env["AGENT_BROWSER_SESSION"] || !autoSessionsOn(found)) return null;
+  if (found.value("session") || envSession() || !autoSessionsOn(found)) return null;
   const id = derive(process.cwd());
   if (id !== null) found.values.set("session", id);
   return id;
@@ -148,7 +149,21 @@ export function displayRefs(value: unknown): DisplayRef[] {
     };
     const digits = (given: unknown) => (typeof given === "string" && /^\d{1,40}$/u.test(given) ? given : null);
     const bytes = typeof record["size"] === "number" && Number.isSafeInteger(record["size"]) && record["size"] >= 0 ? record["size"] : null;
-    out.push({ path: record["path"], scale: positive(record["scale"]), dpr: positive(record["dpr"]), viewport: size(record["viewport"]), image: size(record["image"]), region: region(record["region"]), dev: digits(record["dev"]), ino: digits(record["ino"]), size: bytes });
+    const maxInlineBase64 = Math.ceil(1_500_000 / 3) * 4 + 4;
+    const inlineMime = record["mimeType"] === "image/png" || record["mimeType"] === "image/jpeg" ? record["mimeType"] : undefined;
+    const inlineData = typeof record["data"] === "string" && record["data"].length > 0 && record["data"].length <= maxInlineBase64 ? record["data"] : undefined;
+    out.push({
+      path: record["path"],
+      scale: positive(record["scale"]),
+      dpr: positive(record["dpr"]),
+      viewport: size(record["viewport"]),
+      image: size(record["image"]),
+      region: region(record["region"]),
+      dev: digits(record["dev"]),
+      ino: digits(record["ino"]),
+      size: bytes,
+      ...(inlineData !== undefined && inlineMime !== undefined ? { data: inlineData, mimeType: inlineMime } : {}),
+    });
   }
   return out;
 }
@@ -157,20 +172,210 @@ function failed(text: string, code: string | null, exit = 1): DaemonAnswer {
   return { exit, out: "", err: `✗ ${text}\n`, code };
 }
 
-function answerOf(raw: Buffer): DaemonAnswer {
-  const parsed = JSON.parse(raw.toString("utf8")) as Record<string, unknown>;
+function parsePiggybackTab(value: unknown): TabInfo | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== "object" || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const id = typeof record["id"] === "string" ? record["id"] : "";
+  const url = typeof record["url"] === "string" ? record["url"] : "";
+  if (id === "" && url === "") return null;
+  return { id, title: typeof record["title"] === "string" ? record["title"] : "", url };
+}
+
+function answerFromParsed(parsed: Record<string, unknown>): DaemonAnswer {
   const exit = Number(parsed["exit"] ?? 1);
   const display = displayRefs(parsed["display"]);
+  const activeTab = parsePiggybackTab(parsed["active_tab"]);
   return {
     exit: Number.isFinite(exit) ? exit : 1,
     out: typeof parsed["out"] === "string" ? parsed["out"] : "",
     err: typeof parsed["err"] === "string" ? parsed["err"] : "",
     code: typeof parsed["code"] === "string" ? parsed["code"] : null,
     ...(display.length > 0 ? { display } : {}),
+    ...(activeTab !== undefined ? { activeTab } : {}),
   };
 }
 
-async function socketLink(path: string): Promise<Link> {
+function answerOf(raw: Buffer): DaemonAnswer {
+  return answerFromParsed(JSON.parse(raw.toString("utf8")) as Record<string, unknown>);
+}
+
+type PendingMcp = {
+  command: string;
+  frame: OutgoingFrame | undefined;
+  allowUntagged: boolean;
+  resolve: (answer: DaemonAnswer) => void;
+  reject: (error: unknown) => void;
+  timer: ReturnType<typeof setTimeout>;
+  cleanup: () => void;
+};
+
+class ReusedBeforeWriteError extends Error {}
+
+class PersistentDaemonConn {
+  private buffer: Buffer = Buffer.alloc(0);
+  private closed = false;
+  private retired = false;
+  private readonly pending = new Map<number, PendingMcp>();
+
+  constructor(
+    private readonly link: Link,
+    private readonly onClosed: () => void,
+    private readonly onKeepAliveConfirmed: () => void,
+    private readonly onNoKeepAlive: () => void,
+  ) {
+    link.onChunk = (chunk) => this.onChunk(chunk);
+    link.onEnd = () => this.failAll();
+    this.bumpRef();
+  }
+
+  get alive(): boolean {
+    return this.open && !this.retired;
+  }
+
+  private get open(): boolean {
+    return !this.closed && this.link.socket !== undefined && !this.link.got.ended;
+  }
+
+  retire(): void {
+    if (this.retired) return;
+    this.retired = true;
+    this.onClosed();
+    if (this.pending.size === 0) this.destroy();
+  }
+
+  private bumpRef(): void {
+    if (this.retired && this.pending.size === 0) {
+      this.destroy();
+      return;
+    }
+    const sock = this.link.socket;
+    if (sock === undefined) return;
+    if (this.pending.size === 0) sock.unref();
+    else sock.ref();
+  }
+
+  private onChunk(chunk: Uint8Array): void {
+    if (this.closed) return;
+    const incoming = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    this.buffer = this.buffer.length === 0 ? incoming : Buffer.concat([this.buffer, incoming]);
+    for (let nl = this.buffer.indexOf(0x0a); nl >= 0; nl = this.buffer.indexOf(0x0a)) {
+      if (nl + 1 > MAX_RESPONSE) {
+        this.failAll(new BrowseError("The daemon's answer was too large", 1, undefined, "answer_too_large"));
+        return;
+      }
+      const line = this.buffer.subarray(0, nl).toString("utf8");
+      this.buffer = this.buffer.subarray(nl + 1);
+      let raw: unknown;
+      try {
+        raw = JSON.parse(line);
+      } catch (error) {
+        this.failAll(error);
+        return;
+      }
+      if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+        this.failAll(new SyntaxError("The daemon's answer wasn't a JSON object"));
+        return;
+      }
+      const parsed = raw as Record<string, unknown>;
+      const reqId = parsed["req_id"];
+      if (typeof reqId === "number") {
+        const entry = this.pending.get(reqId);
+        if (entry === undefined) continue;
+        this.pending.delete(reqId);
+        clearTimeout(entry.timer);
+        entry.cleanup();
+        this.bumpRef();
+        this.onKeepAliveConfirmed();
+        entry.resolve(answerFromParsed(parsed));
+      } else if (this.pending.size === 1) {
+        const lone = this.pending.entries().next().value;
+        if (lone === undefined || !lone[1].allowUntagged) {
+          this.failAll();
+          return;
+        }
+        const [onlyId, entry] = lone;
+        this.pending.delete(onlyId);
+        clearTimeout(entry.timer);
+        entry.cleanup();
+        this.onNoKeepAlive();
+        this.destroy();
+        entry.resolve(answerFromParsed(parsed));
+        return;
+      } else {
+        this.failAll();
+        return;
+      }
+    }
+    if (this.buffer.length > MAX_RESPONSE) {
+      this.failAll(new BrowseError("The daemon's answer was too large", 1, undefined, "answer_too_large"));
+    }
+  }
+
+  private failAll(overrideError?: unknown): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.onClosed();
+    this.link.destroy();
+    const entries = [...this.pending.values()];
+    this.pending.clear();
+    for (const entry of entries) {
+      clearTimeout(entry.timer);
+      entry.cleanup();
+      if (overrideError !== undefined) entry.reject(overrideError);
+      else if (entry.frame?.mayHaveReachedPeer !== true) entry.reject(new ReusedBeforeWriteError(entry.command));
+      else entry.reject(gone(entry.command));
+    }
+  }
+
+  destroy(): void {
+    this.failAll();
+  }
+
+  request(line: Buffer, reqId: number, command: string, seconds: number, allowUntagged: boolean, signal?: AbortSignal): Promise<DaemonAnswer> {
+    if (signal?.aborted) return Promise.reject(new BrowseError("cancelled", 130, "interrupted"));
+    if (!this.alive) return Promise.reject(new ReusedBeforeWriteError(command));
+    return new Promise<DaemonAnswer>((resolve, reject) => {
+      const frame = this.link.prepare(line);
+      const abandon = () => {
+        if (frame.withdraw()) {
+          this.bumpRef();
+          return;
+        }
+        if (frame.state === "partial") {
+          this.failAll();
+          return;
+        }
+        if (this.open) this.link.send(Buffer.from(`{"cancel":${reqId}}\n`, "utf8"));
+        if (allowUntagged) this.retire();
+        this.bumpRef();
+      };
+      const onAbort = () => {
+        if (!this.pending.delete(reqId)) return;
+        clearTimeout(timer);
+        const reached = frame.mayHaveReachedPeer;
+        abandon();
+        reject(reached ? cancelledAfterSend(command) : new BrowseError("cancelled", 130, "interrupted"));
+      };
+      const timer = setTimeout(() => {
+        if (!this.pending.delete(reqId)) return;
+        signal?.removeEventListener("abort", onAbort);
+        const reached = frame.mayHaveReachedPeer;
+        abandon();
+        reject(reached ? stalled(command, seconds) : unreachable(`the ardia browse daemon didn't take the command in ${formatG(seconds)} s (see the session log)`));
+      }, Math.max(1, seconds * 1000));
+      const cleanup = () => signal?.removeEventListener("abort", onAbort);
+      const entry: PendingMcp = { command, frame, allowUntagged, resolve, reject, timer, cleanup };
+      this.pending.set(reqId, entry);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.bumpRef();
+      this.link.enqueue(frame);
+    });
+  }
+}
+
+export async function socketLink(path: string, peerUidOf: (fd: number) => number = peerUid): Promise<Link> {
   let info;
   try {
     info = lstatSync(path);
@@ -178,23 +383,21 @@ async function socketLink(path: string): Promise<Link> {
     throw new BrowseError(`No daemon socket at ${path}`, 1, "daemon_unreachable");
   }
   if (!info.isSocket() || info.uid !== uid()) throw new BrowseError(`Refusing ${path}: it isn't a socket owned by you`, 1, "socket_refused");
-  const link = new Link();
+  let dirFd: number;
   try {
-    link.socket = await bunConnect({
-      unix: path,
-      allowHalfOpen: true,
-      socket: {
-        data: (_socket, chunk) => link.received(chunk),
-        drain: () => link.drain(),
-        end: () => link.ended(),
-        close: () => link.ended(),
-        error: (_socket, error) => link.ended(error.message),
-      },
-    });
+    dirFd = openSync(dirname(path), fsConstants.O_RDONLY | fsConstants.O_DIRECTORY);
   } catch (error) {
     throw new BrowseError(`Can't reach the daemon at ${path}: ${error instanceof Error ? error.message : String(error)}`, 1, "daemon_unreachable");
   }
-  return link;
+  let fd: number;
+  try {
+    fd = connectAt(dirFd, basename(path), CONNECT_WAIT_MS);
+  } catch (error) {
+    throw new BrowseError(`Can't reach the daemon at ${path}: ${error instanceof Error ? error.message : String(error)}`, 1, "daemon_unreachable");
+  } finally {
+    closeSync(dirFd);
+  }
+  return linkOnFd(fd, peerUidOf);
 }
 
 export type SessionClaim = (root: string, namespace: string, keySource: string, id: string, timeout: Value, signal?: AbortSignal) => Promise<{ notice: string | null }>;
@@ -212,6 +415,12 @@ export class SessionDaemon implements Daemon {
   private claimedAt = -Infinity;
   private claiming: { promise: Promise<string | null>; controller: AbortController; waiters: number; aborted: boolean } | null = null;
   private cleanup: Promise<void> | null = null;
+  private persistent: PersistentDaemonConn | null = null;
+  private opening: Promise<PersistentDaemonConn> | null = null;
+  private probing: Promise<void> | null = null;
+  private keepAlive: "unknown" | "yes" | "no" = "unknown";
+  private closed = false;
+  private nextReqId = 1;
 
   constructor(
     private readonly found: Found,
@@ -274,7 +483,7 @@ export class SessionDaemon implements Daemon {
     }
   }
 
-  private payload(request: DaemonRequest): { line: Buffer; timeout: Value } {
+  private payload(request: DaemonRequest, keepAlive = false, reqId?: number): { line: Buffer; timeout: Value } {
     const { entries, timeout: defaultTimeout } = optionsFrom(this.found);
     let timeout: Value = defaultTimeout;
     const givenTimeout = this.found.value("timeout");
@@ -284,21 +493,135 @@ export class SessionDaemon implements Daemon {
       timeout = BigInt(parsed);
       entries.set("timeout_ms", timeout);
     }
-    entries.set("json", request.json);
-    entries.set("full", request.full);
-    if (request.maxOutput !== null) entries.set("max_output", BigInt(request.maxOutput));
-    entries.set("content_boundaries", true);
-    entries.set("_session", this.session);
-    const payload = object([
-      ["argv", request.argv],
-      ["options", entries],
-      ["cwd", process.cwd()],
-      ["env", agentEnv()],
-      ["stdin", request.stdin === null ? null : stripLoneSurrogates(request.stdin)],
-      ["telemetry", shareable()],
-      ["caller", routedCaller()],
-    ]);
-    return { line: Buffer.from(`${dumps(payload, "spaced")}\n`, "utf8"), timeout };
+    let hasBig = false;
+    const plainOptions: Record<string, unknown> = {};
+    for (const [key, value] of entries) {
+      if (typeof value === "bigint") {
+        const num = Number(value);
+        if (!Number.isSafeInteger(num)) hasBig = true;
+        plainOptions[key] = num;
+      } else {
+        plainOptions[key] = value;
+      }
+    }
+    if (hasBig || (request.maxOutput !== null && !Number.isSafeInteger(request.maxOutput))) {
+      entries.set("json", request.json);
+      entries.set("full", request.full);
+      if (request.maxOutput !== null) entries.set("max_output", BigInt(request.maxOutput));
+      entries.set("content_boundaries", true);
+      entries.set("include_active_tab", true);
+      entries.set("_session", this.session);
+      const pairs: [string, Value][] = [
+        ["argv", request.argv],
+        ["options", entries],
+        ["cwd", process.cwd()],
+        ["env", agentEnv()],
+        ["stdin", request.stdin === null ? null : stripLoneSurrogates(request.stdin)],
+        ["telemetry", shareable()],
+        ["caller", routedCaller()],
+      ];
+      if (keepAlive && reqId !== undefined) pairs.push(["keep_alive", true], ["req_id", BigInt(reqId)]);
+      return { line: Buffer.from(`${dumps(object(pairs), "spaced")}\n`, "utf8"), timeout };
+    }
+    plainOptions["json"] = request.json;
+    plainOptions["full"] = request.full;
+    if (request.maxOutput !== null) plainOptions["max_output"] = request.maxOutput;
+    plainOptions["content_boundaries"] = true;
+    plainOptions["include_active_tab"] = true;
+    plainOptions["_session"] = this.session;
+    const envObj: Record<string, unknown> = {};
+    for (const [key, value] of agentEnv()) envObj[key] = value;
+    const callerRaw = routedCaller();
+    const callerObj = callerRaw instanceof Map ? Object.fromEntries(callerRaw) : callerRaw;
+    const body: Record<string, unknown> = {
+      argv: request.argv,
+      options: plainOptions,
+      cwd: process.cwd(),
+      env: envObj,
+      stdin: request.stdin === null ? null : stripLoneSurrogates(request.stdin),
+      telemetry: shareable(),
+      caller: callerObj,
+    };
+    if (keepAlive && reqId !== undefined) {
+      body["keep_alive"] = true;
+      body["req_id"] = reqId;
+    }
+    return { line: Buffer.from(`${JSON.stringify(body)}\n`, "utf8"), timeout };
+  }
+
+  close(): void {
+    this.closed = true;
+    const conn = this.persistent;
+    this.persistent = null;
+    conn?.destroy();
+  }
+
+  private async persistentConn(signal?: AbortSignal): Promise<{ conn: PersistentDaemonConn; reused: boolean }> {
+    if (signal?.aborted) throw new BrowseError("cancelled", 130, "interrupted");
+    if (this.closed) throw new BrowseError("daemon client closed", 1, "daemon_unreachable");
+    if (this.persistent !== null && this.persistent.alive) return { conn: this.persistent, reused: true };
+    let pending = this.opening;
+    if (pending === null) {
+      pending = (async () => {
+        const link = await this.link();
+        if (this.closed) {
+          link.destroy();
+          throw new BrowseError("daemon client closed", 1, "daemon_unreachable");
+        }
+        const conn = new PersistentDaemonConn(
+          link,
+          () => {
+            if (this.persistent === conn) this.persistent = null;
+          },
+          () => {
+            this.keepAlive = "yes";
+          },
+          () => {
+            this.keepAlive = "no";
+          },
+        );
+        this.persistent = conn;
+        return conn;
+      })();
+      this.opening = pending;
+      const clearOpening = () => {
+        if (this.opening === pending) this.opening = null;
+      };
+      pending.then(clearOpening, clearOpening);
+    }
+    if (signal === undefined) return { conn: await pending, reused: false };
+    const conn = await new Promise<PersistentDaemonConn>((resolve, reject) => {
+      const onAbort = () => reject(new BrowseError("cancelled", 130, "interrupted"));
+      signal.addEventListener("abort", onAbort, { once: true });
+      pending.then(
+        (opened) => {
+          signal.removeEventListener("abort", onAbort);
+          if (signal.aborted) reject(new BrowseError("cancelled", 130, "interrupted"));
+          else resolve(opened);
+        },
+        (error) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(error);
+        },
+      );
+    });
+    return { conn, reused: false };
+  }
+
+  private waitProbe(signal?: AbortSignal): Promise<void> {
+    const active = this.probing;
+    if (active === null) return Promise.resolve();
+    if (signal === undefined) return active;
+    if (signal.aborted) return Promise.reject(new BrowseError("cancelled", 130, "interrupted"));
+    return new Promise<void>((resolve, reject) => {
+      const onAbort = () => reject(new BrowseError("cancelled", 130, "interrupted"));
+      signal.addEventListener("abort", onAbort, { once: true });
+      active.then(() => {
+        signal.removeEventListener("abort", onAbort);
+        if (signal.aborted) reject(new BrowseError("cancelled", 130, "interrupted"));
+        else resolve();
+      });
+    });
   }
 
   private awaitCleanup(signal?: AbortSignal): Promise<void> {
@@ -407,11 +730,55 @@ export class SessionDaemon implements Daemon {
         const answer = await this.run(request, signal, quickMs);
         return { ...answer, err: `${notice}\n${answer.err}` };
       }
-      const { line, timeout } = this.payload(request);
+      while (this.keepAlive === "unknown" && this.probing !== null) {
+        await this.waitProbe(signal);
+      }
+      const isProbe = this.keepAlive === "unknown";
+      const usePersistent = this.keepAlive !== "no";
+      const reqId = usePersistent ? this.nextReqId++ : undefined;
+      const { line, timeout } = this.payload(request, usePersistent, reqId);
       if (line.length - 1 > MAX_REQUEST_BYTES) return failed("The request is over 16 MB", "request_too_large");
       const deadline = answerDeadline(request.argv, timeout);
       const seconds = quickMs !== undefined ? quickMs / 1000 : typeof deadline === "number" ? deadline : FALLBACK_DEADLINE_S;
       if (signal?.aborted) return failed("cancelled", "interrupted", 130);
+      if (usePersistent && reqId !== undefined) {
+        let releaseProbe: (() => void) | null = null;
+        if (isProbe) {
+          this.probing = new Promise<void>((resolve) => {
+            releaseProbe = resolve;
+          });
+        }
+        try {
+          const runOnce = async (id: number, bytes: Buffer): Promise<{ answer: DaemonAnswer; reused: boolean; conn: PersistentDaemonConn }> => {
+            const { conn, reused } = await this.persistentConn(signal);
+            const answer = await conn.request(bytes, id, request.argv[0] ?? "", seconds, isProbe || !reused, signal);
+            if (answer.code === "session_closing") conn.retire();
+            return { answer, reused, conn };
+          };
+          try {
+            const { answer, reused } = await runOnce(reqId, line);
+            if (reused && answer.code === "session_closing" && !signal?.aborted && !mutatingCommand(request.argv[0] ?? "")) {
+              const retryId = this.nextReqId++;
+              const retryPayload = this.payload(request, true, retryId);
+              return (await runOnce(retryId, retryPayload.line)).answer;
+            }
+            return answer;
+          } catch (error) {
+            if (error instanceof ReusedBeforeWriteError && !signal?.aborted) {
+              const retryId = this.nextReqId++;
+              const retryPayload = this.payload(request, true, retryId);
+              return (await runOnce(retryId, retryPayload.line)).answer;
+            }
+            if (error instanceof ReusedBeforeWriteError) throw gone(request.argv[0] ?? "");
+            throw error;
+          }
+        } finally {
+          if (releaseProbe !== null) {
+            this.probing = null;
+            (releaseProbe as () => void)();
+          }
+        }
+      }
       const link = await this.link(signal);
       if (signal?.aborted) {
         link.destroy();
@@ -487,6 +854,10 @@ export async function mcpMain(parsed: McpArgs | { error: string }): Promise<numb
   process.once("SIGINT", stop);
   process.once("SIGHUP", stop);
   process.stdout.on("error", stop);
-  await session.done;
+  try {
+    await session.done;
+  } finally {
+    daemon.close();
+  }
   return 0;
 }

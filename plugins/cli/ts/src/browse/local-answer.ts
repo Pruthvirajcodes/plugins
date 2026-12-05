@@ -2,13 +2,11 @@ import { resolve as resolvePath } from "node:path";
 import { type JsonObject, type Value } from "../json.ts";
 import { expandUser } from "../paths.ts";
 import { redact } from "../redact.ts";
-import { ParamsError, readParamsStdin as decodeParamsStdin } from "./cdp/params.ts";
-import { CDP_FLAGS, cdpParams, cdpTarget } from "./commands/cdp.ts";
 import { parse } from "./commands/parse.ts";
 import { BrowseError, Usage } from "./daemon-errors.ts";
 import { renderPlain, type Result } from "./daemon/render.ts";
 import { readStdin } from "./local.ts";
-import { ALIASES as READ_ALIASES, flags as readFlags, readsStdin, relative } from "./read/pages.ts";
+import { ALIASES as READ_ALIASES, flags as readFlags, readsStdin, relative } from "./read/args.ts";
 import { parseTimeout } from "./script/timeout.ts";
 
 export const MAX_CDP_STDIN = 1024 * 1024;
@@ -54,18 +52,21 @@ export async function daemonErrors<T>(run: () => T | Promise<T>, options: Record
   }
 }
 
-export function checkCdpFlags(args: string[]): Record<string, unknown> {
+export async function checkCdpFlags(args: string[]): Promise<Record<string, unknown>> {
+  const { CDP_FLAGS, cdpTarget } = await import("./commands/cdp.ts");
   const [options] = parse(args, CDP_FLAGS);
   cdpTarget(options);
   if (options["timeout"] !== undefined && options["timeout"] !== null) parseTimeout(options["timeout"] as string);
   return options;
 }
 
-export function checkCdpParams(options: Record<string, unknown>, stdin: string | null): void {
+export async function checkCdpParams(options: Record<string, unknown>, stdin: string | null): Promise<void> {
+  const { cdpParams } = await import("./commands/cdp.ts");
   cdpParams(options["params"] as string | undefined, (options["param"] as string[] | undefined) ?? [], stdin);
 }
 
-export function readCdpStdin(): string {
+export async function readCdpStdin(): Promise<string> {
+  const { ParamsError, readParamsStdin: decodeParamsStdin } = await import("./cdp/params.ts");
   try {
     return decodeParamsStdin(readStdin(MAX_CDP_STDIN + 1));
   } catch (error) {

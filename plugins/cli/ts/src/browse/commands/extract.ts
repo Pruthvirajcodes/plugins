@@ -1,12 +1,13 @@
 import { dumps } from "../../json.ts";
 import { groupThousands } from "../../pylib/format.ts";
 import { headPoints, joinedWords, pyLen } from "../../pylib/str.ts";
-import { BrowseError, Usage } from "../daemon-errors.ts";
+import { withSignal } from "../cdp/cancel.ts";
+import { BrowseError, CdpError, Usage } from "../daemon-errors.ts";
 import { pyValue, Result } from "../daemon/render.ts";
 import { count, flag } from "../metrics.ts";
 import { luhnCard, MASKED, sensitiveFacts } from "../snapshot/mask.ts";
 import { quoted } from "../snapshot/render.ts";
-import type { Element, Page } from "../state/page.ts";
+import { Element, type Page } from "../state/page.ts";
 import { record } from "../state/records.ts";
 import { isSecret, markSecret } from "../state/secrets.ts";
 import type { Ctx } from "./ctx.ts";
@@ -32,8 +33,7 @@ export const MAX_EXAMINED = 5000;
 
 const NATIVE_FIELD = "input:not([type=hidden]):not([type=submit]):not([type=button]):not([type=reset]):not([type=image]), select, textarea";
 
-const FIELDS_OF = `(scope, all) => {
-  ardiaBrowse.fieldsCut = false;
+const FORM_SCAN = `(scope, all) => {
   const selector = ${JSON.stringify(FIELD_SELECTOR)};
   const root = scope ? ardiaBrowse.query(scope) : document;
   if (!root) return null;
@@ -51,6 +51,7 @@ const FIELDS_OF = `(scope, all) => {
   };
   const kept = [];
   let examined = 0;
+  let cut = false;
   const consider = (el) => {
     examined += 1;
     if (!holdsNative(el) && !nested(el) && (all || shown(el))) kept.push(el);
@@ -59,17 +60,15 @@ const FIELDS_OF = `(scope, all) => {
   for (const el of root.querySelectorAll(selector)) {
     if (kept.length > ${MAX_FIELDS}) break;
     if (examined >= ${MAX_EXAMINED}) {
-      ardiaBrowse.fieldsCut = true;
+      cut = true;
       break;
     }
     consider(el);
   }
-  return kept;
-}`;
-
-const FACTS_OF = `(...els) => els.map((el) => {
+  const stop = kept.length > ${MAX_FIELDS} ? "fields" : cut ? "candidates" : null;
+  const fieldEls = kept.slice(0, ${MAX_FIELDS});
   const clean = (text) => String(text || "").replace(/\\s+/g, " ").trim();
-  const ownText = (root, skip) => {
+  const ownText = (nodeRoot, skip) => {
     const chunks = [];
     const walk = (node) => {
       if (!node || node === skip) return;
@@ -83,76 +82,70 @@ const FACTS_OF = `(...els) => els.map((el) => {
       if (style.display === "none" || style.visibility === "hidden") return;
       for (const child of node.childNodes) walk(child);
     };
-    walk(root);
+    walk(nodeRoot);
     return clean(chunks.join(" "));
   };
-  const labelParts = () => {
+  const fieldFacts = fieldEls.map((el) => {
     const parts = [];
     if (el.getAttribute("aria-label")) parts.push(el.getAttribute("aria-label"));
-    const ids = (el.getAttribute("aria-labelledby") || "").split(/\\s+/).filter(Boolean);
-    for (const id of ids) {
+    const labelIds = (el.getAttribute("aria-labelledby") || "").split(/\\s+/).filter(Boolean);
+    for (const id of labelIds) {
       const ref = document.getElementById(id);
       if (ref) parts.push(ownText(ref, el) || ref.innerText || ref.textContent);
     }
     if (el.labels) for (const lbl of el.labels) parts.push(ownText(lbl, el) || lbl.innerText || lbl.textContent);
-    return parts.map(clean).filter(Boolean);
-  };
-  const tag = el.tagName.toLowerCase();
-  const role = el.getAttribute("role") || "";
-  const type = tag === "input" ? (el.type || "text") : tag === "select" ? (el.multiple ? "select-multiple" : "select") : tag === "textarea" ? "textarea" : role || (el.isContentEditable ? "contenteditable" : tag);
-  const labels = labelParts();
-  const label = labels[0] || clean(el.getAttribute("placeholder")) || clean(el.getAttribute("title")) || clean(el.getAttribute("name")) || el.id || "";
-  const checkable = type === "checkbox" || type === "radio" || ["checkbox", "radio", "switch"].includes(role);
-  let value = null;
-  let options = null;
-  let optionLabels = null;
-  if (tag === "select") {
-    value = [...el.selectedOptions].map((option) => clean(option.label || option.text)).join(", ");
-    options = el.options.length;
-    if (el.options.length <= 12) optionLabels = [...el.options].map((option) => clean(option.label || option.text)).filter(Boolean);
-  } else if (!checkable && tag !== "input" && tag !== "textarea" && el.isContentEditable) value = el.innerText;
-  else if (!checkable && "value" in el && (tag === "input" || tag === "textarea")) value = type === "file" ? [...(el.files || [])].map((file) => file.name).join(", ") : el.value;
-  else if (!checkable) value = el.getAttribute("aria-valuetext") || el.getAttribute("aria-valuenow") || clean(el.textContent);
-  let invalid = "";
-  if (el.willValidate && el.validity && !el.validity.valid) invalid = el.validationMessage || "invalid";
-  else if (el.getAttribute("aria-invalid") === "true") {
-    const ids = (el.getAttribute("aria-errormessage") || el.getAttribute("aria-describedby") || "").split(/\\s+/).filter(Boolean);
-    invalid = ids.map((id) => clean(document.getElementById(id) && document.getElementById(id).textContent)).filter(Boolean).join(" ") || "invalid";
+    const labels = parts.map(clean).filter(Boolean);
+    const tag = el.tagName.toLowerCase();
+    const role = el.getAttribute("role") || "";
+    const type = tag === "input" ? (el.type || "text") : tag === "select" ? (el.multiple ? "select-multiple" : "select") : tag === "textarea" ? "textarea" : role || (el.isContentEditable ? "contenteditable" : tag);
+    const label = labels[0] || clean(el.getAttribute("placeholder")) || clean(el.getAttribute("title")) || clean(el.getAttribute("name")) || el.id || "";
+    const checkable = type === "checkbox" || type === "radio" || ["checkbox", "radio", "switch"].includes(role);
+    let value = null;
+    let options = null;
+    let optionLabels = null;
+    if (tag === "select") {
+      value = [...el.selectedOptions].map((option) => clean(option.label || option.text)).join(", ");
+      options = el.options.length;
+      if (el.options.length <= 12) optionLabels = [...el.options].map((option) => clean(option.label || option.text)).filter(Boolean);
+    } else if (!checkable && tag !== "input" && tag !== "textarea" && el.isContentEditable) value = el.innerText;
+    else if (!checkable && "value" in el && (tag === "input" || tag === "textarea")) value = type === "file" ? [...(el.files || [])].map((file) => file.name).join(", ") : el.value;
+    else if (!checkable) value = el.getAttribute("aria-valuetext") || el.getAttribute("aria-valuenow") || clean(el.textContent);
+    let invalid = "";
+    if (el.willValidate && el.validity && !el.validity.valid) invalid = el.validationMessage || "invalid";
+    else if (el.getAttribute("aria-invalid") === "true") {
+      const errIds = (el.getAttribute("aria-errormessage") || el.getAttribute("aria-describedby") || "").split(/\\s+/).filter(Boolean);
+      invalid = errIds.map((id) => clean(document.getElementById(id) && document.getElementById(id).textContent)).filter(Boolean).join(" ") || "invalid";
+    }
+    return {
+      tag, type, role, label,
+      name: el.getAttribute("name") || "",
+      value: value === null ? null : String(value),
+      checked: checkable ? el.checked === true || el.getAttribute("aria-checked") === "true" : null,
+      disabled: (el.matches(":disabled") && (tag === "input" || tag === "select" || tag === "textarea")) || el.getAttribute("aria-disabled") === "true",
+      required: el.required === true || el.getAttribute("aria-required") === "true",
+      readonly: el.readOnly === true || el.getAttribute("aria-readonly") === "true",
+      invalid: clean(invalid),
+      autocomplete: el.getAttribute("autocomplete") || "",
+      options,
+      optionLabels,
+    };
+  });
+  const submitEls = [];
+  if (fieldEls.length > 0) {
+    const seen = new Set();
+    for (const el of root.querySelectorAll("button[type=submit], input[type=submit], form button:not([type])")) {
+      if (seen.has(el) || !ardiaBrowse.visible(el)) continue;
+      seen.add(el);
+      submitEls.push(el);
+      if (submitEls.length >= 6) break;
+    }
   }
-  return {
-    tag, type, role, label,
-    name: el.getAttribute("name") || "",
-    value: value === null ? null : String(value),
-    checked: checkable ? el.checked === true || el.getAttribute("aria-checked") === "true" : null,
-    disabled: (el.matches(":disabled") && (tag === "input" || tag === "select" || tag === "textarea")) || el.getAttribute("aria-disabled") === "true",
-    required: el.required === true || el.getAttribute("aria-required") === "true",
-    readonly: el.readOnly === true || el.getAttribute("aria-readonly") === "true",
-    invalid: clean(invalid),
-    autocomplete: el.getAttribute("autocomplete") || "",
-    options,
-    optionLabels,
-  };
-})`;
-
-const SUBMITS_OF = `(scope) => {
-  const root = scope ? ardiaBrowse.query(scope) : document;
-  if (!root) return [];
-  const out = [];
-  const seen = new Set();
-  for (const el of root.querySelectorAll("button[type=submit], input[type=submit], form button:not([type])")) {
-    if (seen.has(el) || !ardiaBrowse.visible(el)) continue;
-    seen.add(el);
-    out.push(el);
-    if (out.length >= 6) break;
-  }
-  return out;
+  const submitFacts = submitEls.map((el) => {
+    const label = clean(el.tagName === "INPUT" ? el.value : el.innerText) || clean(el.getAttribute("aria-label")) || clean(el.getAttribute("title")) || "";
+    return { label, disabled: el.matches(":disabled") || el.getAttribute("aria-disabled") === "true" };
+  });
+  return [JSON.stringify({ fieldCount: fieldEls.length, stop, fieldFacts, submitFacts }), ...fieldEls, ...submitEls];
 }`;
-
-const SUBMIT_FACTS = `(...els) => els.map((el) => {
-  const clean = (text) => String(text || "").replace(/\\s+/g, " ").trim();
-  const label = clean(el.tagName === "INPUT" ? el.value : el.innerText) || clean(el.getAttribute("aria-label")) || clean(el.getAttribute("title")) || "";
-  return { label, disabled: el.matches(":disabled") || el.getAttribute("aria-disabled") === "true" };
-})`;
 
 const ROLE_OF_TYPE: Readonly<Record<string, string>> = {
   checkbox: "checkbox",
@@ -256,54 +249,117 @@ export function formSummary(fields: readonly Field[], stop: Stop = null): string
   return `form: ${parts.join(", ")}${stop === null ? "" : `; ${stopNote(stop)}`}`;
 }
 
-async function fieldsOf(ctx: Ctx, page: Page, frame: string, scope: string | null, all: boolean): Promise<{ fields: Field[]; stop: Stop }> {
-  const remote = await page.call(FIELDS_OF, [scope, all], { frame, byValue: false, read: true });
-  if (record(remote)["subtype"] === "null") throw new BrowseError(`Element not found: ${scope ?? ""}`, null, "not_found");
-  const found: Element[] = await page.elementsFrom(remote, frame, "form field", MAX_FIELDS + 1);
-  const cut = (await page.call("() => ardiaBrowse.fieldsCut === true", [], { frame, read: true })) === true;
-  const stop: Stop = found.length > MAX_FIELDS ? "fields" : cut ? "candidates" : null;
-  const elements = found.slice(0, MAX_FIELDS);
-  if (elements.length === 0) return { fields: [], stop };
-  const facts = await page.call(FACTS_OF, elements, { frame, read: true });
-  const rows = Array.isArray(facts) ? facts.map(record) : [];
-  const fields = rows.map((row, index) => {
-    const role = roleOf(row);
-    const label = String(row["label"] ?? "");
-    const element = elements[index] as Element;
-    const loader = page.loader(element.frame);
-    const secret = secretFacts(row, isSecret(ctx.state, page, element.frame, loader, element.backendId));
-    if (secret) markSecret(ctx.state, page, element.frame, loader, element.backendId);
-    const ref = ctx.state.addRef(page, element, role, label);
-    return {
-      ref,
-      role,
-      label,
-      type: String(row["type"] ?? ""),
-      name: String(row["name"] ?? ""),
-      value: maskedValue(row, secret),
-      checked: typeof row["checked"] === "boolean" ? row["checked"] : null,
-      disabled: Boolean(row["disabled"]),
-      required: Boolean(row["required"]),
-      readonly: Boolean(row["readonly"]),
-      invalid: shownInvalid(row, secret),
-      options: typeof row["options"] === "number" ? row["options"] : null,
-      optionLabels: !secret && Array.isArray(row["optionLabels"]) ? row["optionLabels"].map((item) => (luhnCard(String(item)) ? MASKED : String(item))) : null,
-    };
-  });
-  return { fields, stop };
-}
-
-async function submitsOf(ctx: Ctx, page: Page, frame: string, scope: string | null): Promise<SubmitControl[]> {
-  const remote = await page.call(SUBMITS_OF, [scope], { frame, byValue: false, read: true });
-  const elements = await page.elementsFrom(remote, frame, "submit button", 6);
-  if (elements.length === 0) return [];
-  const facts = await page.call(SUBMIT_FACTS, elements, { frame, read: true });
-  const rows = Array.isArray(facts) ? facts.map(record) : [];
-  return rows.map((row, index) => {
-    const label = String(row["label"] ?? "");
-    const ref = ctx.state.addRef(page, elements[index] as Element, "button", label);
-    return { ref, label, disabled: Boolean(row["disabled"]) };
-  });
+async function scanForm(ctx: Ctx, page: Page, frame: string, scope: string | null, all: boolean): Promise<{ fields: Field[]; submits: SubmitControl[]; stop: Stop }> {
+  const startLoader = page.loader(frame);
+  const wasMain = frame === page.mainFrame;
+  const documentMoved = () => page.loader(frame) !== startLoader || !page.frames.has(frame) || (wasMain && page.mainFrame !== frame);
+  const remote = await page.call(FORM_SCAN, [scope, all], { frame, byValue: false, read: true });
+  const remoteObj = record(remote);
+  if (remoteObj["subtype"] === "null") throw new BrowseError(`Element not found: ${scope ?? ""}`, null, "not_found");
+  const objectId = remoteObj["objectId"];
+  if (typeof objectId !== "string" || !objectId) {
+    throw new BrowseError("The page navigated while inspecting the form", null, "document_changed");
+  }
+  const session = page.sessionFor(frame);
+  let metaJson: string | null = null;
+  const elementIds = new Map<number, string>();
+  let described: Record<string, unknown>[];
+  let expectedCount = 0;
+  let meta: Record<string, unknown>;
+  try {
+    const props = await page.send("Runtime.getProperties", { objectId, ownProperties: true }, { session });
+    for (const prop of Array.isArray(props["result"]) ? props["result"] : []) {
+      const entry = record(prop);
+      const name = String(entry["name"] ?? "");
+      const value = record(entry["value"]);
+      if (name === "0" && typeof value["value"] === "string") {
+        metaJson = value["value"];
+      } else if (/^[1-9][0-9]*$/u.test(name) && typeof value["objectId"] === "string" && value["objectId"]) {
+        elementIds.set(Number(name), value["objectId"]);
+      }
+    }
+    if (metaJson === null) {
+      throw new BrowseError("The page navigated while inspecting the form", null, "document_changed");
+    }
+    try {
+      meta = record(JSON.parse(metaJson));
+    } catch {
+      throw new BrowseError("The page navigated while inspecting the form", null, "document_changed");
+    }
+    const fieldRows = Array.isArray(meta["fieldFacts"]) ? meta["fieldFacts"].map(record) : [];
+    const submitRows = Array.isArray(meta["submitFacts"]) ? meta["submitFacts"].map(record) : [];
+    const fieldCount = typeof meta["fieldCount"] === "number" ? meta["fieldCount"] : fieldRows.length;
+    if (fieldCount !== fieldRows.length) {
+      throw new BrowseError("The page navigated while inspecting the form", null, "document_changed");
+    }
+    expectedCount = fieldCount + submitRows.length;
+    if (elementIds.size !== expectedCount) {
+      throw new BrowseError("The page navigated while inspecting the form", null, "document_changed");
+    }
+    const orderedIds: string[] = [];
+    for (let index = 1; index <= expectedCount; index += 1) {
+      const id = elementIds.get(index);
+      if (id === undefined) {
+        throw new BrowseError("The page navigated while inspecting the form", null, "document_changed");
+      }
+      orderedIds.push(id);
+    }
+    described = await Promise.all(orderedIds.map((id) => page.send("DOM.describeNode", { objectId: id }, { session })));
+    if (!wasMain) await page.refreshFrames();
+    if (documentMoved() || page.sessionFor(frame) !== session) {
+      throw new BrowseError("The page navigated while inspecting the form", null, "document_changed");
+    }
+    const elements: Element[] = orderedIds.map((id, index) => {
+      const backendNodeId = Number(record(record(described[index])["node"])["backendNodeId"]);
+      if (!Number.isFinite(backendNodeId) || backendNodeId <= 0) {
+        throw new BrowseError("The page navigated while inspecting the form", null, "document_changed");
+      }
+      return new Element(frame, id, backendNodeId, index < fieldCount ? "form field" : "submit button");
+    });
+    const stop: Stop = meta["stop"] === "fields" || meta["stop"] === "candidates" ? meta["stop"] : null;
+    const fields: Field[] = [];
+    for (let index = 0; index < fieldCount; index += 1) {
+      const row = fieldRows[index] as Record<string, unknown>;
+      const element = elements[index] as Element;
+      const role = roleOf(row);
+      const label = String(row["label"] ?? "");
+      const secret = secretFacts(row, isSecret(ctx.state, page, element.frame, startLoader, element.backendId));
+      if (secret) markSecret(ctx.state, page, element.frame, startLoader, element.backendId);
+      const ref = ctx.state.addRef(page, element, role, label);
+      fields.push({
+        ref,
+        role,
+        label,
+        type: String(row["type"] ?? ""),
+        name: String(row["name"] ?? ""),
+        value: maskedValue(row, secret),
+        checked: typeof row["checked"] === "boolean" ? row["checked"] : null,
+        disabled: Boolean(row["disabled"]),
+        required: Boolean(row["required"]),
+        readonly: Boolean(row["readonly"]),
+        invalid: shownInvalid(row, secret),
+        options: typeof row["options"] === "number" ? row["options"] : null,
+        optionLabels: !secret && Array.isArray(row["optionLabels"]) ? row["optionLabels"].map((item) => (luhnCard(String(item)) ? MASKED : String(item))) : null,
+      });
+    }
+    const submits: SubmitControl[] = [];
+    if (fields.length > 0) {
+      for (let index = 0; index < submitRows.length; index += 1) {
+        const row = submitRows[index] as Record<string, unknown>;
+        const label = String(row["label"] ?? "");
+        const ref = ctx.state.addRef(page, elements[fieldCount + index] as Element, "button", label);
+        submits.push({ ref, label, disabled: Boolean(row["disabled"]) });
+      }
+    }
+    return { fields, submits, stop };
+  } catch (error) {
+    if (error instanceof CdpError && documentMoved()) {
+      throw new BrowseError("The page navigated while inspecting the form", null, "document_changed");
+    }
+    throw error;
+  } finally {
+    void withSignal(null, () => page.send("Runtime.releaseObject", { objectId }, { session, timeout: 1, markBusy: false })).catch(() => {});
+  }
 }
 
 function submitLine(submits: readonly SubmitControl[]): string {
@@ -318,8 +374,7 @@ export async function cmdForm(ctx: Ctx, argv: string[]): Promise<Result> {
   const page = await ctx.state.page();
   await page.refreshFrames();
   const frame = frameOrMain(ctx, page);
-  const { fields, stop } = await fieldsOf(ctx, page, frame, scope, Boolean(options["all"]));
-  const submits = fields.length > 0 ? await submitsOf(ctx, page, frame, scope) : [];
+  const { fields, submits, stop } = await scanForm(ctx, page, frame, scope, Boolean(options["all"]));
   flag("form", true);
   count("form_fields", fields.length);
   const data = { url: page.url, count: fields.length, more: stop !== null, stopped: stop, fields, ...(submits.length > 0 ? { submits } : {}) };

@@ -8,6 +8,7 @@ import { parseArgs } from "../src/notes.ts";
 import { BrowseError } from "../src/browse/daemon-errors.ts";
 import { cmdNotes } from "../src/browse/commands/notes.ts";
 import {
+  agentSalt,
   AUTO_SESSION_CAP,
   autoSessionId,
   type AutoRegistry,
@@ -152,23 +153,42 @@ describe("automatic sessions", () => {
   const rows = (list: [number, number, string][]): Map<number, ProcessRow> => new Map(list.map(([pid, ppid, name]) => [pid, { pid, ppid, started: `Mon Nov 23 10:00:${pid % 60} 2026`, name }]));
 
   test("the launcher is the first ancestor that isn't a shell or wrapper", () => {
-    const tree = rows([[400, 1, "/Applications/Agent.app/agent"], [410, 400, "/bin/zsh"], [420, 410, "/usr/bin/env"], [430, 420, "timeout"], [440, 430, "-zsh"]]);
+    const tree = rows([[400, 1, "/Applications/Agent.app/agent"], [410, 400, "/bin/zsh"], [420, 410, "/usr/bin/env"], [430, 420, "rtk"], [435, 430, "python3"], [440, 435, "-zsh"]]);
     expect(launcherOf(tree, 440)?.pid).toBe(400);
     expect(isWrapper("-bash")).toBe(true);
+    expect(isWrapper("rtk")).toBe(true);
+    expect(isWrapper("python3")).toBe(true);
     expect(isWrapper("/opt/bin/ardia-ts")).toBe(true);
     expect(isWrapper("node")).toBe(false);
     expect(launcherOf(rows([[2, 1, "zsh"]]), 2)).toBeNull();
   });
 
-  test("ids differ by launcher and by worktree, and are stable", () => {
+  test("ids differ by launcher, launcher start time, worktree and salt, and are stable", () => {
     const agentA: ProcessRow = { pid: 400, ppid: 1, started: "x", name: "agent" };
     const agentB: ProcessRow = { pid: 401, ppid: 1, started: "x", name: "agent" };
-    const first = autoSessionId(agentA, "/w/one");
+    const first = autoSessionId("/w/one", "", agentA);
     expect(first).toMatch(/^a-[0-9a-f]{10}$/u);
-    expect(autoSessionId(agentA, "/w/one")).toBe(first);
-    expect(autoSessionId(agentB, "/w/one")).not.toBe(first);
-    expect(autoSessionId(agentA, "/w/two")).not.toBe(first);
-    expect(autoSessionId({ ...agentA, started: "y" }, "/w/one")).not.toBe(first);
+    expect(autoSessionId("/w/one", "", agentA)).toBe(first);
+    expect(autoSessionId("/w/one", "", agentB)).not.toBe(first);
+    expect(autoSessionId("/w/two", "", agentA)).not.toBe(first);
+    expect(autoSessionId("/w/one", "", { ...agentA, started: "y" })).not.toBe(first);
+    expect(autoSessionId("/w/one", "agent-a", agentA)).not.toBe(first);
+    expect(autoSessionId("/w/one")).not.toBe(first);
+    expect(autoSessionId("/w/one")).toBe(autoSessionId("/w/one", ""));
+  });
+
+  test("agentSalt falls back to native conversation and terminal pane env vars when ARDIA_AGENT_ID is unset", () => {
+    expect(agentSalt({})).toBe("");
+    expect(agentSalt({ ARDIA_AGENT_ID: "  worker-1  ", CODEX_THREAD_ID: "t1", TMUX_PANE: "%1" })).toBe("worker-1");
+    expect(agentSalt({ ARDIA_AGENT_ID: "   ", CODEX_THREAD_ID: "thread-a", TMUX_PANE: "%1" })).toBe("CODEX_THREAD_ID=thread-a");
+    expect(agentSalt({ ANTIGRAVITY_CONVERSATION_ID: "conv-1", ITERM_SESSION_ID: "w0t0p0:same" })).toBe("ANTIGRAVITY_CONVERSATION_ID=conv-1");
+    expect(agentSalt({ OPENCODE_SESSION_ID: "oc-1", TERM_SESSION_ID: "term-1" })).toBe("OPENCODE_SESSION_ID=oc-1");
+    expect(agentSalt({ CLAUDE_CODE_SESSION_ID: "cc-1", TERM_SESSION_ID: "term-1" })).toBe("CLAUDE_CODE_SESSION_ID=cc-1");
+    expect(agentSalt({ TMUX_PANE: "%2", ITERM_SESSION_ID: "w0t0p0:same" })).toBe("TMUX_PANE=%2");
+    expect(agentSalt({ TMUX_PANE: "   ", ITERM_SESSION_ID: "w0t0p0:tab-2" })).toBe("ITERM_SESSION_ID=w0t0p0:tab-2");
+    expect(agentSalt({ TERM_SESSION_ID: "tab-uuid-1" })).toBe("TERM_SESSION_ID=tab-uuid-1");
+    expect(agentSalt({ WEZTERM_PANE: "1" })).not.toBe(agentSalt({ KITTY_WINDOW_ID: "1" }));
+    expect(agentSalt({ CODEX_THREAD_ID: "x".repeat(250) })).toBe(`CODEX_THREAD_ID=${"x".repeat(200)}`);
   });
 
   test("ps output parses", () => {

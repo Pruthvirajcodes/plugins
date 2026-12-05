@@ -1,18 +1,18 @@
-import { checkCancelled } from "../cdp/cancel.ts";
-import { BrowseError, ConnectionLost } from "../daemon-errors.ts";
+import { Cancelled, checkCancelled } from "../cdp/cancel.ts";
+import { BrowseError, CdpError, ConnectionLost } from "../daemon-errors.ts";
 import { SNAPSHOT_BOXLESS, SNAPSHOT_FIELD_VALUE } from "../js/index.ts";
-import { count, flag } from "../metrics.ts";
+import { add, count, flag } from "../metrics.ts";
 import type { Element, Page } from "../state/page.ts";
 import { quiet } from "../state/page.ts";
 import * as pierce from "../state/pierce.ts";
 import { record } from "../state/records.ts";
 import { parseRef, type Ref, Refs, type Snapshots } from "../state/refs.ts";
-import { isSecret, masked } from "../state/secrets.ts";
+import { isSecret, masked, secretVersion } from "../state/secrets.ts";
 import type { State } from "../state/state.ts";
 import { SNAPSHOT_FROM, snapshotBackends, snapshotRefused } from "./domsnapshot.ts";
 import { Prober, pruneHidden } from "./probe.ts";
 import { axReader, maskSensitive } from "./mask.ts";
-import { buildTree, clipped, INTERACTIVE, isAxList, MAX_SCOPES, type Node, REF_ROLES, walk, walkInContext } from "./tree.ts";
+import { buildTree, clipped, INTERACTIVE, isAxList, MAX_SCOPES, Node, REF_ROLES, walk, walkInContext } from "./tree.ts";
 
 export const CLICKABLES = `() => {
   if (!globalThis.ardiaBrowseBackends) Object.defineProperty(globalThis, "ardiaBrowseBackends", { value: new WeakMap() });
@@ -68,6 +68,14 @@ export async function backendsOf(page: Page, frame: string, name: string, limit:
   return ids.map((id) => (id > 0 ? id : (fresh[at++] ?? 0)));
 }
 export const INNER_TEXT = "(el) => (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim()";
+const BATCH_INNER_TEXT = "(...els) => els.map((el) => { try { return (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim(); } catch { return ''; } })";
+const BATCH_LINK_URLS = "(...els) => els.map((el) => { try { return el.href || null; } catch { return null; } })";
+const BATCH_FIELD_VALUES = `(...els) => { const one = ${SNAPSHOT_FIELD_VALUE}; return els.map((el) => { try { return one(el); } catch { return null; } }); }`;
+const BATCH_CHUNK = 64;
+
+function isTimeoutError(error: unknown): boolean {
+  return (error instanceof BrowseError && error.code === "timeout") || (error instanceof CdpError && /timed out|timeout|busy/iu.test(error.cdpMessage));
+}
 
 export async function settledAll(work: Promise<unknown>[]): Promise<void> {
   await Promise.allSettled(work);
@@ -110,31 +118,289 @@ export async function boxless(page: Page, frame: string): Promise<Set<number>> {
 }
 
 export async function linkUrls(page: Page, nodes: readonly Node[], frame: string): Promise<void> {
-  const links = [...walk(nodes)].filter((node) => node.role === "link" && node.backend !== null);
-  await settledAll(
-    links.map(async (node) => {
-      const element = await page.resolveBackend(node.backend as number, frame, "link");
-      if (element !== null) node.url = (await page.call("(el) => el.href || null", [element], { frame })) as string | null;
-    }),
+  const seen = new Set<Node>();
+  const links: Node[] = [];
+  for (const node of walk(nodes)) {
+    if (seen.has(node)) continue;
+    seen.add(node);
+    if (node.role === "link" && node.backend !== null && node.frame === frame) links.push(node);
+  }
+  if (links.length === 0) return;
+  const readOne = async (node: Node, element: Element): Promise<void> => {
+    node.url = (await page.call("(el) => el.href || null", [element], { frame, read: true })) as string | null;
+  };
+  if (links.length === 1) {
+    const node = links[0]!;
+    const element = await page.resolveBackend(node.backend as number, frame, "link");
+    if (element !== null) await readOne(node, element);
+    return;
+  }
+  const resolved = await mapLimited(links, 16, async (node) => {
+    try {
+      return { node, element: await page.resolveBackend(node.backend as number, frame, "link") };
+    } catch (error) {
+      if (!quiet(error)) throw error;
+      return { node, element: null };
+    }
+  });
+  const present = resolved.filter((item): item is { node: Node; element: Element } => item.element !== null);
+  for (let start = 0; start < present.length; start += BATCH_CHUNK) {
+    const chunk = present.slice(start, start + BATCH_CHUNK);
+    try {
+      const urls = await page.call(BATCH_LINK_URLS, chunk.map((item) => item.element), { frame, read: true });
+      if (Array.isArray(urls)) {
+        chunk.forEach((item, index) => {
+          item.node.url = (urls[index] ?? null) as string | null;
+        });
+        continue;
+      }
+    } catch (error) {
+      if (error instanceof ConnectionLost || error instanceof Cancelled) throw error;
+      if (isTimeoutError(error)) break;
+    }
+    await mapLimited(chunk, 16, async (item) => {
+      try {
+        await readOne(item.node, item.element);
+      } catch (error) {
+        if (!quiet(error)) throw error;
+      }
+    });
+  }
+}
+
+export type CollectOptions = { modal?: boolean; visible?: boolean; cached?: boolean };
+export type Collected = { modal: Node | null; hiddenDropped: number; closedRoots: number; oopifFrames: number };
+export const collectedInfo = new WeakMap<Node[], Collected>();
+type CollectSink = { loaders: Map<string, string | null>; identity: Identity; tally: { dropped: number } | null };
+
+const SNAPSHOT_CACHE_TTL_MS = 5000;
+const SNAPSHOT_CACHE_MAX = 4;
+
+type DomEpoch = {
+  epoch: number;
+  url: string;
+  title: string;
+  sx: number;
+  sy: number;
+  vw: number;
+  vh: number;
+  activeTag: string;
+  activeId: string;
+  formHash: number;
+  styleHash: number;
+};
+
+type CachedSnapshot = {
+  state: State;
+  nodes: Node[];
+  title: string | undefined;
+  info: Collected | null;
+  identity: Identity;
+  loader: string | null;
+  session: string | null;
+  mutationEpoch: number;
+  secretVer: number;
+  domEpoch: DomEpoch;
+  at: number;
+};
+
+const snapshotCache = new WeakMap<Page, Map<string, CachedSnapshot>>();
+
+const DOM_EPOCH_PROBE = `() => {
+  const key = "__ardiaDomEpoch";
+  const seqKey = "__ardiaDomEpochSeq";
+  let state = globalThis[key];
+  if (!state) {
+    const base = (Number(globalThis[seqKey]) || 0) + 1000000;
+    globalThis[seqKey] = base;
+    const next = { epoch: base + 1, timer: 0 };
+    const bump = () => { next.epoch += 1; };
+    const events = ["input", "change", "focus", "blur", "toggle", "scroll", "resize", "hashchange", "popstate", "transitionend", "animationend", "load", "pointerover", "play", "pause", "ended"];
+    try {
+      const obs = new MutationObserver(bump);
+      obs.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+      for (const ev of events) window.addEventListener(ev, bump, { capture: true, passive: true });
+      next.obs = obs;
+      next.stop = () => {
+        try { obs.disconnect(); } catch {}
+        for (const ev of events) {
+          try { window.removeEventListener(ev, bump, { capture: true }); } catch {}
+        }
+        try { delete globalThis[key]; } catch {}
+      };
+    } catch {
+      return null;
+    }
+    Object.defineProperty(globalThis, key, { value: next, configurable: true });
+    state = next;
+  }
+  if (state.timer) clearTimeout(state.timer);
+  state.timer = setTimeout(() => { state.stop && state.stop(); }, 6000);
+  if (typeof document.getAnimations === "function" && document.getAnimations().length > 0) return null;
+  const all = document.querySelectorAll("*");
+  if (all.length > 4000) return null;
+  for (let i = 0; i < all.length; i += 1) {
+    const el = all[i];
+    if (el.shadowRoot || (el.localName && el.localName.includes("-"))) return null;
+  }
+  const fields = document.querySelectorAll("input,textarea,select,form,fieldset");
+  let formHash = 2166136261;
+  if (fields.length > 256) {
+    formHash = -1;
+  } else {
+    for (let i = 0; i < fields.length; i += 1) {
+      const el = fields[i];
+      const sel = el.multiple && el.selectedOptions ? Array.from(el.selectedOptions, (o) => o.index).join(",") : String(el.selectedIndex ?? -1);
+      const valid = el.validity ? (el.validity.valid ? "1" : "0") : typeof el.matches === "function" ? (el.matches(":invalid") ? "0" : "1") : "";
+      const s = (el.tagName || "") + "|" + (el.type || "") + "|" + (el.value ?? "") + "|" + (el.checked ? "1" : "0") + (el.indeterminate ? "m" : "") + "|" + sel + "|" + (el.disabled ? "1" : "0") + "|" + valid;
+      for (let j = 0; j < s.length; j += 1) {
+        formHash ^= s.charCodeAt(j);
+        formHash = Math.imul(formHash, 16777619) >>> 0;
+      }
+    }
+  }
+  let styleHash = 2166136261;
+  let ruleCount = 0;
+  const hashSheet = (sheet, mustRead) => {
+    const head = (sheet.disabled ? "1" : "0") + "|" + (sheet.href || "");
+    for (let j = 0; j < head.length; j += 1) {
+      styleHash ^= head.charCodeAt(j);
+      styleHash = Math.imul(styleHash, 16777619) >>> 0;
+    }
+    try {
+      const rules = sheet.cssRules;
+      if (rules) {
+        ruleCount += rules.length;
+        if (ruleCount > 512) return false;
+        for (let r = 0; r < rules.length; r += 1) {
+          const text = rules[r].cssText || "";
+          for (let j = 0; j < text.length; j += 1) {
+            styleHash ^= text.charCodeAt(j);
+            styleHash = Math.imul(styleHash, 16777619) >>> 0;
+          }
+        }
+      }
+    } catch {
+      if (mustRead) return false;
+    }
+    return true;
+  };
+  const sheets = document.styleSheets;
+  for (let i = 0; i < sheets.length; i += 1) {
+    if (!hashSheet(sheets[i], false)) return null;
+  }
+  const adopted = document.adoptedStyleSheets;
+  if (adopted && adopted.length) {
+    styleHash ^= adopted.length;
+    styleHash = Math.imul(styleHash, 16777619) >>> 0;
+    for (let i = 0; i < adopted.length; i += 1) {
+      if (!hashSheet(adopted[i], true)) return null;
+    }
+  }
+  const active = document.activeElement;
+  return {
+    epoch: state.epoch,
+    url: String(location.href || ""),
+    title: String(document.title || ""),
+    sx: Math.round(window.scrollX || 0),
+    sy: Math.round(window.scrollY || 0),
+    vw: Math.round(window.innerWidth || 0),
+    vh: Math.round(window.innerHeight || 0),
+    activeTag: active ? String(active.tagName || "") : "",
+    activeId: active ? String(active.id || "") : "",
+    formHash,
+    styleHash,
+  };
+}`;
+
+function cloneNode(node: Node): Node {
+  return new Node(
+    node.role,
+    node.name,
+    node.value,
+    new Map(node.props),
+    node.backend,
+    node.children.map(cloneNode),
+    node.ref,
+    node.hints === null ? null : [...node.hints],
+    node.url,
+    node.frame,
+    node.boxless,
   );
 }
 
-export type CollectOptions = { modal?: boolean; visible?: boolean };
-export type Collected = { modal: Node | null; hiddenDropped: number; closedRoots: number; oopifFrames: number };
-export const collectedInfo = new WeakMap<Node[], Collected>();
-const pruned = new WeakMap<Page, { dropped: number }>();
-const readIdentities = new WeakMap<Page, Identity>();
+function cloneNodes(nodes: readonly Node[]): Node[] {
+  return nodes.map(cloneNode);
+}
 
-export async function frameNodes(page: Page, frame: string, scopes: number[] | null = null, hidden: ReadonlySet<number> | null = null): Promise<Node[]> {
+function parseDomEpoch(raw: unknown): DomEpoch | null {
+  if (raw === null || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj["epoch"] !== "number" ||
+    typeof obj["url"] !== "string" ||
+    typeof obj["title"] !== "string" ||
+    typeof obj["sx"] !== "number" ||
+    typeof obj["sy"] !== "number" ||
+    typeof obj["vw"] !== "number" ||
+    typeof obj["vh"] !== "number" ||
+    typeof obj["activeTag"] !== "string" ||
+    typeof obj["activeId"] !== "string" ||
+    typeof obj["formHash"] !== "number" ||
+    typeof obj["styleHash"] !== "number"
+  ) {
+    return null;
+  }
+  return obj as DomEpoch;
+}
+
+function sameDomEpoch(a: DomEpoch, b: DomEpoch): boolean {
+  return (
+    a.epoch === b.epoch &&
+    a.url === b.url &&
+    a.title === b.title &&
+    a.sx === b.sx &&
+    a.sy === b.sy &&
+    a.vw === b.vw &&
+    a.vh === b.vh &&
+    a.activeTag === b.activeTag &&
+    a.activeId === b.activeId &&
+    a.formHash === b.formHash &&
+    a.formHash >= 0 &&
+    a.styleHash === b.styleHash
+  );
+}
+
+async function probeDomEpoch(page: Page, frame: string): Promise<DomEpoch | null> {
+  try {
+    return parseDomEpoch(await page.call(DOM_EPOCH_PROBE, [], { frame, read: true }));
+  } catch (error) {
+    if (quiet(error)) return null;
+    throw error;
+  }
+}
+
+type RawAxFrame = { raw: Record<string, unknown>[]; read: { loader: string | null; session: string | null } };
+
+async function fetchAxTree(page: Page, frame: string): Promise<RawAxFrame> {
   const session = page.sessionFor(frame);
   const read = { loader: page.loader(frame), session: page.frameSessions.get(frame) ?? null };
   const result = await page.send("Accessibility.getFullAXTree", { frameId: frame }, { timeout: 60, session });
-  let raw = isAxList(result["nodes"]) ? result["nodes"] : [];
+  return { raw: isAxList(result["nodes"]) ? result["nodes"] : [], read };
+}
+
+function buildFrameNodes(
+  frame: string,
+  ax: RawAxFrame,
+  scopes: number[] | null = null,
+  hidden: ReadonlySet<number> | null = null,
+  sink: CollectSink | null = null,
+): Node[] {
+  let raw = ax.raw;
   if (hidden !== null && hidden.size > 0) {
     const cut = pruneHidden(raw, hidden);
     raw = cut.nodes;
-    const tally = pruned.get(page);
-    if (tally !== undefined) tally.dropped += cut.dropped;
+    if (sink?.tally !== null && sink?.tally !== undefined) sink.tally.dropped += cut.dropped;
   }
   let nodes: Node[];
   if (scopes === null) nodes = buildTree(raw);
@@ -149,9 +415,13 @@ export async function frameNodes(page: Page, frame: string, scopes: number[] | n
     }
   }
   for (const node of walk(nodes)) node.frame = frame;
-  readLoaders.get(page)?.set(frame, read.loader);
-  readIdentities.get(page)?.set(frame, read);
+  sink?.loaders.set(frame, ax.read.loader);
+  sink?.identity.set(frame, ax.read);
   return nodes;
+}
+
+export async function frameNodes(page: Page, frame: string, scopes: number[] | null = null, hidden: ReadonlySet<number> | null = null): Promise<Node[]> {
+  return buildFrameNodes(frame, await fetchAxTree(page, frame), scopes, hidden);
 }
 
 export async function scopeElements(state: State, page: Page, selector: string): Promise<[string, Element[]]> {
@@ -175,16 +445,62 @@ export async function scopeElements(state: State, page: Page, selector: string):
   return [frame, elements];
 }
 
+function applyFieldValue(node: Node, raw: unknown): void {
+  if (raw === null || typeof raw !== "object") return;
+  const found = record(raw);
+  if (found["type"]) node.props.set("inputType", found["type"]);
+  if (found["value"] !== null && found["value"] !== undefined) node.value = clipped(String(found["value"]));
+  if (found["required"]) node.props.set("required", true);
+}
+
 export async function fieldValues(page: Page, nodes: readonly Node[]): Promise<void> {
   const fields = [...walk(nodes)].filter((node) => node.props.get("inputType") && node.backend !== null);
+  if (fields.length === 0) return;
+  const byFrame = new Map<string, Node[]>();
+  for (const node of fields) {
+    const frame = node.frame as string;
+    let list = byFrame.get(frame);
+    if (list === undefined) {
+      list = [];
+      byFrame.set(frame, list);
+    }
+    list.push(node);
+  }
   await settledAll(
-    fields.map(async (node) => {
-      const element = await page.resolveBackend(node.backend as number, node.frame as string, "field");
-      if (element === null) return;
-      const found = record(await page.call(SNAPSHOT_FIELD_VALUE, [element], { frame: node.frame, read: true }));
-      if (found["type"]) node.props.set("inputType", found["type"]);
-      if (found["value"] !== null && found["value"] !== undefined) node.value = clipped(String(found["value"]));
-      if (found["required"]) node.props.set("required", true);
+    [...byFrame].map(async ([frame, list]) => {
+      if (list.length === 1) {
+        const node = list[0]!;
+        const element = await page.resolveBackend(node.backend as number, frame, "field");
+        if (element === null) return;
+        applyFieldValue(node, await page.call(SNAPSHOT_FIELD_VALUE, [element], { frame, read: true }));
+        return;
+      }
+      const resolved = new Array<{ node: Node; element: Element } | null>(list.length).fill(null);
+      await settledAll(
+        list.map(async (node, index) => {
+          const element = await page.resolveBackend(node.backend as number, frame, "field");
+          if (element !== null) resolved[index] = { node, element };
+        }),
+      );
+      const present = resolved.filter((item): item is { node: Node; element: Element } => item !== null);
+      for (let start = 0; start < present.length; start += BATCH_CHUNK) {
+        const chunk = present.slice(start, start + BATCH_CHUNK);
+        try {
+          const found = await page.call(BATCH_FIELD_VALUES, chunk.map((item) => item.element), { frame, read: true });
+          if (Array.isArray(found)) {
+            chunk.forEach((item, index) => applyFieldValue(item.node, found[index]));
+            continue;
+          }
+        } catch (error) {
+          if (error instanceof ConnectionLost || error instanceof Cancelled) throw error;
+          if (isTimeoutError(error)) break;
+        }
+        await settledAll(
+          chunk.map(async (item) => {
+            applyFieldValue(item.node, await page.call(SNAPSHOT_FIELD_VALUE, [item.element], { frame, read: true }));
+          }),
+        );
+      }
     }),
   );
 }
@@ -197,27 +513,70 @@ export const MAX_FRAME_DEPTH = 8;
 
 export type Stitched = { oopifs: number; frames: number };
 
-export async function stitchFrames(page: Page, nodes: Node[], frame: string, prober: Prober | null = null): Promise<Stitched> {
-  const queue: [Node, number][] = [...walk(nodes)].map((node) => [node, 0]);
+async function mapLimited<T, R>(items: readonly T[], limit: number, work: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  let failure: { error: unknown } | null = null;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length && failure === null) {
+      const index = next++;
+      try {
+        results[index] = await work(items[index]!);
+      } catch (error) {
+        if (failure === null) failure = { error };
+      }
+    }
+  });
+  await Promise.allSettled(workers);
+  if (failure !== null) throw (failure as { error: unknown }).error;
+  return results;
+}
+
+export async function stitchFrames(page: Page, nodes: Node[], frame: string, prober: Prober | null = null, sink: CollectSink | null = null): Promise<Stitched> {
+  let frontier: Node[] = [...walk(nodes)].filter((node) => (node.role === "Iframe" || node.role === "iframe") && node.backend !== null);
   const seen = new Set<string>([frame]);
   let crossings = 0;
   let stitched = 0;
-  for (let index = 0; index < queue.length; index += 1) {
-    const [node, depth] = queue[index] as [Node, number];
-    if ((node.role !== "Iframe" && node.role !== "iframe") || node.backend === null || depth >= MAX_FRAME_DEPTH) continue;
-    try {
-      const described = await page.send("DOM.describeNode", { backendNodeId: node.backend }, { session: page.sessionFor(node.frame) });
-      const child = record(described["node"])["frameId"];
-      if (typeof child !== "string" || !child || !page.frames.has(child) || seen.has(child)) continue;
-      seen.add(child);
-      const hidden = prober === null ? null : ((await prober.frame(child)).extras.get(child)?.hidden ?? null);
-      node.children = await frameNodes(page, child, null, hidden);
+  for (let depth = 0; depth < MAX_FRAME_DEPTH && frontier.length > 0; depth += 1) {
+    const described = await mapLimited(frontier, 16, async (node) => {
+      try {
+        const info = await page.send("DOM.describeNode", { backendNodeId: node.backend }, { session: page.sessionFor(node.frame) });
+        return { node, child: record(info["node"])["frameId"] };
+      } catch (error) {
+        if (!quiet(error)) throw error;
+        return { node, child: null };
+      }
+    });
+    const targets: { node: Node; child: string; ok: boolean }[] = [];
+    for (const item of described) {
+      if (typeof item.child !== "string" || !item.child || !page.frames.has(item.child) || seen.has(item.child)) continue;
+      seen.add(item.child);
+      targets.push({ node: item.node, child: item.child, ok: false });
+    }
+    const nextFrontier: Node[] = [];
+    await mapLimited(targets, 16, async (target) => {
+      const [probeOutcome, axOutcome] = await Promise.allSettled([
+        prober === null ? Promise.resolve(null) : prober.frame(target.child),
+        fetchAxTree(page, target.child),
+      ]);
+      for (const outcome of [probeOutcome, axOutcome]) {
+        if (outcome.status === "rejected" && !quiet(outcome.reason)) throw outcome.reason;
+      }
+      if (probeOutcome.status === "rejected" || axOutcome.status === "rejected") return;
+      const probed = probeOutcome.value;
+      const hidden = probed === null ? null : (probed.extras.get(target.child)?.hidden ?? null);
+      target.node.children = buildFrameNodes(target.child, axOutcome.value, null, hidden, sink);
+      target.ok = true;
+    });
+    for (const { node, child, ok } of targets) {
+      if (!ok) continue;
       stitched += 1;
       if (isOopif(page, child)) crossings += 1;
-      for (const inner of walk(node.children)) queue.push([inner, depth + 1]);
-    } catch (error) {
-      if (!quiet(error)) throw error;
+      for (const inner of walk(node.children)) {
+        if ((inner.role === "Iframe" || inner.role === "iframe") && inner.backend !== null) nextFrontier.push(inner);
+      }
     }
+    frontier = nextFrontier;
   }
   if (crossings > 0) flag("snapshot_oopif_frames", true);
   if (stitched > 0) {
@@ -227,7 +586,6 @@ export async function stitchFrames(page: Page, nodes: Node[], frame: string, pro
   return { oopifs: crossings, frames: stitched };
 }
 
-const readLoaders = new WeakMap<Page, Map<string, string | null>>();
 export const SNAPSHOT_MOVED = "The page changed document while the snapshot was being taken, so its refs would point into two documents; snapshot again";
 
 export type Identity = Map<string, { loader: string | null; session: string | null }>;
@@ -270,26 +628,58 @@ export function maskSecretValues(state: object, page: Pick<Page, "targetId" | "l
 
 export async function collect(state: State, page: Page, selector: string | null = null, cursor = true, options: CollectOptions = {}): Promise<Node[]> {
   const loaders = new Map<string, string | null>();
-  readLoaders.set(page, loaders);
   const identity: Identity = new Map();
-  readIdentities.set(page, identity);
-  const tally = { dropped: 0 };
   const shaping = Boolean(options.visible || options.modal);
-  if (shaping) pruned.set(page, tally);
-  try {
-    const nodes = await collectInto(state, page, selector, cursor, loaders, shaping ? options : {});
-    collectedIdentity.set(nodes, identity);
-    return nodes;
-  } finally {
-    if (readLoaders.get(page) === loaders) readLoaders.delete(page);
-    if (readIdentities.get(page) === identity) readIdentities.delete(page);
-    if (pruned.get(page) === tally) pruned.delete(page);
-  }
+  const sink: CollectSink = { loaders, identity, tally: shaping ? { dropped: 0 } : null };
+  const nodes = await collectInto(state, page, selector, cursor, sink, shaping ? options : options.cached ? { cached: true } : {});
+  collectedIdentity.set(nodes, identity);
+  return nodes;
 }
 
-async function collectInto(state: State, page: Page, selector: string | null, cursor: boolean, loaders: Map<string, string | null>, options: CollectOptions): Promise<Node[]> {
+async function collectInto(state: State, page: Page, selector: string | null, cursor: boolean, sink: CollectSink, options: CollectOptions): Promise<Node[]> {
+  const { loaders, identity } = sink;
   await page.refreshFrames();
   let frame = (state.frameFor(page) || page.mainFrame) as string;
+  const cacheKey = options.cached ? JSON.stringify([frame, selector, cursor, Boolean(options.modal), Boolean(options.visible)]) : null;
+  const startMutationEpoch = page.mutationEpoch;
+  const startSecretVer = secretVersion(state);
+  const startLoader = page.loader(frame);
+  const startSession = page.frameSessions.get(frame) ?? null;
+  let beforeDomEpoch: DomEpoch | null = null;
+  if (cacheKey !== null && page.frames.size <= 1) {
+    beforeDomEpoch = await probeDomEpoch(page, frame);
+    const cached = snapshotCache.get(page)?.get(cacheKey);
+    if (
+      cached !== undefined &&
+      cached.state === state &&
+      beforeDomEpoch !== null &&
+      cached.loader === startLoader &&
+      cached.session === startSession &&
+      page.loader(frame) === startLoader &&
+      (page.frameSessions.get(frame) ?? null) === startSession &&
+      cached.mutationEpoch === startMutationEpoch &&
+      cached.secretVer === startSecretVer &&
+      performance.now() - cached.at <= SNAPSHOT_CACHE_TTL_MS &&
+      sameDomEpoch(beforeDomEpoch, cached.domEpoch) &&
+      page.mutationEpoch === startMutationEpoch &&
+      secretVersion(state) === startSecretVer
+    ) {
+      const cloned = cloneNodes(cached.nodes);
+      for (const [f, id] of cached.identity) {
+        identity.set(f, id);
+        loaders.set(f, id.loader);
+      }
+      if (cached.title !== undefined) collectedTitles.set(cloned, cached.title);
+      if (cached.info !== null) {
+        collectedInfo.set(cloned, {
+          ...cached.info,
+          modal: cached.info.modal !== null ? (cloned[0] ?? null) : null,
+        });
+      }
+      add("snapshot_cache_hit", 1);
+      return cloned;
+    }
+  }
   let scopes: number[] | null = null;
   if (selector) {
     const [found, elements] = await scopeElements(state, page, selector);
@@ -301,20 +691,52 @@ async function collectInto(state: State, page: Page, selector: string | null, cu
   const hidden = options.visible && top !== null ? (top.extras.get(frame)?.hidden ?? null) : null;
   let modalScoped = false;
   let nodes: Node[];
-  if (top !== null && top.modal !== null && !scopes) {
-    nodes = await frameNodes(page, frame, [top.modal], hidden);
-    modalScoped = nodes.length > 0;
-    if (!modalScoped) nodes = await frameNodes(page, frame, null, hidden);
-  } else nodes = scopes ? await frameNodes(page, frame, scopes, hidden) : await frameNodes(page, frame, null, hidden);
-  if (scopes && nodes.length === 0) {
-    const many = scopes.length > 1 ? `all ${scopes.length} elements matching it are` : "the element matching it is";
-    throw new BrowseError(`Nothing in the accessibility tree under ${selector}: ${many} hidden or empty`);
-  }
-  const oopifFrames = (await stitchFrames(page, nodes, frame, options.visible ? prober : null)).oopifs;
-  if (oopifFrames > 0) count("snapshot_oopif_count", oopifFrames);
-  const framesUsed = [...new Set([...walk(nodes)].map((node) => node.frame as string))];
   const clickable = new Map<string, Map<number, string[]>>();
-  if (cursor) for (const used of framesUsed) clickable.set(used, await clickableMap(page, used));
+  const unclickable = new Map<string, Set<number>>();
+  let preloadedFrame: string | null = null;
+  let preloadedProbes: Promise<PromiseSettledResult<unknown>[]> | null = null;
+  let preloadedDrained = false;
+  let oopifFrames = 0;
+  try {
+    if (!scopes) {
+      preloadedFrame = frame;
+      const preTasks: Promise<unknown>[] = [boxless(page, frame).then((set) => unclickable.set(frame, set))];
+      if (cursor) preTasks.push(clickableMap(page, frame).then((map) => clickable.set(frame, map)));
+      preloadedProbes = Promise.allSettled(preTasks);
+    }
+    const ax = await fetchAxTree(page, frame);
+    if (top !== null && top.modal !== null && !scopes) {
+      const savedDropped = sink.tally?.dropped ?? 0;
+      nodes = buildFrameNodes(frame, ax, [top.modal], hidden, sink);
+      modalScoped = nodes.length > 0;
+      if (!modalScoped) {
+        if (sink.tally !== null) sink.tally.dropped = savedDropped;
+        nodes = buildFrameNodes(frame, ax, null, hidden, sink);
+      }
+    } else if (scopes) {
+      nodes = buildFrameNodes(frame, ax, scopes, hidden, sink);
+    } else {
+      nodes = buildFrameNodes(frame, ax, null, hidden, sink);
+    }
+    if (scopes && nodes.length === 0) {
+      const many = scopes.length > 1 ? `all ${scopes.length} elements matching it are` : "the element matching it is";
+      throw new BrowseError(`Nothing in the accessibility tree under ${selector}: ${many} hidden or empty`);
+    }
+    oopifFrames = (await stitchFrames(page, nodes, frame, options.visible ? prober : null, sink)).oopifs;
+    if (oopifFrames > 0) count("snapshot_oopif_count", oopifFrames);
+    const framesUsed = [...new Set([...walk(nodes)].map((node) => node.frame as string))];
+    const remainingFrames = preloadedFrame === null ? framesUsed : framesUsed.filter((used) => used !== preloadedFrame);
+    const clickResults = cursor ? remainingFrames.map((used) => clickableMap(page, used).then((map) => clickable.set(used, map))) : [];
+    const boxlessResults = remainingFrames.map((used) => boxless(page, used).then((set) => unclickable.set(used, set)));
+    const [preOutcomes, restOutcomes] = await Promise.all([
+      preloadedProbes ?? Promise.resolve([]),
+      Promise.allSettled([...clickResults, ...boxlessResults]),
+    ]);
+    preloadedDrained = true;
+    for (const outcome of [...preOutcomes, ...restOutcomes]) if (outcome.status === "rejected") throw outcome.reason;
+  } finally {
+    if (!preloadedDrained && preloadedProbes !== null) await preloadedProbes;
+  }
   if (cursor && prober !== null) {
     for (const probed of prober.probed.values()) {
       for (const [used, extras] of (await probed).extras) {
@@ -324,23 +746,77 @@ async function collectInto(state: State, page: Page, selector: string | null, cu
       }
     }
   }
-  const unclickable = new Map<string, Set<number>>();
-  for (const used of framesUsed) unclickable.set(used, await boxless(page, used));
   sameDocuments(page, loaders);
   const mainHints = page.mainFrame === null ? undefined : clickable.get(page.mainFrame);
   const mainTitle = mainHints === undefined ? undefined : frameTitles.get(mainHints);
+  const unnamedClickables: Node[] = [];
   for (const node of walk(nodes)) {
     const hints = node.backend === null ? undefined : clickable.get(node.frame as string)?.get(node.backend);
     if (hints && hints.length && !INTERACTIVE.has(node.role)) {
       node.hints = hints;
-      if (!node.name) {
-        const element = await page.resolveBackend(node.backend as number, node.frame as string, "clickable");
-        if (element !== null) {
-          const text = await page.call(INNER_TEXT, [element], { frame: node.frame });
-          node.name = clipped(typeof text === "string" ? text : text ? String(text) : "");
-        }
-      }
+      if (!node.name) unnamedClickables.push(node);
     }
+  }
+  if (unnamedClickables.length > 0) {
+    const unnamedByFrame = new Map<string, Node[]>();
+    for (const node of unnamedClickables) {
+      const used = node.frame as string;
+      let list = unnamedByFrame.get(used);
+      if (list === undefined) {
+        list = [];
+        unnamedByFrame.set(used, list);
+      }
+      list.push(node);
+    }
+    await mapLimited([...unnamedByFrame], 16, async ([used, list]) => {
+      if (list.length === 1) {
+        const node = list[0]!;
+        try {
+          const element = await page.resolveBackend(node.backend as number, used, "clickable");
+          if (element !== null) {
+            const text = await page.call(INNER_TEXT, [element], { frame: used, read: true });
+            node.name = clipped(typeof text === "string" ? text : text ? String(text) : "");
+          }
+        } catch (error) {
+          if (!quiet(error)) throw error;
+        }
+        return;
+      }
+      const resolved = await mapLimited(list, 16, async (node) => {
+        try {
+          return { node, element: await page.resolveBackend(node.backend as number, used, "clickable") };
+        } catch (error) {
+          if (!quiet(error)) throw error;
+          return { node, element: null };
+        }
+      });
+      const present = resolved.filter((item): item is { node: Node; element: Element } => item.element !== null);
+      for (let start = 0; start < present.length; start += BATCH_CHUNK) {
+        const chunk = present.slice(start, start + BATCH_CHUNK);
+        try {
+          const texts = await page.call(BATCH_INNER_TEXT, chunk.map((item) => item.element), { frame: used, read: true });
+          if (Array.isArray(texts)) {
+            chunk.forEach((item, index) => {
+              const text = texts[index];
+              item.node.name = clipped(typeof text === "string" ? text : text ? String(text) : "");
+            });
+            continue;
+          }
+        } catch (error) {
+          if (error instanceof ConnectionLost || error instanceof Cancelled) throw error;
+          if (isTimeoutError(error)) break;
+        }
+        await mapLimited(chunk, 16, async (item) => {
+          try {
+            const text = await page.call(INNER_TEXT, [item.element], { frame: used, read: true });
+            item.node.name = clipped(typeof text === "string" ? text : text ? String(text) : "");
+          } catch (error) {
+            if (!quiet(error)) throw error;
+          }
+        });
+      }
+    });
+    checkCancelled();
   }
   sameDocuments(page, loaders);
   await fieldValues(page, nodes);
@@ -357,13 +833,64 @@ async function collectInto(state: State, page: Page, selector: string | null, cu
       node.ref = state.refForNode(page, node.frame as string, node.backend);
     }
   }
+  const maskedSecretVer = secretVersion(state);
   maskSecretValues(state, page, nodes);
   if (mainTitle !== undefined) collectedTitles.set(nodes, mainTitle);
+  let info: Collected | null = null;
   if (prober !== null) {
-    const dropped = pruned.get(page)?.dropped ?? 0;
+    const dropped = sink.tally?.dropped ?? 0;
     if (dropped > 0) flag("snapshot_hidden_text_dropped", true);
-    collectedInfo.set(nodes, { modal: modalScoped ? (nodes[0] ?? null) : null, hiddenDropped: dropped, closedRoots: prober.closedRootsSeen, oopifFrames });
+    info = { modal: modalScoped ? (nodes[0] ?? null) : null, hiddenDropped: dropped, closedRoots: prober.closedRootsSeen, oopifFrames };
+    collectedInfo.set(nodes, info);
   }
+  if (
+    cacheKey !== null &&
+    beforeDomEpoch !== null &&
+    beforeDomEpoch.formHash >= 0 &&
+    page.frames.size <= 1 &&
+    oopifFrames === 0 &&
+    (prober === null || prober.closedRootsSeen === 0) &&
+    page.loader(frame) === startLoader &&
+    (page.frameSessions.get(frame) ?? null) === startSession &&
+    page.mutationEpoch === startMutationEpoch &&
+    secretVersion(state) === startSecretVer
+  ) {
+    const domEpoch = await probeDomEpoch(page, frame);
+    if (
+      domEpoch !== null &&
+      sameDomEpoch(beforeDomEpoch, domEpoch) &&
+      page.loader(frame) === startLoader &&
+      (page.frameSessions.get(frame) ?? null) === startSession &&
+      page.mutationEpoch === startMutationEpoch &&
+      secretVersion(state) === startSecretVer
+    ) {
+      let entries = snapshotCache.get(page);
+      if (entries === undefined) {
+        entries = new Map();
+        snapshotCache.set(page, entries);
+      }
+      entries.delete(cacheKey);
+      entries.set(cacheKey, {
+        state,
+        nodes: cloneNodes(nodes),
+        title: mainTitle,
+        info: info === null ? null : { ...info },
+        identity: new Map(identity),
+        loader: page.loader(frame),
+        session: page.frameSessions.get(frame) ?? null,
+        mutationEpoch: startMutationEpoch,
+        secretVer: startSecretVer,
+        domEpoch,
+        at: performance.now(),
+      });
+      while (entries.size > SNAPSHOT_CACHE_MAX) {
+        const oldest = entries.keys().next().value;
+        if (oldest === undefined) break;
+        entries.delete(oldest);
+      }
+    }
+  }
+  if (secretVersion(state) !== maskedSecretVer) maskSecretValues(state, page, nodes);
   return nodes;
 }
 

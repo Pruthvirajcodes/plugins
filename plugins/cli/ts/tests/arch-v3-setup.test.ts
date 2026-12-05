@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { Found } from "../src/browse/args.ts";
 import { BrowseError } from "../src/browse/errors.ts";
-import { autoSessionId, deriveAutoSession, type ProcessRow } from "../src/browse/session.ts";
+import { agentSalt, autoSessionId, deriveAutoSession, type ProcessRow, worktreeRoot } from "../src/browse/session.ts";
 import { CLAIM_EVERY_MS, mcpArgv, mcpManageArgv, SessionDaemon } from "../src/mcp/index.ts";
 import { type Client, configPaths, editJson, editToml, manage, manageMain, type ManageArgs, parseManage, serverEntry, tomlEntry } from "../src/mcp/install.ts";
 
@@ -249,24 +249,87 @@ describe("parallel agents get their own sessions", () => {
   ]);
   const cwd = process.cwd();
 
-  test("an agent's shell and its MCP server share one session; other agents get others", () => {
-    const fromShell = deriveAutoSession(cwd, tree, 101, "");
-    const fromMcp = deriveAutoSession(cwd, tree, 102, "");
-    const codex = deriveAutoSession(cwd, tree, 201, "");
-    const cursor = deriveAutoSession(cwd, tree, 300, "");
-    expect(fromShell).toBe(fromMcp);
-    expect(new Set([fromShell, codex, cursor]).size).toBe(3);
+  test("one agent's shell, wrappers, python subprocesses and MCP server share one session", () => {
+    const withWrappers = rows([
+      [100, 1, "claude", "Mon Nov 24 10:00:00 2026"],
+      [101, 100, "/bin/zsh", "Mon Nov 24 10:00:05 2026"],
+      [102, 100, "ardia", "Mon Nov 24 10:00:06 2026"],
+      [103, 101, "rtk", "Mon Nov 24 10:00:07 2026"],
+      [104, 101, "python3", "Mon Nov 24 10:00:08 2026"],
+      [105, 104, "sandbox-exec", "Mon Nov 24 10:00:09 2026"],
+    ]);
+    const ids = [101, 102, 103, 104, 105].map((parent) => deriveAutoSession(cwd, withWrappers, parent, ""));
+    expect(new Set(ids).size).toBe(1);
+    expect(ids[0]).toMatch(/^a-[0-9a-f]{10}$/u);
   });
 
-  test("worktrees and ARDIA_AGENT_ID split one launcher into separate sessions, and an empty salt keeps old ids", () => {
+  test("independent callers in one checkout get separate sessions", () => {
+    const callers = rows([
+      [100, 1, "claude", "Mon Nov 24 10:00:00 2026"],
+      [101, 100, "/bin/zsh", "Mon Nov 24 10:00:05 2026"],
+      [110, 1, "claude", "Mon Nov 24 10:00:30 2026"],
+      [111, 110, "/bin/zsh", "Mon Nov 24 10:00:31 2026"],
+      [200, 1, "codex", "Mon Nov 24 10:01:00 2026"],
+      [201, 200, "bash", "Mon Nov 24 10:01:01 2026"],
+      [400, 1, "Terminal", "Mon Nov 24 09:00:00 2026"],
+      [401, 400, "login", "Mon Nov 24 09:00:01 2026"],
+      [402, 401, "-zsh", "Mon Nov 24 09:00:02 2026"],
+    ]);
+    const ids = [101, 111, 201, 402].map((parent) => deriveAutoSession(cwd, callers, parent, ""));
+    expect(new Set(ids).size).toBe(4);
+  });
+
+  test("a restarted launcher with a reused pid gets a new session", () => {
+    const before = rows([[100, 1, "claude", "Mon Nov 24 10:00:00 2026"], [101, 100, "zsh", "Mon Nov 24 10:00:05 2026"]]);
+    const after = rows([[100, 1, "claude", "Mon Nov 24 11:00:00 2026"], [101, 100, "zsh", "Mon Nov 24 11:00:05 2026"]]);
+    expect(deriveAutoSession(cwd, before, 101, "")).not.toBe(deriveAutoSession(cwd, after, 101, ""));
+  });
+
+  test("a per-turn shell with no launcher above it keys on the worktree alone, stably", () => {
+    const orphans = rows([[201, 1, "zsh", "Mon Nov 24 10:01:01 2026"], [202, 1, "bash", "Mon Nov 24 10:05:01 2026"], [203, 202, "python3", "Mon Nov 24 10:05:02 2026"]]);
+    const first = deriveAutoSession(cwd, orphans, 201, "");
+    expect(deriveAutoSession(cwd, orphans, 203, "")).toBe(first);
+    expect(first).toBe(autoSessionId(worktreeRoot(cwd)));
+    expect(first).not.toBe(deriveAutoSession(cwd, tree, 101, ""));
+  });
+
+  test("worktrees and ARDIA_AGENT_ID split sessions stably", () => {
     const launcher = tree.get(100) as ProcessRow;
-    expect(autoSessionId(launcher, "/repo")).toBe(autoSessionId(launcher, "/repo", ""));
-    expect(autoSessionId(launcher, "/repo")).not.toBe(autoSessionId(launcher, "/repo-wt"));
-    expect(autoSessionId(launcher, "/repo", "agent-a")).not.toBe(autoSessionId(launcher, "/repo", "agent-b"));
+    expect(autoSessionId("/repo")).toBe(autoSessionId("/repo", ""));
+    expect(autoSessionId("/repo", "", launcher)).toBe(autoSessionId("/repo", "", launcher));
+    expect(autoSessionId("/repo", "", launcher)).not.toBe(autoSessionId("/repo-wt", "", launcher));
+    expect(autoSessionId("/repo", "agent-a", launcher)).not.toBe(autoSessionId("/repo", "agent-b", launcher));
+    expect(deriveAutoSession(cwd, tree, 101, "agent-a")).not.toBe(deriveAutoSession(cwd, tree, 101, "agent-b"));
+  });
+
+  test("concurrent conversations and terminal panes under one shared launcher split via native env vars while preserving shell/MCP sharing", () => {
+    const sharedTree = rows([
+      [500, 1, "language_server", "Mon Nov 24 10:00:00 2026"],
+      [501, 500, "/bin/zsh", "Mon Nov 24 10:00:01 2026"],
+      [502, 500, "/bin/zsh", "Mon Nov 24 10:00:02 2026"],
+      [600, 1, "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal", "Mon Nov 24 10:00:00 2026"],
+      [601, 600, "login", "Mon Nov 24 10:00:01 2026"],
+      [602, 601, "-zsh", "Mon Nov 24 10:00:02 2026"],
+      [603, 600, "login", "Mon Nov 24 10:00:03 2026"],
+      [604, 603, "-zsh", "Mon Nov 24 10:00:04 2026"],
+    ]);
+    const convA = deriveAutoSession(cwd, sharedTree, 501, agentSalt({ ANTIGRAVITY_CONVERSATION_ID: "conv-a" }));
+    const convB = deriveAutoSession(cwd, sharedTree, 502, agentSalt({ ANTIGRAVITY_CONVERSATION_ID: "conv-b" }));
+    expect(convA).not.toBeNull();
+    expect(convB).not.toBeNull();
+    expect(convA).not.toBe(convB);
+
+    const tab1 = deriveAutoSession(cwd, sharedTree, 602, agentSalt({ TERM_SESSION_ID: "tab-1" }));
+    const tab2 = deriveAutoSession(cwd, sharedTree, 604, agentSalt({ TERM_SESSION_ID: "tab-2" }));
+    expect(tab1).not.toBe(tab2);
+
+    const inherited = agentSalt({ ITERM_SESSION_ID: "w0t0p0:tab-1" });
+    expect(deriveAutoSession(cwd, tree, 101, inherited)).toBe(deriveAutoSession(cwd, tree, 102, inherited));
   });
 
   test("ardia mcp registers its automatic session, and refreshes it at most once a minute", async () => {
-    const saved = [process.env["AGENT_BROWSER_SESSION"], process.env["ARDIA_BROWSE_AUTO_SESSION"]];
+    const saved = [process.env["ARDIA_SESSION"], process.env["AGENT_BROWSER_SESSION"], process.env["ARDIA_BROWSE_AUTO_SESSION"]];
+    delete process.env["ARDIA_SESSION"];
     delete process.env["AGENT_BROWSER_SESSION"];
     delete process.env["ARDIA_BROWSE_AUTO_SESSION"];
     try {
@@ -329,8 +392,9 @@ describe("parallel agents get their own sessions", () => {
       expect(claimAborted).toBe(true);
       expect(CLAIM_EVERY_MS).toBeLessThanOrEqual(5_000);
     } finally {
-      if (saved[0] !== undefined) process.env["AGENT_BROWSER_SESSION"] = saved[0];
-      if (saved[1] !== undefined) process.env["ARDIA_BROWSE_AUTO_SESSION"] = saved[1];
+      if (saved[0] !== undefined) process.env["ARDIA_SESSION"] = saved[0];
+      if (saved[1] !== undefined) process.env["AGENT_BROWSER_SESSION"] = saved[1];
+      if (saved[2] !== undefined) process.env["ARDIA_BROWSE_AUTO_SESSION"] = saved[2];
     }
   });
 
@@ -508,7 +572,8 @@ args = [ [ "mcp" ] ]
   });
 
   test("a fresh register() waits for an aborted claim's cleanup instead of inheriting its cancellation", async () => {
-    const saved = [process.env["AGENT_BROWSER_SESSION"], process.env["ARDIA_BROWSE_AUTO_SESSION"]];
+    const saved = [process.env["ARDIA_SESSION"], process.env["AGENT_BROWSER_SESSION"], process.env["ARDIA_BROWSE_AUTO_SESSION"]];
+    delete process.env["ARDIA_SESSION"];
     delete process.env["AGENT_BROWSER_SESSION"];
     delete process.env["ARDIA_BROWSE_AUTO_SESSION"];
     try {
@@ -546,8 +611,9 @@ args = [ [ "mcp" ] ]
       expect(await second).toBeNull();
       expect(events).toEqual(["start-1", "abort-1", "cleanup-done-1", "start-2"]);
     } finally {
-      if (saved[0] !== undefined) process.env["AGENT_BROWSER_SESSION"] = saved[0];
-      if (saved[1] !== undefined) process.env["ARDIA_BROWSE_AUTO_SESSION"] = saved[1];
+      if (saved[0] !== undefined) process.env["ARDIA_SESSION"] = saved[0];
+      if (saved[1] !== undefined) process.env["AGENT_BROWSER_SESSION"] = saved[1];
+      if (saved[2] !== undefined) process.env["ARDIA_BROWSE_AUTO_SESSION"] = saved[2];
     }
   });
 });

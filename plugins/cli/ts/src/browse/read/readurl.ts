@@ -1,9 +1,11 @@
+import type { Attr } from "../../pylib/html.ts";
 import { HTMLParser } from "../../pylib/htmlparser.ts";
 import { PY_SPACE_CLASS } from "../../pylib/re.ts";
 import { isSpaceCode, pyStrip, splitlines } from "../../pylib/str.ts";
 import { urljoin, urlsplit, urlunsplit } from "../../pylib/urllib.ts";
+import { URL_FLAGS } from "./args.ts";
 
-export const FLAGS: Readonly<Record<string, string>> = { "--raw": "bool", "--require-md": "bool", "--llms": "value", "--outline": "bool", "--filter": "value", "--timeout": "value", "--fast": "bool" };
+export const FLAGS: Readonly<Record<string, string>> = URL_FLAGS;
 export const MAX_BODY = 8 * 1024 * 1024;
 export const MARKDOWN_TYPES = ["text/markdown", "text/x-markdown"];
 const LINK = new RegExp(`\\[([^\\]]+)\\]\\(([^)${PY_SPACE_CLASS}]+)\\)`, "g");
@@ -31,6 +33,63 @@ export function collapseSpaces(text: string): string {
   return out + text.slice(copied);
 }
 
+function attrValue(attrs: readonly Attr[] | undefined, name: string): string | null {
+  if (!attrs) return null;
+  for (const [key, value] of attrs) {
+    if (key === name && value !== null) return value;
+  }
+  return null;
+}
+
+function codeLanguage(attrs: readonly Attr[] | undefined): string {
+  if (!attrs) return "";
+  for (const [key, value] of attrs) {
+    if (value === null) continue;
+    if (key === "data-language" || key === "data-lang") {
+      const cleaned = pyStrip(value).split(/\s+/u)[0] ?? "";
+      if (/^[a-zA-Z0-9_+#.-]+$/u.test(cleaned)) return cleaned;
+    }
+    if (key === "class") {
+      for (const token of value.split(/\s+/u)) {
+        const match = /^(?:language|lang)-([a-zA-Z0-9_+#.-]+)$/u.exec(token);
+        if (match) return match[1] as string;
+      }
+    }
+  }
+  return "";
+}
+
+function codeFence(code: string): string {
+  let maxRun = 2;
+  for (const match of code.matchAll(/`{3,}/gu)) {
+    if (match[0].length > maxRun) maxRun = match[0].length;
+  }
+  return "`".repeat(maxRun + 1);
+}
+
+const LINK_SCHEMES: ReadonlySet<string> = new Set(["http:", "https:", "mailto:", "tel:", "ftp:"]);
+
+function resolveHref(raw: string | null, baseUrl: string): string | null {
+  if (raw === null) return null;
+  const trimmed = pyStrip(raw);
+  if (!trimmed || trimmed.startsWith("#")) return null;
+  let parsed: URL | null = null;
+  try {
+    parsed = baseUrl ? new URL(trimmed, baseUrl) : new URL(trimmed);
+  } catch {}
+  if (parsed !== null) return LINK_SCHEMES.has(parsed.protocol) ? linkDestination(parsed.href) : null;
+  if (/^[a-z][a-z0-9+.-]*:/iu.test(trimmed.replace(/[\u0000-\u0020]/gu, ""))) return null;
+  return linkDestination(trimmed.replace(/\s+/gu, "%20"));
+}
+
+function linkDestination(href: string): string {
+  return href.replaceAll("(", "%28").replaceAll(")", "%29");
+}
+
+function linkLabel(label: string): string {
+  return label.replace(/[\\[\]]/gu, "\\$&");
+}
+
 export class TextExtractor {
   readonly lines: string[] = [];
   private buffer: string[] = [];
@@ -39,32 +98,76 @@ export class TextExtractor {
   private rowCells: string[] | null = null;
   private cellBuf: string[] | null = null;
   private nestedTable = 0;
+  private preDepth = 0;
+  private preBuf: string[] = [];
+  private preLang = "";
+  private linkHref: string | null = null;
+  private preHref: string | null = null;
+  private linkBuf: string[] | null = null;
   title = "";
   private inTitle = false;
   private readonly readable: boolean;
   private readonly skipTags: ReadonlySet<string>;
+  private readonly baseUrl: string;
   private readonly parser = new HTMLParser({
-    starttag: (tag) => this.starttag(tag),
+    starttag: (tag, attrs) => this.starttag(tag, attrs),
     endtag: (tag) => this.endtag(tag),
     data: (text) => this.data(text),
   });
 
-  constructor(readable = false, keepChrome = false) {
+  constructor(readable = false, keepChrome = false, baseUrl = "") {
     this.readable = readable;
     this.skipTags = keepChrome ? SKIP_BASE : SKIP;
+    this.baseUrl = baseUrl;
   }
 
   feed(text: string): void {
     this.parser.feed(text);
   }
 
+  private appendInline(text: string): void {
+    if (this.readable && this.cellBuf !== null) this.cellBuf.push(text);
+    else this.buffer.push(text);
+  }
+
+  private finishLink(): void {
+    if (this.linkBuf === null) return;
+    const href = this.linkHref;
+    const raw = collapseSpaces(this.linkBuf.join(""));
+    const label = pyStrip(raw);
+    this.linkHref = null;
+    this.linkBuf = null;
+    if (!label) return;
+    const lead = raw.startsWith(" ") ? " " : "";
+    const trail = raw.endsWith(" ") ? " " : "";
+    if (href && label !== href) this.appendInline(`${lead}[${linkLabel(label)}](${href})${trail}`);
+    else this.appendInline(`${lead}${label}${trail}`);
+  }
+
+  private finishPre(): void {
+    const code = this.preBuf.join("").replace(/^\r?\n/u, "").replace(/\r\n/gu, "\n").replace(/\n+$/u, "");
+    const lang = this.preLang;
+    const href = this.preHref;
+    this.preBuf = [];
+    this.preLang = "";
+    this.preHref = null;
+    this.preDepth = 0;
+    if (!code) return;
+    const label = pyStrip(collapseSpaces(code.split("\n").find((line) => pyStrip(line) !== "") ?? ""));
+    if (href !== null && label) this.lines.push(label === href ? href : `[${linkLabel(label)}](${href})`);
+    const fence = codeFence(code);
+    this.lines.push(`${fence}${lang}`, code, fence);
+  }
+
   private flush(): void {
+    this.finishLink();
     const text = pyStrip(collapseSpaces(this.buffer.join("")));
     if (text) this.lines.push(text);
     this.buffer = [];
   }
 
   private finishCell(): void {
+    this.finishLink();
     if (this.cellBuf !== null && this.rowCells !== null) {
       this.rowCells.push(pyStrip(collapseSpaces(this.cellBuf.join(""))));
       this.cellBuf = null;
@@ -79,13 +182,54 @@ export class TextExtractor {
     }
   }
 
-  private starttag(tag: string): void {
+  private starttag(tag: string, attrs?: Attr[]): void {
     if (tag === "title") this.inTitle = true;
     if (this.skipTags.has(tag)) {
       this.skip += 1;
       return;
     }
     if (this.readable && this.skip) return;
+    if (this.readable && this.preDepth > 0) {
+      if (tag === "pre") this.preDepth += 1;
+      else if (tag === "br") this.preBuf.push("\n");
+      else if (tag === "code" && !this.preLang && this.preBuf.every((part) => !pyStrip(part))) this.preLang = codeLanguage(attrs);
+      return;
+    }
+    if (this.readable && tag === "pre") {
+      const bareHref = this.linkBuf !== null && pyStrip(this.linkBuf.join("")) === "" ? this.linkHref : null;
+      if (bareHref !== null) {
+        this.linkBuf = null;
+        this.linkHref = null;
+      }
+      if (this.rowCells !== null || this.cellBuf !== null) {
+        this.finishRow();
+        this.nestedTable = 0;
+      }
+      this.flush();
+      this.preDepth = 1;
+      this.preBuf = [];
+      this.preLang = codeLanguage(attrs);
+      this.preHref = bareHref;
+      return;
+    }
+    if (this.readable && tag === "a" && this.preDepth === 0) {
+      this.finishLink();
+      const href = resolveHref(attrValue(attrs, "href"), this.baseUrl);
+      if (href !== null) {
+        this.linkHref = href;
+        this.linkBuf = [];
+      }
+      return;
+    }
+    if (this.readable && this.linkBuf !== null) {
+      if (this.cellBuf !== null && this.nestedTable === 0 && (tag === "tr" || tag === "td" || tag === "th")) {
+        this.finishLink();
+      } else {
+        if (this.cellBuf !== null && tag === "table") this.nestedTable += 1;
+        if (tag === "tr" || tag === "td" || tag === "th" || BLOCK.has(tag) || HEADING.test(tag) || tag === "li") this.linkBuf.push(" ");
+        return;
+      }
+    }
     if (this.readable && this.cellBuf !== null) {
       if (tag === "table") {
         this.nestedTable += 1;
@@ -132,6 +276,26 @@ export class TextExtractor {
       return;
     }
     if (this.readable && this.skip) return;
+    if (this.readable && this.preDepth > 0) {
+      if (tag === "pre") {
+        this.preDepth -= 1;
+        if (this.preDepth === 0) this.finishPre();
+      }
+      return;
+    }
+    if (this.readable && tag === "a" && this.linkBuf !== null) {
+      this.finishLink();
+      return;
+    }
+    if (this.readable && this.linkBuf !== null) {
+      if (this.cellBuf !== null && this.nestedTable === 0 && (tag === "tr" || tag === "td" || tag === "th" || tag === "table")) {
+        this.finishLink();
+      } else {
+        if (this.cellBuf !== null && this.nestedTable > 0 && tag === "table") this.nestedTable -= 1;
+        if (tag === "tr" || tag === "td" || tag === "th" || BLOCK.has(tag) || HEADING.test(tag) || tag === "li") this.linkBuf.push(" ");
+        return;
+      }
+    }
     if (this.readable && this.cellBuf !== null && this.nestedTable > 0) {
       if (tag === "table") this.nestedTable -= 1;
       if (tag === "tr" || tag === "td" || tag === "th" || BLOCK.has(tag) || HEADING.test(tag) || tag === "li") this.cellBuf.push(" ");
@@ -150,6 +314,7 @@ export class TextExtractor {
       return;
     }
     if (HEADING.test(tag) && this.heading) {
+      this.finishLink();
       const text = pyStrip(collapseSpaces(this.buffer.join("")));
       this.buffer = [];
       if (text) this.lines.push("", `${"#".repeat(this.heading)} ${text}`, "");
@@ -160,13 +325,18 @@ export class TextExtractor {
   private data(text: string): void {
     if (this.inTitle) this.title += text;
     if (!this.skip) {
-      if (this.readable && this.cellBuf !== null) this.cellBuf.push(text);
+      if (this.readable && this.preDepth > 0) this.preBuf.push(text);
+      else if (this.readable && this.linkBuf !== null) this.linkBuf.push(text);
+      else if (this.readable && this.cellBuf !== null) this.cellBuf.push(text);
       else this.buffer.push(text);
     }
   }
 
   text(): string {
-    if (this.readable) this.finishRow();
+    if (this.readable) {
+      if (this.preDepth > 0) this.finishPre();
+      this.finishRow();
+    }
     this.flush();
     const out: string[] = [];
     for (const line of this.lines) {
@@ -177,8 +347,8 @@ export class TextExtractor {
   }
 }
 
-export function extractHtml(html: string, readable = false, keepChrome = false): { content: string; title: string } {
-  const extractor = new TextExtractor(readable, keepChrome);
+export function extractHtml(html: string, readable = false, keepChrome = false, baseUrl = ""): { content: string; title: string } {
+  const extractor = new TextExtractor(readable, keepChrome, baseUrl);
   extractor.feed(html);
   const content = extractor.text();
   return { content, title: pyStrip(collapseSpaces(extractor.title)) };

@@ -245,10 +245,10 @@ function blockedReason(error: string, origin: string, overall: number): string {
   return error;
 }
 
-export function contentOf(body: string, type: string, wasHtml = false, keepChrome = false): { content: string; title: string } {
+export function contentOf(body: string, type: string, wasHtml = false, keepChrome = false, baseUrl = ""): { content: string; title: string } {
   const lower = type.toLowerCase();
   if (wasHtml || lower.includes("html") || (lower === "" && /^\s*<(?:!doctype|html|head|body)/iu.test(body))) {
-    const { content, title } = extractHtml(body, true, keepChrome);
+    const { content, title } = extractHtml(body, true, keepChrome, baseUrl);
     const lines = content.split("\n");
     return { content: title && lines[0] === title ? lines.slice(1).join("\n").trim() : content, title };
   }
@@ -272,7 +272,7 @@ export function fetchedOf(raw: Record<string, unknown>, origin: string, perUrl: 
   if (raw["binary"]) {
     return { url, finalUrl, status, ok: false, contentType: type, title: "", content: "", chars: 0, truncated: false, error: `${type || "the body"} isn't text; \`ardia browse read --http ${url} --out <file>\` saves it` };
   }
-  const extracted = contentOf(neutralize(stripLoneSurrogates(String(raw["body"] ?? ""))), type, Boolean(raw["wasHtml"]), raw["selectorMatched"] !== undefined && raw["selectorMatched"] !== null);
+  const extracted = contentOf(neutralize(stripLoneSurrogates(String(raw["body"] ?? ""))), type, Boolean(raw["wasHtml"]), raw["selectorMatched"] !== undefined && raw["selectorMatched"] !== null, finalUrl);
   const content = extracted.content;
   const rawTitle = typeof raw["parsedTitle"] === "string" && raw["parsedTitle"] ? neutralize(stripLoneSurrogates(raw["parsedTitle"])) : extracted.title;
   const budget = perUrl > 0 ? Math.min(perUrl, MAX_CHARS) : MAX_CHARS;
@@ -319,7 +319,15 @@ export function fetchedText(fetched: readonly Fetched[], origin: string, seconds
   return lines.join("\n");
 }
 
-export async function cmdReadUrls(ctx: Ctx, argv: string[]): Promise<Result> {
+export type ParsedReadUrls = {
+  args: string[];
+  selector: string | null;
+  concurrency: number;
+  timeout: number;
+  given: number | null;
+};
+
+export function parseReadUrls(argv: string[]): ParsedReadUrls {
   const [options, args] = parse(argv, { "--concurrency": "value", "--timeout": "value", "--max-chars": "value", "--selector": "value" }, { "-s": "--selector" });
   if (args.length === 0) throw new Usage("Usage: ardia browse read-urls <url> [url...] [-s <selector>] [--concurrency n] [--timeout s] [--max-chars n]");
   if (args.length > MAX_URLS) throw new Usage(`read-urls takes up to ${MAX_URLS} addresses at once; split the list`);
@@ -329,6 +337,11 @@ export async function cmdReadUrls(ctx: Ctx, argv: string[]): Promise<Result> {
   const concurrency = intFlag(givenConcurrency, "--concurrency", DEFAULT_CONCURRENCY, 1, MAX_CONCURRENCY);
   const timeout = intFlag(options["timeout"], "--timeout", DEFAULT_TIMEOUT, 1, MAX_TIMEOUT);
   const given = options["max_chars"] === undefined ? null : intFlag(options["max_chars"], "--max-chars", DEFAULT_SHARE, 1, 10_000_000);
+  return { args, selector, concurrency, timeout, given };
+}
+
+export async function cmdReadUrls(ctx: Ctx, argv: string[]): Promise<Result> {
+  const { args, selector, concurrency, timeout, given } = parseReadUrls(argv);
   const state = ctx.state;
   await state.connect();
   let notice: string | null = null;

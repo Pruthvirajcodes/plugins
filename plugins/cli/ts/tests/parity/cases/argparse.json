@@ -2113,6 +2113,146 @@
    },
    "helpers": [],
    "timed_out": false
+  },
+  "expected_linux": {
+   "status": 0,
+   "stdout": {
+    "text": "usage: ardia computer setup [-h] [--no-grant]\n                            [--route {desktop,agent-display}]\n\nDownload the pinned cua-driver, link a cua-driver command to this one and pick\nhow it reaches a desktop: your own session (desktop) or a headless sway\nsession ardia runs for it (agent-display).\n\noptions:\n  -h, --help            show this help message and exit\n  --no-grant            macOS only: stop before asking for the permissions\n                        (Linux has none to ask for)\n  --route {desktop,agent-display}\n                        desktop drives your own session, agent-display a\n                        headless sway session (default: what ardia detects)\n"
+   },
+   "stderr": {
+    "text": ""
+   },
+   "requests": [],
+   "daemon_requests": [],
+   "telemetry": [
+    {
+     "event": "cli_command",
+     "distinct_id": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+     "timestamp": "<now float s>",
+     "properties": {
+      "command": "computer",
+      "subcommand": "setup",
+      "exit_code": 0,
+      "error_code": null,
+      "flags": "",
+      "cli_version": "0.0.0.dev0",
+      "$environment": "dev"
+     },
+     "sent": true
+    }
+   ],
+   "queued": [
+    {
+     "event": "cli_command",
+     "distinct_id": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+     "timestamp": "2026-01-01T00:00:00.000Z",
+     "properties": {
+      "command": "earlier"
+     }
+    },
+    {
+     "event": "cli_command",
+     "distinct_id": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+     "timestamp": "<now float s>",
+     "properties": {
+      "command": "computer",
+      "subcommand": "setup",
+      "exit_code": 0,
+      "error_code": null,
+      "flags": "",
+      "cli_version": "0.0.0.dev0",
+      "$environment": "dev"
+     }
+    }
+   ],
+   "usage": {
+    "recent": [
+     "computer setup"
+    ],
+    "tasks": {}
+   },
+   "flush": {
+    "failures": 0,
+    "next_at": 9000000000000.0
+   },
+   "files": {
+    "cli-home/Usage": [
+     "written",
+     "dir",
+     448
+    ],
+    "cli-home/Usage/usage.json": [
+     "written",
+     "file",
+     384,
+     {
+      "text": "<compared apart>"
+     }
+    ],
+    "cli-home/Usage/usage.lock": [
+     "written",
+     "file",
+     384,
+     {
+      "text": ""
+     }
+    ],
+    "data/Telemetry/cli-flush-claim.lock": [
+     "written",
+     "file",
+     384,
+     {
+      "text": ""
+     }
+    ],
+    "data/Telemetry/cli-flush.json": [
+     "written",
+     "file",
+     384,
+     {
+      "text": "<compared apart>"
+     }
+    ],
+    "data/Telemetry/cli-queue.jsonl": [
+     "written",
+     "file",
+     384,
+     {
+      "text": "<compared apart>"
+     }
+    ],
+    "data/Telemetry/cli-queue.lock": [
+     "written",
+     "file",
+     384,
+     {
+      "text": ""
+     }
+    ],
+    "data/Telemetry/local": [
+     "written",
+     "dir",
+     448
+    ],
+    "data/Telemetry/local/cli-<parity:today>.jsonl": [
+     "written",
+     "file",
+     384,
+     {
+      "text": "<compared apart>"
+     }
+    ],
+    "data/Telemetry/local/cli-local.lock": [
+     "written",
+     "file",
+     384,
+     {
+      "text": "<compared apart>"
+     }
+    ]
+   },
+   "helpers": [],
+   "timed_out": false
   }
  },
  {
@@ -6092,7 +6232,7 @@
   "expected": {
    "status": 0,
    "stdout": {
-    "text": "usage: ardia feedback [-h] [--title TITLE] [--kind {bug,slow,idea,other}]\n                      [--attach FILE] [--command CMD] [--data-dir DATA_DIR]\n                      [text ...]\n\nReport a problem or an idea to Ardia's developer: a confusing error, a missing command, output that cost you extra\nturns, something slow. Give it a short title and say what you ran, what happened and what you expected.\n\nIt goes to the feedback service on ardia.dev (sent even while \"Share anonymous crash reports and usage stats\" is off:\nsending a report is consent for that report) and opens a public GitHub issue with the title and description; files you\nattach stay private. Before it leaves, secrets are removed by exact pattern (key=value and key: value secrets, auth\nheaders, known key formats, JWTs), along with emails, URL logins and queries, card numbers and the name in\n/Users/<name>. At most 20 a day are sent. When it can't be sent, it's kept on this Mac and the reason is printed.\n\npositional arguments:\n  text                  what happened and what you expected; - or nothing\n                        reads stdin\n\noptions:\n  -h, --help            show this help message and exit\n  --title TITLE         a short title, 1-67 characters (required)\n  --kind {bug,slow,idea,other}\n                        bug (default), slow, idea or other\n  --attach FILE         attach a file (repeatable)\n  --command CMD         the command that misbehaved\n  --data-dir DATA_DIR   the Ardia data dir whose install id and session apply\n\nExamples:\n  ardia feedback --title \"snapshot -i hides dialog buttons\" \"the Save button inside a dialog wasn't listed with a ref\"\n  ardia feedback --kind slow --title \"open takes 9 s\" --command \"ardia browse open https://example.com\" \"it used to take 1 s\"\n  echo \"fill on a date input typed into the wrong field\" | ardia feedback --title \"fill misses date inputs\"\n  ardia feedback --title \"click did nothing\" --attach shot.png \"the button stayed the same after click @e4\"\n\nAttach: .mp4 (one recording, 100 MB), .json.gz (one trace, 50 MB), .ips crash reports, and .png .jpg .jpeg .gif .webp\n.heic .mov .txt .log .md .json .jsonl .csv (10 MB each), 10 files at most.\n"
+    "text": "usage: ardia feedback [-h] [--title TITLE] [--kind {bug,slow,idea,other}]\n                      [--attach FILE] [--command CMD] [--data-dir DATA_DIR]\n                      [text ...]\n\nReport a problem or an idea to Ardia's developer: a confusing error, a missing command, output that cost you extra\nturns, something slow. Give it a short title and say what you ran, what happened and what you expected.\n\nIt goes to the feedback service on ardia.dev (sent even while \"Share anonymous crash reports and usage stats\" is off:\nsending a report is consent for that report). The service may publish the title and description as a public GitHub\nissue, whatever the sharing setting; the reply prints the issue's link, or says none was opened. Files you attach stay\nprivate. Before it leaves, secrets are removed by exact pattern (key=value and key: value secrets, auth\nheaders, known key formats, JWTs), along with emails, URL logins and queries, card numbers and the name in\n/Users/<name>. At most 20 a day are sent. When it can't be sent, it's kept on this Mac and the reason is printed.\n\npositional arguments:\n  text                  what happened and what you expected; - or nothing\n                        reads stdin\n\noptions:\n  -h, --help            show this help message and exit\n  --title TITLE         a short title, 1-67 characters (required)\n  --kind {bug,slow,idea,other}\n                        bug (default), slow, idea or other\n  --attach FILE         attach a file (repeatable)\n  --command CMD         the command that misbehaved\n  --data-dir DATA_DIR   the Ardia data dir whose install id and session apply\n\nExamples:\n  ardia feedback --title \"snapshot -i hides dialog buttons\" \"the Save button inside a dialog wasn't listed with a ref\"\n  ardia feedback --kind slow --title \"open takes 9 s\" --command \"ardia browse open https://example.com\" \"it used to take 1 s\"\n  echo \"fill on a date input typed into the wrong field\" | ardia feedback --title \"fill misses date inputs\"\n  ardia feedback --title \"click did nothing\" --attach shot.png \"the button stayed the same after click @e4\"\n\nAttach: .mp4 (one recording, 100 MB), .json.gz (one trace, 50 MB), .ips crash reports, and .png .jpg .jpeg .gif .webp\n.heic .mov .txt .log .md .json .jsonl .csv (10 MB each), 10 files at most.\n"
    },
    "stderr": {
     "text": ""
@@ -6217,7 +6357,7 @@
   "expected": {
    "status": 0,
    "stdout": {
-    "text": "usage: ardia feedback [-h]\n                      [--title TITLE]\n                      [--kind {bug,slow,idea,other}]\n                      [--attach FILE]\n                      [--command CMD]\n                      [--data-dir DATA_DIR]\n                      [text ...]\n\nReport a problem or an idea to Ardia's developer: a confusing error, a missing command, output that cost you extra\nturns, something slow. Give it a short title and say what you ran, what happened and what you expected.\n\nIt goes to the feedback service on ardia.dev (sent even while \"Share anonymous crash reports and usage stats\" is off:\nsending a report is consent for that report) and opens a public GitHub issue with the title and description; files you\nattach stay private. Before it leaves, secrets are removed by exact pattern (key=value and key: value secrets, auth\nheaders, known key formats, JWTs), along with emails, URL logins and queries, card numbers and the name in\n/Users/<name>. At most 20 a day are sent. When it can't be sent, it's kept on this Mac and the reason is printed.\n\npositional arguments:\n  text            what happened and\n                  what you expected; -\n                  or nothing reads\n                  stdin\n\noptions:\n  -h, --help      show this help\n                  message and exit\n  --title TITLE   a short title, 1-67\n                  characters\n                  (required)\n  --kind {bug,slow,idea,other}\n                  bug (default), slow,\n                  idea or other\n  --attach FILE   attach a file\n                  (repeatable)\n  --command CMD   the command that\n                  misbehaved\n  --data-dir DATA_DIR\n                  the Ardia data dir\n                  whose install id and\n                  session apply\n\nExamples:\n  ardia feedback --title \"snapshot -i hides dialog buttons\" \"the Save button inside a dialog wasn't listed with a ref\"\n  ardia feedback --kind slow --title \"open takes 9 s\" --command \"ardia browse open https://example.com\" \"it used to take 1 s\"\n  echo \"fill on a date input typed into the wrong field\" | ardia feedback --title \"fill misses date inputs\"\n  ardia feedback --title \"click did nothing\" --attach shot.png \"the button stayed the same after click @e4\"\n\nAttach: .mp4 (one recording, 100 MB), .json.gz (one trace, 50 MB), .ips crash reports, and .png .jpg .jpeg .gif .webp\n.heic .mov .txt .log .md .json .jsonl .csv (10 MB each), 10 files at most.\n"
+    "text": "usage: ardia feedback [-h]\n                      [--title TITLE]\n                      [--kind {bug,slow,idea,other}]\n                      [--attach FILE]\n                      [--command CMD]\n                      [--data-dir DATA_DIR]\n                      [text ...]\n\nReport a problem or an idea to Ardia's developer: a confusing error, a missing command, output that cost you extra\nturns, something slow. Give it a short title and say what you ran, what happened and what you expected.\n\nIt goes to the feedback service on ardia.dev (sent even while \"Share anonymous crash reports and usage stats\" is off:\nsending a report is consent for that report). The service may publish the title and description as a public GitHub\nissue, whatever the sharing setting; the reply prints the issue's link, or says none was opened. Files you attach stay\nprivate. Before it leaves, secrets are removed by exact pattern (key=value and key: value secrets, auth\nheaders, known key formats, JWTs), along with emails, URL logins and queries, card numbers and the name in\n/Users/<name>. At most 20 a day are sent. When it can't be sent, it's kept on this Mac and the reason is printed.\n\npositional arguments:\n  text            what happened and\n                  what you expected; -\n                  or nothing reads\n                  stdin\n\noptions:\n  -h, --help      show this help\n                  message and exit\n  --title TITLE   a short title, 1-67\n                  characters\n                  (required)\n  --kind {bug,slow,idea,other}\n                  bug (default), slow,\n                  idea or other\n  --attach FILE   attach a file\n                  (repeatable)\n  --command CMD   the command that\n                  misbehaved\n  --data-dir DATA_DIR\n                  the Ardia data dir\n                  whose install id and\n                  session apply\n\nExamples:\n  ardia feedback --title \"snapshot -i hides dialog buttons\" \"the Save button inside a dialog wasn't listed with a ref\"\n  ardia feedback --kind slow --title \"open takes 9 s\" --command \"ardia browse open https://example.com\" \"it used to take 1 s\"\n  echo \"fill on a date input typed into the wrong field\" | ardia feedback --title \"fill misses date inputs\"\n  ardia feedback --title \"click did nothing\" --attach shot.png \"the button stayed the same after click @e4\"\n\nAttach: .mp4 (one recording, 100 MB), .json.gz (one trace, 50 MB), .ips crash reports, and .png .jpg .jpeg .gif .webp\n.heic .mov .txt .log .md .json .jsonl .csv (10 MB each), 10 files at most.\n"
    },
    "stderr": {
     "text": ""
@@ -6342,7 +6482,7 @@
   "expected": {
    "status": 0,
    "stdout": {
-    "text": "usage: ardia feedback [-h] [--title TITLE] [--kind {bug,slow,idea,other}] [--attach FILE] [--command CMD] [--data-dir DATA_DIR] [text ...]\n\nReport a problem or an idea to Ardia's developer: a confusing error, a missing command, output that cost you extra\nturns, something slow. Give it a short title and say what you ran, what happened and what you expected.\n\nIt goes to the feedback service on ardia.dev (sent even while \"Share anonymous crash reports and usage stats\" is off:\nsending a report is consent for that report) and opens a public GitHub issue with the title and description; files you\nattach stay private. Before it leaves, secrets are removed by exact pattern (key=value and key: value secrets, auth\nheaders, known key formats, JWTs), along with emails, URL logins and queries, card numbers and the name in\n/Users/<name>. At most 20 a day are sent. When it can't be sent, it's kept on this Mac and the reason is printed.\n\npositional arguments:\n  text                  what happened and what you expected; - or nothing reads stdin\n\noptions:\n  -h, --help            show this help message and exit\n  --title TITLE         a short title, 1-67 characters (required)\n  --kind {bug,slow,idea,other}\n                        bug (default), slow, idea or other\n  --attach FILE         attach a file (repeatable)\n  --command CMD         the command that misbehaved\n  --data-dir DATA_DIR   the Ardia data dir whose install id and session apply\n\nExamples:\n  ardia feedback --title \"snapshot -i hides dialog buttons\" \"the Save button inside a dialog wasn't listed with a ref\"\n  ardia feedback --kind slow --title \"open takes 9 s\" --command \"ardia browse open https://example.com\" \"it used to take 1 s\"\n  echo \"fill on a date input typed into the wrong field\" | ardia feedback --title \"fill misses date inputs\"\n  ardia feedback --title \"click did nothing\" --attach shot.png \"the button stayed the same after click @e4\"\n\nAttach: .mp4 (one recording, 100 MB), .json.gz (one trace, 50 MB), .ips crash reports, and .png .jpg .jpeg .gif .webp\n.heic .mov .txt .log .md .json .jsonl .csv (10 MB each), 10 files at most.\n"
+    "text": "usage: ardia feedback [-h] [--title TITLE] [--kind {bug,slow,idea,other}] [--attach FILE] [--command CMD] [--data-dir DATA_DIR] [text ...]\n\nReport a problem or an idea to Ardia's developer: a confusing error, a missing command, output that cost you extra\nturns, something slow. Give it a short title and say what you ran, what happened and what you expected.\n\nIt goes to the feedback service on ardia.dev (sent even while \"Share anonymous crash reports and usage stats\" is off:\nsending a report is consent for that report). The service may publish the title and description as a public GitHub\nissue, whatever the sharing setting; the reply prints the issue's link, or says none was opened. Files you attach stay\nprivate. Before it leaves, secrets are removed by exact pattern (key=value and key: value secrets, auth\nheaders, known key formats, JWTs), along with emails, URL logins and queries, card numbers and the name in\n/Users/<name>. At most 20 a day are sent. When it can't be sent, it's kept on this Mac and the reason is printed.\n\npositional arguments:\n  text                  what happened and what you expected; - or nothing reads stdin\n\noptions:\n  -h, --help            show this help message and exit\n  --title TITLE         a short title, 1-67 characters (required)\n  --kind {bug,slow,idea,other}\n                        bug (default), slow, idea or other\n  --attach FILE         attach a file (repeatable)\n  --command CMD         the command that misbehaved\n  --data-dir DATA_DIR   the Ardia data dir whose install id and session apply\n\nExamples:\n  ardia feedback --title \"snapshot -i hides dialog buttons\" \"the Save button inside a dialog wasn't listed with a ref\"\n  ardia feedback --kind slow --title \"open takes 9 s\" --command \"ardia browse open https://example.com\" \"it used to take 1 s\"\n  echo \"fill on a date input typed into the wrong field\" | ardia feedback --title \"fill misses date inputs\"\n  ardia feedback --title \"click did nothing\" --attach shot.png \"the button stayed the same after click @e4\"\n\nAttach: .mp4 (one recording, 100 MB), .json.gz (one trace, 50 MB), .ips crash reports, and .png .jpg .jpeg .gif .webp\n.heic .mov .txt .log .md .json .jsonl .csv (10 MB each), 10 files at most.\n"
    },
    "stderr": {
     "text": ""
@@ -30234,6 +30374,146 @@
    },
    "helpers": [],
    "timed_out": false
+  },
+  "expected_linux": {
+   "status": 2,
+   "stdout": {
+    "text": ""
+   },
+   "stderr": {
+    "text": "usage: ardia computer setup [-h] [--no-grant]\n                            [--route {desktop,agent-display}]\nardia computer setup: error: unrecognized arguments: --bogus\n"
+   },
+   "requests": [],
+   "daemon_requests": [],
+   "telemetry": [
+    {
+     "event": "cli_command",
+     "distinct_id": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+     "timestamp": "<now float s>",
+     "properties": {
+      "command": "computer",
+      "subcommand": "setup",
+      "exit_code": 2,
+      "error_code": "usage_error",
+      "flags": "",
+      "cli_version": "0.0.0.dev0",
+      "$environment": "dev"
+     },
+     "sent": true
+    }
+   ],
+   "queued": [
+    {
+     "event": "cli_command",
+     "distinct_id": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+     "timestamp": "2026-01-01T00:00:00.000Z",
+     "properties": {
+      "command": "earlier"
+     }
+    },
+    {
+     "event": "cli_command",
+     "distinct_id": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+     "timestamp": "<now float s>",
+     "properties": {
+      "command": "computer",
+      "subcommand": "setup",
+      "exit_code": 2,
+      "error_code": "usage_error",
+      "flags": "",
+      "cli_version": "0.0.0.dev0",
+      "$environment": "dev"
+     }
+    }
+   ],
+   "usage": {
+    "recent": [
+     "computer setup (exit 2)"
+    ],
+    "tasks": {}
+   },
+   "flush": {
+    "failures": 0,
+    "next_at": 9000000000000.0
+   },
+   "files": {
+    "cli-home/Usage": [
+     "written",
+     "dir",
+     448
+    ],
+    "cli-home/Usage/usage.json": [
+     "written",
+     "file",
+     384,
+     {
+      "text": "<compared apart>"
+     }
+    ],
+    "cli-home/Usage/usage.lock": [
+     "written",
+     "file",
+     384,
+     {
+      "text": ""
+     }
+    ],
+    "data/Telemetry/cli-flush-claim.lock": [
+     "written",
+     "file",
+     384,
+     {
+      "text": ""
+     }
+    ],
+    "data/Telemetry/cli-flush.json": [
+     "written",
+     "file",
+     384,
+     {
+      "text": "<compared apart>"
+     }
+    ],
+    "data/Telemetry/cli-queue.jsonl": [
+     "written",
+     "file",
+     384,
+     {
+      "text": "<compared apart>"
+     }
+    ],
+    "data/Telemetry/cli-queue.lock": [
+     "written",
+     "file",
+     384,
+     {
+      "text": ""
+     }
+    ],
+    "data/Telemetry/local": [
+     "written",
+     "dir",
+     448
+    ],
+    "data/Telemetry/local/cli-<parity:today>.jsonl": [
+     "written",
+     "file",
+     384,
+     {
+      "text": "<compared apart>"
+     }
+    ],
+    "data/Telemetry/local/cli-local.lock": [
+     "written",
+     "file",
+     384,
+     {
+      "text": "<compared apart>"
+     }
+    ]
+   },
+   "helpers": [],
+   "timed_out": false
   }
  },
  {
@@ -30251,6 +30531,146 @@
    "status": 0,
    "stdout": {
     "text": "usage: ardia computer setup [-h] [--no-grant]\n\nDownload the pinned cua-driver, put CuaDriver.app in /Applications and ask for\nits permissions.\n\noptions:\n  -h, --help  show this help message and exit\n  --no-grant  stop before asking for the permissions\n"
+   },
+   "stderr": {
+    "text": ""
+   },
+   "requests": [],
+   "daemon_requests": [],
+   "telemetry": [
+    {
+     "event": "cli_command",
+     "distinct_id": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+     "timestamp": "<now float s>",
+     "properties": {
+      "command": "computer",
+      "subcommand": "setup",
+      "exit_code": 0,
+      "error_code": null,
+      "flags": "",
+      "cli_version": "0.0.0.dev0",
+      "$environment": "dev"
+     },
+     "sent": true
+    }
+   ],
+   "queued": [
+    {
+     "event": "cli_command",
+     "distinct_id": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+     "timestamp": "2026-01-01T00:00:00.000Z",
+     "properties": {
+      "command": "earlier"
+     }
+    },
+    {
+     "event": "cli_command",
+     "distinct_id": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+     "timestamp": "<now float s>",
+     "properties": {
+      "command": "computer",
+      "subcommand": "setup",
+      "exit_code": 0,
+      "error_code": null,
+      "flags": "",
+      "cli_version": "0.0.0.dev0",
+      "$environment": "dev"
+     }
+    }
+   ],
+   "usage": {
+    "recent": [
+     "computer setup"
+    ],
+    "tasks": {}
+   },
+   "flush": {
+    "failures": 0,
+    "next_at": 9000000000000.0
+   },
+   "files": {
+    "cli-home/Usage": [
+     "written",
+     "dir",
+     448
+    ],
+    "cli-home/Usage/usage.json": [
+     "written",
+     "file",
+     384,
+     {
+      "text": "<compared apart>"
+     }
+    ],
+    "cli-home/Usage/usage.lock": [
+     "written",
+     "file",
+     384,
+     {
+      "text": ""
+     }
+    ],
+    "data/Telemetry/cli-flush-claim.lock": [
+     "written",
+     "file",
+     384,
+     {
+      "text": ""
+     }
+    ],
+    "data/Telemetry/cli-flush.json": [
+     "written",
+     "file",
+     384,
+     {
+      "text": "<compared apart>"
+     }
+    ],
+    "data/Telemetry/cli-queue.jsonl": [
+     "written",
+     "file",
+     384,
+     {
+      "text": "<compared apart>"
+     }
+    ],
+    "data/Telemetry/cli-queue.lock": [
+     "written",
+     "file",
+     384,
+     {
+      "text": ""
+     }
+    ],
+    "data/Telemetry/local": [
+     "written",
+     "dir",
+     448
+    ],
+    "data/Telemetry/local/cli-<parity:today>.jsonl": [
+     "written",
+     "file",
+     384,
+     {
+      "text": "<compared apart>"
+     }
+    ],
+    "data/Telemetry/local/cli-local.lock": [
+     "written",
+     "file",
+     384,
+     {
+      "text": "<compared apart>"
+     }
+    ]
+   },
+   "helpers": [],
+   "timed_out": false
+  },
+  "expected_linux": {
+   "status": 0,
+   "stdout": {
+    "text": "usage: ardia computer setup [-h] [--no-grant]\n                            [--route {desktop,agent-display}]\n\nDownload the pinned cua-driver, link a cua-driver command to this one and pick\nhow it reaches a desktop: your own session (desktop) or a headless sway\nsession ardia runs for it (agent-display).\n\noptions:\n  -h, --help            show this help message and exit\n  --no-grant            macOS only: stop before asking for the permissions\n                        (Linux has none to ask for)\n  --route {desktop,agent-display}\n                        desktop drives your own session, agent-display a\n                        headless sway session (default: what ardia detects)\n"
    },
    "stderr": {
     "text": ""

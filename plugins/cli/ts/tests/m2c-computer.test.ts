@@ -73,7 +73,7 @@ exit 2
 }
 
 function hashOf(app: string): string {
-  return execFileSync("/bin/sh", ["-c", `cat "${app}/Contents/Info.plist" | shasum | cut -c1-40`]).toString().trim();
+  return execFileSync("/bin/sh", ["-c", `cat "${app}/Contents/Info.plist" | shasum | cut -c1-40`], { timeout: 20_000 }).toString().trim();
 }
 
 async function run(box: Sandbox, argv: string[]): Promise<number> {
@@ -215,7 +215,7 @@ test("only the driver's files come out of its archive, and links or escapes are 
   fs.writeFileSync(path.join(tree, top, "README.md"), "skip");
   fs.chmodSync(path.join(tree, top, "LICENSE"), 0o4777);
   const archive = path.join(box.root, "a.tar.gz");
-  execFileSync("/usr/bin/tar", ["-czf", archive, "-C", tree, top], { env: { COPYFILE_DISABLE: "1" } });
+  execFileSync("/usr/bin/tar", ["-czf", archive, "-C", tree, top], { env: { COPYFILE_DISABLE: "1" }, timeout: 60_000 });
   const dest = path.join(box.root, "out");
   fs.mkdirSync(dest);
   const taken = extract(archive, top, dest, keepsDriverFile).sort();
@@ -223,9 +223,9 @@ test("only the driver's files come out of its archive, and links or escapes are 
   assert.ok(!fs.existsSync(path.join(dest, "README.md")));
   assert.equal(fs.statSync(path.join(dest, "LICENSE")).mode & 0o7777, 0o755);
   fs.symlinkSync("/etc/passwd", path.join(tree, top, "CuaDriver.app", "evil"));
-  execFileSync("/usr/bin/tar", ["-czf", archive, "-C", tree, top], { env: { COPYFILE_DISABLE: "1" } });
+  execFileSync("/usr/bin/tar", ["-czf", archive, "-C", tree, top], { env: { COPYFILE_DISABLE: "1" }, timeout: 60_000 });
   assert.throws(() => extract(archive, top, path.join(box.root, "out2"), keepsDriverFile), (error: unknown) => error instanceof Refused && error.message.includes("has a link or special file"));
-  execFileSync("/usr/bin/tar", ["-czf", archive, "-C", tree, "."], { env: { COPYFILE_DISABLE: "1" } });
+  execFileSync("/usr/bin/tar", ["-czf", archive, "-C", tree, "."], { env: { COPYFILE_DISABLE: "1" }, timeout: 60_000 });
   assert.throws(() => extract(archive, top, path.join(box.root, "out3"), keepsDriverFile), (error: unknown) => error instanceof Refused && error.message.includes("has an entry outside"));
 });
 
@@ -234,7 +234,7 @@ macOnly("Info.plist reads in XML and binary form", () => {
   const file = path.join(box.root, "Info.plist");
   fs.writeFileSync(file, infoPlist("com.trycua.driver", "0.38.0"));
   const xml = loadPlist(fs.readFileSync(file));
-  execFileSync("/usr/bin/plutil", ["-convert", "binary1", file]);
+  execFileSync("/usr/bin/plutil", ["-convert", "binary1", file], { timeout: 20_000 });
   const binary = loadPlist(fs.readFileSync(file));
   for (const parsed of [xml, binary]) {
     assert.ok(parsed instanceof Map);
@@ -243,10 +243,17 @@ macOnly("Info.plist reads in XML and binary form", () => {
   }
 });
 
-test.skipIf(Boolean(process.platform === "darwin"))("off macOS computer refresh does nothing and setup says it needs macOS", async () => {
+test("on an unsupported platform computer refresh does nothing and setup names the supported ones", async () => {
   const box = sandbox();
-  assert.equal(await run(box, ["refresh"]), 0);
-  assert.ok(!fs.existsSync(cuaHome()));
-  assert.equal(await run(box, ["setup"]), 1);
-  assert.deepEqual(box.err, ["ardia computer: computer use through cua-driver needs macOS here\n"]);
+  const platform = tools.platform;
+  tools.platform = "linux-arm64";
+  try {
+    assert.equal(await run(box, ["refresh"]), 0);
+    assert.ok(!fs.existsSync(cuaHome()));
+    assert.equal(await run(box, ["setup"]), 1);
+    assert.deepEqual(box.err, ["ardia computer: computer use through cua-driver needs macOS or Linux on x86_64 here\n"]);
+    assert.equal(box.io.errorCode, "unsupported_platform");
+  } finally {
+    tools.platform = platform;
+  }
 });

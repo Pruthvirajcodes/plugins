@@ -436,10 +436,11 @@ describe("drift and fixtures", () => {
     const written = writeFixture(dir, files);
     expect(written).toHaveLength(4);
     expect(fs.statSync(path.join(dir, "page.html")).mode & 0o777).toBe(0o600);
-    const ran = spawnSync(process.execPath, ["test", path.join(dir, "extract.test.mjs")], { encoding: "utf8", cwd: dir });
+    const ran = spawnSync(process.execPath, ["test", path.join(dir, "extract.test.mjs")], { encoding: "utf8", cwd: dir, timeout: 120_000 });
     expect(ran.status).toBe(0);
     fs.writeFileSync(path.join(dir, "page.html"), html.replace('"title": "Boot"', '"name": "Boot"').replace('"title": "Shoe"', '"name": "Shoe"'));
-    const drifted = spawnSync(process.execPath, ["test", path.join(dir, "extract.test.mjs")], { encoding: "utf8", cwd: dir });
+    const drifted = spawnSync(process.execPath, ["test", path.join(dir, "extract.test.mjs")], { encoding: "utf8", cwd: dir, timeout: 120_000 });
+    expect(drifted.error).toBeUndefined();
     expect(drifted.status).not.toBe(0);
   });
 

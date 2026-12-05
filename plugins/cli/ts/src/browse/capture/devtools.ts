@@ -229,8 +229,10 @@ export async function cmdStyles(ctx: Ctx, argv: string[]): Promise<Result> {
   const sheets = await styleSheets(ctx, page, session);
   await devtoolsCall(page, "styles", "DOM.getDocument", { depth: 0 }, session);
   const node = await devtoolsCall(page, "styles", "DOM.requestNode", { objectId: element.objectId }, session);
-  const matched = await devtoolsCall(page, "styles", "CSS.getMatchedStylesForNode", { nodeId: node["nodeId"] }, session);
-  const computed = await computedStyles(page, session, node["nodeId"]);
+  const [matched, computed] = await Promise.all([
+    devtoolsCall(page, "styles", "CSS.getMatchedStylesForNode", { nodeId: node["nodeId"] }, session),
+    computedStyles(page, session, node["nodeId"]),
+  ]);
   const { winners, losers } = cascade(matched, sheets);
   const names = [...winners.keys()].filter((name) => (wanted === null ? options["all"] || !(winners.get(name) as Declaration).agent : wanted.has(name))).sort();
   const lines: string[] = [];

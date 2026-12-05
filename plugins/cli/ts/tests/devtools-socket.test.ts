@@ -266,14 +266,14 @@ test("skills status is read-only: it never recovers an aside copy, skips a FIFO 
     writeFileSync(path.join(aside, "SKILL.md"), "old");
     const record = path.join(home, "cli", "skills.json");
     rmSync(record, { force: true });
-    assert.equal(spawnSync("mkfifo", [record]).status, 0);
+    assert.equal(spawnSync("mkfifo", [record], { timeout: 20_000 }).status, 0);
     const status = skills.skillStatus();
     assert.equal(existsSync(aside), true);
     assert.ok(status.out.some((line) => line.startsWith("current ")));
     const folder = path.join(parent, "ardia");
     const references = path.join(folder, "references");
     const moved = path.join(home, "elsewhere");
-    spawnSync("mv", [references, moved]);
+    spawnSync("mv", [references, moved], { timeout: 20_000 });
     symlinkSync(moved, references);
     assert.equal(skills.copyState(folder).state, "edited");
   } finally {

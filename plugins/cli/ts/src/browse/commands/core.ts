@@ -9,8 +9,9 @@ import { envelopeGone } from "../cdp/raw.ts";
 import { Result } from "../daemon/render.ts";
 import { flag } from "../metrics.ts";
 import { detachedError, type Page, quiet } from "../state/page.ts";
+import { appTabError, appTabTarget, closeAppTab, openProfileTab } from "../state/apptabs.ts";
 import { type State, targetScope } from "../state/state.ts";
-import { monotonic, waitUntil } from "../state/wait.ts";
+import { monotonic, waitPageEvents } from "../state/wait.ts";
 import { afterSameDocument, beforeNavigating } from "../read/settle.ts";
 import { arrival, attach, settled } from "../changes/observe.ts";
 import { type Ctx } from "./ctx.ts";
@@ -37,6 +38,8 @@ export async function pageTitle(page: Page): Promise<string> {
   }
 }
 
+const LOAD_EVENTS = new Set(["Page.lifecycleEvent", "Page.loadEventFired", "Page.domContentEventFired", "Page.frameNavigated"]);
+
 export async function waitForLoad(page: Page, loader: string | null, timeout: number, until = "load"): Promise<void> {
   const event = ({ load: "load", domcontentloaded: "DOMContentLoaded", networkidle: "networkIdle" } as Record<string, string>)[until] ?? until;
   const ready = async () => {
@@ -57,7 +60,23 @@ export async function waitForLoad(page: Page, loader: string | null, timeout: nu
     }
     return false;
   };
-  await waitUntil(ready, timeout, 0.05, `the page to reach ${until}`);
+  await waitPageEvents(page, LOAD_EVENTS, ready, timeout, 0.05, `the page to reach ${until}`, (method, params) => {
+    if (method === "Page.lifecycleEvent") {
+      const frameId = typeof params["frameId"] === "string" ? params["frameId"] : null;
+      const name = typeof params["name"] === "string" ? params["name"] : null;
+      const eventLoader = typeof params["loaderId"] === "string" ? params["loaderId"] : null;
+      if (frameId !== null && page.mainFrame !== null && frameId !== page.mainFrame) return false;
+      if (loader !== null && eventLoader !== null && eventLoader !== loader) return false;
+      return name === event;
+    }
+    if (method === "Page.loadEventFired") return event === "load";
+    if (method === "Page.domContentEventFired") return event === "DOMContentLoaded";
+    if (method === "Page.frameNavigated") {
+      const frame = params["frame"];
+      return frame !== null && typeof frame === "object" && !(frame as Record<string, unknown>)["parentId"];
+    }
+    return false;
+  });
 }
 
 async function showsContent(page: Page, loader: string): Promise<boolean> {
@@ -238,6 +257,19 @@ export function wantsShow(ctx: Ctx, options: Record<string, unknown>): boolean {
   return Boolean(options["show"] || ctx.options["show"] || ["1", "true", "yes", "on"].includes(String(ctx.env["AGENT_BROWSER_SHOW_TAB"] || "").toLowerCase()));
 }
 
+async function createProfileTarget(state: State, profile: string): Promise<{ targetId: string; appTabId: string }> {
+  const appTabId = await openProfileTab(state, profile);
+  try {
+    await state.refreshTargets();
+    const found = await appTabTarget(state, appTabId, { waitSeconds: 4.0 });
+    if (!found.target) throw appTabError(found, appTabId);
+    return { targetId: found.target, appTabId };
+  } catch (error) {
+    await closeAppTab(state, appTabId);
+    throw error;
+  }
+}
+
 export async function newTab(
   ctx: Ctx,
   url: string | null,
@@ -247,35 +279,43 @@ export async function newTab(
   abandoned: ((targetId: string) => void) | null = null,
   created: ((targetId: string) => void) | null = null,
   activate = true,
+  profile: string | null = null,
 ): Promise<Page> {
   const state = ctx.state;
   await state.connect();
-  const params: Record<string, unknown> = { url: "about:blank", background: true };
-  if (window) params["newWindow"] = true;
-  let result: Record<string, unknown>;
-  try {
-    if (abandoned === null) result = await (state.browser as Browser).send("Target.createTarget", params);
-    else {
-      const creating = (state.browser as Browser).send("Target.createTarget", params, { signal: null });
-      try {
-        result = await untilCancelled(creating);
-      } catch (error) {
-        if (error instanceof Cancelled) {
-          creating.then(
-            (late) => {
-              if (typeof late["targetId"] === "string") abandoned(late["targetId"]);
-            },
-            () => {},
-          );
+  let targetId: string;
+  if (profile !== null) {
+    const opened = await createProfileTarget(state, profile);
+    targetId = opened.targetId;
+    state.appTabs.set(targetId, opened.appTabId);
+  } else {
+    const params: Record<string, unknown> = { url: "about:blank", background: true };
+    if (window) params["newWindow"] = true;
+    let result: Record<string, unknown>;
+    try {
+      if (abandoned === null) result = await (state.browser as Browser).send("Target.createTarget", params);
+      else {
+        const creating = (state.browser as Browser).send("Target.createTarget", params, { signal: null });
+        try {
+          result = await untilCancelled(creating);
+        } catch (error) {
+          if (error instanceof Cancelled) {
+            creating.then(
+              (late) => {
+                if (typeof late["targetId"] === "string") abandoned(late["targetId"]);
+              },
+              () => {},
+            );
+          }
+          throw error;
         }
-        throw error;
       }
+    } catch (error) {
+      if (error instanceof Gated) throw new BrowseError(`Ardia's policy refused to open a tab for the ardia command (${error.refusal})`, null, "policy_refused");
+      throw error;
     }
-  } catch (error) {
-    if (error instanceof Gated) throw new BrowseError(`Ardia's policy refused to open a tab for the ardia command (${error.refusal})`, null, "policy_refused");
-    throw error;
+    targetId = String(result["targetId"]);
   }
-  const targetId = String(result["targetId"]);
   created?.(targetId);
   state.noteTabCreated(targetId);
   state.opened.add(targetId);
@@ -438,9 +478,14 @@ export const OPEN_HERE_SETUP = "open --here doesn't add init scripts or devtools
 export const OPEN_HERE_SCOPED = "open --here only runs outside a tab handle, on the tab you picked with `tab active`: drop --here to load the URL in the handle's own tab";
 export const OPEN_HERE_OFFSCREEN = "open --here --show would take the tab you picked out of its off-screen viewport; drop --show";
 
+export const PROFILE_NEEDS_NAME = "--profile needs the name of an Ardia profile";
+
 export async function cmdOpen(ctx: Ctx, argv: string[]): Promise<Result> {
   const [options, args] = parse(argv, OPEN_FLAGS);
   const scoped = targetScope.getStore() ?? null;
+  if (options["profile"] === "") throw new Usage(PROFILE_NEEDS_NAME);
+  if (options["profile"] && options["here"]) throw new Usage("open --here navigates the tab you picked with `tab active`, so it can't take --profile");
+  if (scoped !== null && options["profile"]) throw new Usage("open --profile opens a new tab in that profile and can't run on an existing tab handle");
   if (scoped !== null && options["here"]) throw new Usage(OPEN_HERE_SCOPED);
   if (scoped !== null && !options["here"]) {
     const state = ctx.state;
@@ -475,14 +520,30 @@ async function openTab(ctx: Ctx, options: Parsed, args: string[], here: string |
     if (!state.targetInfos.has(here)) throw new Usage(OPEN_HERE_WITHOUT_TAB);
     flag("open_here", true);
   }
+  const profile = (options["profile"] as string | undefined) ?? null;
   const active = scoped ?? state.current;
-  const borrowed = here === null && active && active === state.attached ? state.attached : null;
-  const freshTab = here === null && scoped === null && !(state.current && state.targetInfos.has(state.current) && !borrowed);
+  if (here === null && scoped === null && active && !state.opened.has(active)) await state.readoptOpenedTabs();
+  const borrowed =
+    here === null && active && (active === state.attached || (scoped === null && state.targetInfos.has(active) && !state.opened.has(active)))
+      ? active
+      : null;
+  const freshTab = profile !== null || (here === null && scoped === null && !(state.current && state.targetInfos.has(state.current) && !borrowed));
   let cameFrom = "about:blank";
   let replacedFrom: [Set<string>, string] | null = null;
   let page: Page;
-  if (freshTab) page = await newTab(ctx, reporting ? null : url, (options["label"] as string | undefined) ?? null, false, show && !reporting, (late) => temptabs.mustClose(state, late, true));
-  else {
+  if (freshTab) {
+    page = await newTab(
+      ctx,
+      reporting ? null : url,
+      (options["label"] as string | undefined) ?? null,
+      false,
+      show && !reporting,
+      (late) => temptabs.mustClose(state, late, true),
+      null,
+      true,
+      profile,
+    );
+  } else {
     const targetId = here ?? scoped;
     page = targetId !== null ? await state.page(targetId) : await state.page();
     if (scoped !== null && options["label"]) {
@@ -512,7 +573,7 @@ async function openTab(ctx: Ctx, options: Parsed, args: string[], here: string |
   await page.refreshFrames();
   const title = await pageTitle(page);
   if (replacedFrom !== null) state.noteOpenReplaced(page, replacedFrom[0], replacedFrom[1], title || page.url);
-  const data: Record<string, unknown> = { url: page.url, title };
+  const data: Record<string, unknown> = { url: page.url, title, ...(profile ? { profile } : {}) };
   let text = `✓ ${title}\n  ${page.url}${offscreenNote(state)}`;
   const stillLoading = state.loadNote;
   state.loadNote = null;
@@ -527,9 +588,11 @@ async function openTab(ctx: Ctx, options: Parsed, args: string[], here: string |
       const left = state.tabId(borrowed);
       data["left"] = left;
       flag("open_moved_tab", true);
-      text =
-        `→ Opened in a new background tab [${tab}]; the tab you picked with \`tab active\` [${left}] is unchanged ` +
-        `(\`open --here <url>\` navigates it, \`tab ${left}\` goes back)\n${text}`;
+      const unchanged =
+        borrowed === state.attached
+          ? `the tab you picked with \`tab active\` [${left}] is unchanged (\`open --here <url>\` navigates it, \`tab ${left}\` goes back)`
+          : `your tab [${left}] is unchanged (\`tab ${left}\` goes back)`;
+      text = `→ Opened in a new background tab [${tab}]; ${unchanged}\n${text}`;
     }
     if (!background) {
       text += `\n→ Opened in its own background tab [${tab}]; this Ardia doesn't deliver input there. use: ardia browse tab ${tab} --show (or open <url> --show)`;

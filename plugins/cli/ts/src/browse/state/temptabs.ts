@@ -4,10 +4,11 @@ import { log } from "../daemon/log.ts";
 import { BrowseError, Gated, OutcomeUnknown } from "../daemon-errors.ts";
 import { tokenHex } from "../tokens.ts";
 import { type Instance, nonceOf, type Registry } from "./registry.ts";
+import type { Listener } from "./state.ts";
 
 export const CLOSE_TIMEOUT = 3.0;
 export const GONE_WAIT = 2.0;
-export const GONE_POLL = 0.05;
+export const GONE_POLL = 0.025;
 export const RETRY_FIRST = 1.0;
 export const RETRY_MAX = 30.0;
 export const DRAIN_BUDGET = 3.0;
@@ -20,10 +21,69 @@ export type TempTabState = {
   mustClose: Set<string>;
   readonly reservedCloses?: Set<string>;
   mustCloseTask: { done: boolean; stop: AbortController; finished: Promise<void> } | null;
+  readonly listeners?: Listener[];
   forgetTarget(targetId: string): void;
   appTabOf?(targetId: string): string | undefined;
   dropRecorded?(app: string | undefined): void;
 };
+
+type DestroyWatch = {
+  has(targetId: string): boolean;
+  wait(seconds: number): Promise<boolean>;
+  stop(): void;
+};
+
+function watchDestroyed(state: TempTabState, targetIds: readonly string[]): DestroyWatch {
+  const watched = new Set(targetIds);
+  const destroyed = new Set<string>();
+  const waiters = new Set<(event: boolean) => void>();
+  const wake = (event: boolean) => {
+    for (const resolve of [...waiters]) {
+      waiters.delete(resolve);
+      resolve(event);
+    }
+  };
+  const listener: Listener = (_page, method, params) => {
+    if (method !== "Target.targetDestroyed") return;
+    const id = String(params["targetId"] ?? "");
+    if (!watched.has(id)) return;
+    destroyed.add(id);
+    wake(true);
+  };
+  state.listeners?.push(listener);
+  return {
+    has: (targetId: string) => destroyed.has(targetId),
+    wait: (seconds: number) =>
+      new Promise<boolean>((resolve) => {
+        const signal = currentSignal();
+        if (signal?.aborted) {
+          resolve(false);
+          return;
+        }
+        let settled = false;
+        const finish = (event: boolean) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          waiters.delete(finish);
+          signal?.removeEventListener("abort", onAbort);
+          resolve(event);
+        };
+        const onAbort = () => finish(false);
+        const timer = setTimeout(() => finish(false), seconds * 1000);
+        waiters.add(finish);
+        signal?.addEventListener("abort", onAbort, { once: true });
+      }),
+    stop: () => {
+      wake(false);
+      const list = state.listeners;
+      if (list !== undefined) {
+        const at = list.indexOf(listener);
+        if (at >= 0) list.splice(at, 1);
+      }
+    },
+  };
+}
 
 export const SHIELD_DEADLINE = 10.0;
 export const MARKER = "about:blank#ardia-temp-";
@@ -121,16 +181,18 @@ export async function closeReserved(state: TempTabState, targetId: string): Prom
   if (!state.registry.reserveClose(state.instance, targetId)) return { closed: false, refused: true, error: null };
   let closed = false;
   let error: unknown = null;
+  const watch = watchDestroyed(state, [targetId]);
   try {
     if (state.connected) {
       await (state.browser as Browser).send("Target.closeTarget", { targetId }, { timeout: CLOSE_TIMEOUT });
-      closed = await gone(state, targetId);
+      closed = await gone(state, targetId, watch);
     }
   } catch (thrown) {
     if (thrown instanceof Cancelled) throw thrown;
-    closed = state.connected && (await gone(state, targetId));
+    closed = state.connected && (await gone(state, targetId, watch));
     if (!closed) error = thrown;
   } finally {
+    watch.stop();
     if (closed) state.registry.finishClose(state.instance, targetId);
     else state.registry.releaseClose(state.instance, targetId);
   }
@@ -162,13 +224,16 @@ export function mustClose(state: TempTabState, targetId: string, reserved = fals
 
 export async function closeUntracked(state: TempTabState, targetId: string): Promise<boolean> {
   if (!state.connected) return false;
+  const watch = watchDestroyed(state, [targetId]);
   try {
     await (state.browser as Browser).send("Target.closeTarget", { targetId }, { timeout: CLOSE_TIMEOUT });
+    return await gone(state, targetId, watch);
   } catch (error) {
     if (error instanceof Cancelled) throw error;
-    return state.connected && (await gone(state, targetId));
+    return state.connected && (await gone(state, targetId, watch));
+  } finally {
+    watch.stop();
   }
-  return gone(state, targetId);
 }
 
 async function retryCloses(state: TempTabState): Promise<void> {
@@ -241,13 +306,20 @@ export async function presentTargets(state: TempTabState): Promise<Set<string> |
   return out;
 }
 
-export async function gone(state: TempTabState, targetId: string): Promise<boolean> {
+export async function gone(state: TempTabState, targetId: string, watch?: DestroyWatch): Promise<boolean> {
   const deadline = performance.now() / 1000 + GONE_WAIT;
   for (;;) {
     const present = await presentTargets(state);
     if (present !== null && !present.has(targetId)) return true;
+    if (watch?.has(targetId)) return true;
     if (present === null || performance.now() / 1000 >= deadline) return false;
-    await sleep(GONE_POLL);
+    if (watch !== undefined) {
+      await watch.wait(GONE_POLL);
+      if (currentSignal()?.aborted) throw new Cancelled();
+      if (watch.has(targetId)) return true;
+    } else {
+      await sleep(GONE_POLL);
+    }
   }
 }
 
@@ -256,15 +328,18 @@ export async function closeOne(state: TempTabState, targetId: string): Promise<v
   const app = state.appTabOf?.(targetId);
   if (registry.reserveClose(state.instance, targetId)) {
     let closed = false;
+    const watch = watchDestroyed(state, [targetId]);
     try {
       if (state.connected) {
         await (state.browser as Browser).send("Target.closeTarget", { targetId }, { timeout: CLOSE_TIMEOUT });
-        closed = await gone(state, targetId);
+        closed = await gone(state, targetId, watch);
       }
     } catch (error) {
       if (error instanceof Cancelled) throw error;
-      closed = state.connected && (await gone(state, targetId));
+      closed = watch.has(targetId) || (state.connected && (await gone(state, targetId, watch)));
     } finally {
+      if (watch.has(targetId)) closed = true;
+      watch.stop();
       if (closed) registry.finishClose(state.instance, targetId);
       else registry.releaseClose(state.instance, targetId);
     }
@@ -273,7 +348,88 @@ export async function closeOne(state: TempTabState, targetId: string): Promise<v
   state.forgetTarget(targetId);
 }
 
+async function goneBatch(state: TempTabState, targetIds: readonly string[], watch?: DestroyWatch): Promise<Set<string>> {
+  const closed = new Set<string>();
+  const remaining = new Set(targetIds);
+  const sweepWatched = () => {
+    if (watch === undefined) return;
+    for (const id of [...remaining]) {
+      if (watch.has(id)) {
+        closed.add(id);
+        remaining.delete(id);
+      }
+    }
+  };
+  const deadline = performance.now() / 1000 + GONE_WAIT;
+  while (remaining.size > 0) {
+    const present = await presentTargets(state);
+    if (present !== null) {
+      for (const id of [...remaining]) {
+        if (!present.has(id)) {
+          closed.add(id);
+          remaining.delete(id);
+        }
+      }
+    }
+    sweepWatched();
+    if (present === null || remaining.size === 0 || performance.now() / 1000 >= deadline) return closed;
+    if (watch !== undefined) {
+      const pollEnd = Math.min(deadline, performance.now() / 1000 + GONE_POLL);
+      while (remaining.size > 0) {
+        const left = pollEnd - performance.now() / 1000;
+        if (left <= 0) break;
+        const fromEvent = await watch.wait(left);
+        if (currentSignal()?.aborted) throw new Cancelled();
+        sweepWatched();
+        if (!fromEvent) break;
+      }
+    } else {
+      await sleep(GONE_POLL);
+    }
+  }
+  return closed;
+}
+
 export async function closeAll(state: TempTabState, owned: string[], cancellable = false): Promise<void> {
+  if (!cancellable && owned.length > 1) {
+    const registry = state.registry;
+    const batch = [...owned];
+    const reserved: { targetId: string; app: string | undefined }[] = [];
+    for (const targetId of batch) {
+      const app = state.appTabOf?.(targetId);
+      if (registry.reserveClose(state.instance, targetId)) reserved.push({ targetId, app });
+    }
+    const closed = new Set<string>();
+    const watch = watchDestroyed(state, reserved.map((r) => r.targetId));
+    try {
+      if (state.connected && reserved.length > 0) {
+        const sends = await Promise.allSettled(
+          reserved.map(({ targetId }) => (state.browser as Browser).send("Target.closeTarget", { targetId }, { timeout: CLOSE_TIMEOUT })),
+        );
+        for (const outcome of sends) if (outcome.status === "rejected" && outcome.reason instanceof Cancelled) throw outcome.reason;
+        if (state.connected) {
+          for (const id of await goneBatch(state, reserved.map((r) => r.targetId), watch)) closed.add(id);
+        }
+      }
+    } finally {
+      for (const { targetId } of reserved) if (watch.has(targetId)) closed.add(targetId);
+      watch.stop();
+      for (const { targetId, app } of reserved) {
+        if (closed.has(targetId)) {
+          registry.finishClose(state.instance, targetId);
+          state.dropRecorded?.(app);
+        } else {
+          registry.releaseClose(state.instance, targetId);
+        }
+      }
+    }
+    for (const targetId of batch) {
+      state.forgetTarget(targetId);
+      const at = owned.indexOf(targetId);
+      if (at >= 0) owned.splice(at, 1);
+    }
+    return;
+  }
   for (const targetId of [...owned]) {
     if (cancellable && currentSignal()?.aborted) return;
     await closeOne(state, targetId);

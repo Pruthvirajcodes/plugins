@@ -52,7 +52,7 @@ export function clipHeaders(headers: unknown): Json {
   const out: Json = {};
   let used = 0;
   for (const [name, value] of Object.entries(record(headers))) {
-    if (CREDENTIAL_HEADERS.has(name.toLowerCase())) continue;
+    if (CREDENTIAL_HEADERS.has(name.trim().toLowerCase())) continue;
     const kept = clip(String(value), HEADER_VALUE_LIMIT) as string;
     used += pyLength(name) + pyLength(kept);
     if (used > HEADERS_LIMIT) {

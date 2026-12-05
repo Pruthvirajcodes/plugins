@@ -141,7 +141,7 @@ function listenOnceOpened(b: Box): void {
 }
 
 function fifoReader(fifo: string): ReturnType<typeof spawn> {
-  execFileSync("/usr/bin/mkfifo", [fifo]);
+  execFileSync("/usr/bin/mkfifo", [fifo], { timeout: 20_000 });
   return spawn("/bin/sh", ["-c", `exec sleep 30 < ${quoted(fifo)}`], { stdio: "ignore" });
 }
 

@@ -24,8 +24,27 @@ export const COMPUTER_ERROR_CODES: readonly string[] = [
   "driver_signal",
   "interrupted",
   "driver_exit_other",
+  "agent_display_unavailable",
+  "agent_display_off",
+  "agent_display_failed",
+  "agent_display_timeout",
+  "systemd_user_unavailable",
+  "desktop_not_found",
+  "gnome_helper_failed",
+  "daemon_mismatch",
+  "daemon_unreachable",
+  "agent_display_busy",
+  "lock_dir_unsafe",
+  "program_exec_failed",
+  "program_exited",
+  "runtime_dir_unsafe",
+  "lifecycle_busy",
+  "driver_not_executable",
+  "program_not_found",
   ...EXACT_EXITS.map((code) => `driver_exit_${code}`),
 ];
+
+export const COMPUTER_ROUTES: readonly string[] = ["x11", "wlroots", "gnome_helper", "wayland", "agent_display"];
 
 export type Grants = { accessibility: boolean; screenRecording: boolean };
 

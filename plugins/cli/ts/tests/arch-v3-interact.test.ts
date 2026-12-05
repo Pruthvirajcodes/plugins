@@ -414,10 +414,12 @@ describe.skipIf(HEADLESS === undefined)("page scripts in a real Chromium", () =>
   });
 });
 
-describe("the CLI hands fill-otp --profile to the daemon", () => {
-  test("--profile is a fill-otp flag, still refused as a launch option elsewhere", async () => {
+describe("the CLI hands --profile on fill-otp, open, and tab to the daemon", () => {
+  test("--profile is accepted on fill-otp, open, and tab, and still refused as a launch option elsewhere", async () => {
     const { splitGlobals } = await import("../src/browse/args.ts");
     expect(splitGlobals(["fill-otp", "--profile", "acme"]).rest).toEqual(["fill-otp", "--profile", "acme"]);
-    expect(() => splitGlobals(["open", "--profile", "x"])).toThrow("launch options have no effect");
+    expect(splitGlobals(["open", "https://example.com", "--profile", "work"]).rest).toEqual(["open", "https://example.com", "--profile", "work"]);
+    expect(splitGlobals(["tab", "new", "--profile", "work"]).rest).toEqual(["tab", "new", "--profile", "work"]);
+    expect(() => splitGlobals(["click", "--profile", "x"])).toThrow("launch options have no effect");
   });
 });

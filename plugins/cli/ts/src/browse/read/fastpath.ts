@@ -236,9 +236,18 @@ export async function fastRead(
     if (md && isMarkdown(md[1], md[2])) return done({ content: md[2], method: "markdown", source: md[3], finalUrl: final, title: "", tried, contentType: "text/markdown" }, options);
   }
   tried.push("llms_txt");
+  const candidates = llmsCandidates(final);
+  const settleProbe = (promise: Promise<Fetched | null>): Promise<{ value: Fetched | null; error?: unknown }> =>
+    promise.then(
+      (value) => ({ value }),
+      (error: unknown) => ({ value: null, error }),
+    );
+  const llmsProbes = candidates.map((candidate) => settleProbe(quiet(fetcher, candidate, timeout, "text/plain, text/markdown", guard)));
   let llms: [string, string] | null = null;
-  for (const candidate of llmsCandidates(final)) {
-    const got = await quiet(fetcher, candidate, timeout, "text/plain, text/markdown", guard);
+  for (const probePromise of llmsProbes) {
+    const res = await probePromise;
+    if (res.error !== undefined) throw res.error;
+    const got = res.value;
     if (got && got[2] && !got[2].slice(0, 500).toLowerCase().includes("<html")) {
       llms = [got[3], got[2]];
       break;
@@ -282,7 +291,7 @@ export async function fastRead(
   if (page[1] !== "text/html" && page[1] !== "application/xhtml+xml") {
     return done({ content: page[2], method: "raw", source: page[3], finalUrl: page[3], title: "", tried, contentType: page[1] }, options);
   }
-  const extracted = extractHtml(page[2], true);
+  const extracted = extractHtml(page[2], true, false, page[3]);
   const picked = pickReadable(extracted.content, rawText(page[2]));
   if (picked.method === "raw") tried.push("raw");
   return done({ content: picked.content, method: picked.method, source: page[3], finalUrl: page[3], title: extracted.title, tried, contentType: page[1] }, options);

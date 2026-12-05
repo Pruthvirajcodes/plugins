@@ -193,6 +193,7 @@ export const OPEN_FLAGS: Flags = {
   "--capture-console": "bool",
   "--headers": "value",
   "--label": "value",
+  "--profile": "value",
   "--show": "bool",
   "--read": "bool",
   "--here": "bool",

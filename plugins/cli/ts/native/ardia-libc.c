@@ -74,6 +74,7 @@ napi_status napi_create_array(napi_env env, napi_value *result);
 napi_status napi_create_bigint_uint64(napi_env env, uint64_t value, napi_value *result);
 napi_status napi_is_buffer(napi_env env, napi_value value, bool *result);
 napi_status napi_get_buffer_info(napi_env env, napi_value value, void **data, size_t *length);
+napi_status napi_create_buffer(napi_env env, size_t length, void **data, napi_value *result);
 napi_status napi_create_buffer_copy(napi_env env, size_t length, const void *data, void **result_data, napi_value *result);
 napi_status napi_set_element(napi_env env, napi_value object, uint32_t index, napi_value value);
 napi_status napi_create_function(napi_env env, const char *utf8name, size_t length, napi_callback cb, void *data, napi_value *result);
@@ -1019,6 +1020,88 @@ static napi_value process_info(napi_env env, napi_callback_info info) {
 #endif
 }
 
+static napi_value process_basic_info(napi_env env, napi_callback_info info) {
+  Call call;
+  int32_t pid;
+  napi_value result = NULL;
+  if (!take_args(env, info, 1, &call)) return status(env, -EINVAL);
+  if (!int_arg(&call, 0, &pid)) return NULL;
+#if defined(__APPLE__)
+  struct kinfo_proc kp;
+  size_t kp_size = sizeof(kp);
+  int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+  if (pid <= 0 || sysctl(mib, 4, &kp, &kp_size, NULL, 0) != 0 || kp_size != sizeof(kp)) {
+    napi_get_null(env, &result);
+    return result;
+  }
+  time_t sec = kp.kp_proc.p_starttime.tv_sec;
+  struct tm tm_val;
+  char started[64];
+  size_t started_len = 0;
+  if (localtime_r(&sec, &tm_val) != NULL) {
+    static const char *DAYS[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    static const char *MONTHS[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    int wday = tm_val.tm_wday >= 0 && tm_val.tm_wday < 7 ? tm_val.tm_wday : 0;
+    int mon = tm_val.tm_mon >= 0 && tm_val.tm_mon < 12 ? tm_val.tm_mon : 0;
+    int wrote = snprintf(started, sizeof(started), "%s %s %2d %02d:%02d:%02d %04d", DAYS[wday], MONTHS[mon], tm_val.tm_mday, tm_val.tm_hour, tm_val.tm_min, tm_val.tm_sec, tm_val.tm_year + 1900);
+    if (wrote > 0 && (size_t)wrote < sizeof(started)) started_len = (size_t)wrote;
+  }
+  const char *name = NULL;
+  size_t name_len = 0;
+  int argmax = 0;
+  size_t argmax_size = sizeof(argmax);
+  int max_mib[2] = {CTL_KERN, KERN_ARGMAX};
+  size_t arg_cap = (sysctl(max_mib, 2, &argmax, &argmax_size, NULL, 0) == 0 && argmax > 0) ? (size_t)argmax : (1024 * 1024);
+  if (arg_cap > 4 * 1024 * 1024) arg_cap = 4 * 1024 * 1024;
+  char *arg_buf = malloc(arg_cap);
+  if (arg_buf == NULL) return status(env, -ENOMEM);
+  size_t arg_size = arg_cap;
+  int arg_mib[3] = {CTL_KERN, KERN_PROCARGS2, pid};
+  int arg_rc = sysctl(arg_mib, 3, arg_buf, &arg_size, NULL, 0);
+  if (arg_rc == 0) {
+    if (arg_size > sizeof(int) && arg_size < arg_cap) {
+      size_t off = sizeof(int);
+      while (off < arg_size && arg_buf[off] != '\0') off++;
+      while (off < arg_size && arg_buf[off] == '\0') off++;
+      if (off < arg_size) {
+        size_t argv0_len = strnlen(arg_buf + off, arg_size - off);
+        if (argv0_len > 0) {
+          name = arg_buf + off;
+          name_len = argv0_len;
+        }
+      }
+    }
+  } else if (errno == EPERM || errno == EACCES || errno == EINVAL) {
+    name = kp.kp_proc.p_comm;
+    name_len = strnlen(kp.kp_proc.p_comm, sizeof(kp.kp_proc.p_comm));
+  }
+  if (name == NULL) {
+    free(arg_buf);
+    napi_get_null(env, &result);
+    return result;
+  }
+  napi_value parent = NULL;
+  napi_value started_val = NULL;
+  napi_value name_val = NULL;
+  napi_status st = napi_create_array(env, &result);
+  if (st == napi_ok) st = napi_create_double(env, (double)kp.kp_eproc.e_ppid, &parent);
+  if (st == napi_ok) st = napi_create_string_utf8(env, started, started_len, &started_val);
+  if (st == napi_ok) st = napi_create_string_utf8(env, name, name_len, &name_val);
+  free(arg_buf);
+  if (st != napi_ok
+      || napi_set_element(env, result, 0, parent) != napi_ok
+      || napi_set_element(env, result, 1, started_val) != napi_ok
+      || napi_set_element(env, result, 2, name_val) != napi_ok) {
+    return status(env, -ENOMEM);
+  }
+  return result;
+#else
+  (void)pid;
+  napi_get_null(env, &result);
+  return result;
+#endif
+}
+
 static napi_value account_home(napi_env env, napi_callback_info info) {
   Call call;
   char name[1024];
@@ -1137,6 +1220,203 @@ static napi_value confine_process(napi_env env, napi_callback_info info) {
   return status(env, confine());
 }
 
+static bool buffer_arg(Call *call, size_t index, const uint8_t **data, size_t *length) {
+  bool is_buffer = false;
+  void *raw = NULL;
+  if (napi_is_buffer(call->env, call->argv[index], &is_buffer) != napi_ok || !is_buffer
+      || napi_get_buffer_info(call->env, call->argv[index], &raw, length) != napi_ok) {
+    napi_throw_type_error(call->env, NULL, "ardia-libc: expected a buffer");
+    return false;
+  }
+  *data = (const uint8_t *)raw;
+  return true;
+}
+
+static bool double_arg(Call *call, size_t index, double *out) {
+  napi_valuetype type;
+  double value = 0;
+  if (napi_typeof(call->env, call->argv[index], &type) != napi_ok || type != napi_number
+      || napi_get_value_double(call->env, call->argv[index], &value) != napi_ok || !isfinite(value)) {
+    napi_throw_type_error(call->env, NULL, "ardia-libc: expected a finite number");
+    return false;
+  }
+  *out = value;
+  return true;
+}
+
+static inline uint8_t paeth(uint8_t a, uint8_t b, uint8_t c) {
+  int pa = (int)b - (int)c;
+  int pb = (int)a - (int)c;
+  int pc = pa + pb;
+  if (pa < 0) pa = -pa;
+  if (pb < 0) pb = -pb;
+  if (pc < 0) pc = -pc;
+  return (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
+}
+
+static void unfilter_row(uint8_t kind, uint8_t *line, const uint8_t *src, const uint8_t *prev, size_t stride, size_t channels, bool has_prev) {
+  if (kind == 1) {
+    for (size_t i = 0; i < channels; i += 1) line[i] = src[i];
+    for (size_t i = channels; i < stride; i += 1) line[i] = (uint8_t)(src[i] + line[i - channels]);
+  } else if (kind == 2) {
+    if (!has_prev) memcpy(line, src, stride);
+    else {
+      for (size_t i = 0; i < stride; i += 1) line[i] = (uint8_t)(src[i] + prev[i]);
+    }
+  } else if (kind == 3) {
+    if (!has_prev) {
+      for (size_t i = 0; i < channels; i += 1) line[i] = src[i];
+      for (size_t i = channels; i < stride; i += 1) line[i] = (uint8_t)(src[i] + (line[i - channels] >> 1));
+    } else {
+      for (size_t i = 0; i < channels; i += 1) line[i] = (uint8_t)(src[i] + (prev[i] >> 1));
+      for (size_t i = channels; i < stride; i += 1) line[i] = (uint8_t)(src[i] + (((unsigned)line[i - channels] + (unsigned)prev[i]) >> 1));
+    }
+  } else if (kind == 4) {
+    if (!has_prev) {
+      for (size_t i = 0; i < channels; i += 1) line[i] = src[i];
+      for (size_t i = channels; i < stride; i += 1) line[i] = (uint8_t)(src[i] + line[i - channels]);
+    } else {
+      for (size_t i = 0; i < channels; i += 1) line[i] = (uint8_t)(src[i] + prev[i]);
+      for (size_t i = channels; i < stride; i += 1) line[i] = (uint8_t)(src[i] + paeth(line[i - channels], prev[i], prev[i - channels]));
+    }
+  } else {
+    memcpy(line, src, stride);
+  }
+}
+
+static napi_value png_unfilter(napi_env env, napi_callback_info info) {
+  Call call;
+  const uint8_t *raw = NULL;
+  size_t raw_len = 0;
+  int32_t width = 0, height = 0, channels = 0;
+  if (!take_args(env, info, 4, &call)) return status(env, -EINVAL);
+  if (!buffer_arg(&call, 0, &raw, &raw_len) || !int_arg(&call, 1, &width) || !int_arg(&call, 2, &height) || !int_arg(&call, 3, &channels)) return NULL;
+  if (width < 0 || height < 0 || (channels != 3 && channels != 4)) return status(env, -EINVAL);
+  uint64_t pixels = (uint64_t)width * (uint64_t)height;
+  if (pixels > (1ULL << 28)) return status(env, -ENOMEM);
+  size_t stride = (size_t)width * (size_t)channels;
+  size_t row_bytes = stride + 1;
+  uint64_t needed = (uint64_t)row_bytes * (uint64_t)height;
+  if (needed > ((1ULL << 30) + (1ULL << 28))) return status(env, -ENOMEM);
+  if ((uint64_t)raw_len < needed) return status(env, -ERANGE);
+  size_t out_len = (size_t)pixels * 4;
+  void *out_ptr = NULL;
+  napi_value result = NULL;
+  if (napi_create_buffer(env, out_len, &out_ptr, &result) != napi_ok) return status(env, -ENOMEM);
+  if (width == 0 || height == 0) return result;
+  uint8_t *out = (uint8_t *)out_ptr;
+  if (channels == 4) {
+    for (int32_t y = 0; y < height; y += 1) {
+      const uint8_t *in_row = raw + (size_t)y * row_bytes;
+      uint8_t *dst = out + (size_t)y * stride;
+      const uint8_t *prev = y > 0 ? dst - stride : NULL;
+      unfilter_row(in_row[0], dst, in_row + 1, prev, stride, 4, y > 0);
+    }
+    return result;
+  }
+  uint8_t *scratch = (uint8_t *)malloc(stride * 2);
+  if (scratch == NULL) return status(env, -ENOMEM);
+  uint8_t *line = scratch;
+  uint8_t *prev = scratch + stride;
+  for (int32_t y = 0; y < height; y += 1) {
+    const uint8_t *in_row = raw + (size_t)y * row_bytes;
+    unfilter_row(in_row[0], line, in_row + 1, prev, stride, 3, y > 0);
+    uint8_t *dst = out + (size_t)y * (size_t)width * 4;
+    for (int32_t x = 0; x < width; x += 1) {
+      size_t s = (size_t)x * 3;
+      size_t d = (size_t)x * 4;
+      dst[d] = line[s];
+      dst[d + 1] = line[s + 1];
+      dst[d + 2] = line[s + 2];
+      dst[d + 3] = 255;
+    }
+    uint8_t *swap = prev;
+    prev = line;
+    line = swap;
+  }
+  free(scratch);
+  return result;
+}
+
+static napi_value png_pack_rgba(napi_env env, napi_callback_info info) {
+  Call call;
+  const uint8_t *pixels = NULL;
+  size_t pixels_len = 0;
+  int32_t width = 0, height = 0;
+  if (!take_args(env, info, 3, &call)) return status(env, -EINVAL);
+  if (!buffer_arg(&call, 0, &pixels, &pixels_len) || !int_arg(&call, 1, &width) || !int_arg(&call, 2, &height)) return NULL;
+  if (width < 0 || height < 0) return status(env, -EINVAL);
+  if ((uint64_t)height > (1ULL << 28)) return status(env, -ENOMEM);
+  uint64_t count = (uint64_t)width * (uint64_t)height;
+  if (count > (1ULL << 28)) return status(env, -ENOMEM);
+  size_t stride = (size_t)width * 4;
+  if ((uint64_t)pixels_len < count * 4) return status(env, -ERANGE);
+  uint64_t out_bytes = ((uint64_t)stride + 1) * (uint64_t)height;
+  if (out_bytes > ((1ULL << 30) + (1ULL << 28))) return status(env, -ENOMEM);
+  size_t out_len = (size_t)out_bytes;
+  void *out_ptr = NULL;
+  napi_value result = NULL;
+  if (napi_create_buffer(env, out_len, &out_ptr, &result) != napi_ok) return status(env, -ENOMEM);
+  uint8_t *out = (uint8_t *)out_ptr;
+  for (int32_t y = 0; y < height; y += 1) {
+    uint8_t *dst = out + (size_t)y * (stride + 1);
+    dst[0] = 0;
+    if (stride > 0) memcpy(dst + 1, pixels + (size_t)y * stride, stride);
+  }
+  return result;
+}
+
+static napi_value png_compare(napi_env env, napi_callback_info info) {
+  Call call;
+  const uint8_t *pa = NULL, *pb = NULL;
+  size_t len_a = 0, len_b = 0;
+  int32_t width = 0, height = 0;
+  double limit_sq = 0;
+  if (!take_args(env, info, 5, &call)) return status(env, -EINVAL);
+  if (!buffer_arg(&call, 0, &pa, &len_a) || !buffer_arg(&call, 1, &pb, &len_b)
+      || !int_arg(&call, 2, &width) || !int_arg(&call, 3, &height) || !double_arg(&call, 4, &limit_sq)) {
+    return NULL;
+  }
+  if (width < 0 || height < 0) return status(env, -EINVAL);
+  uint64_t count = (uint64_t)width * (uint64_t)height;
+  if (count > (1ULL << 28)) return status(env, -ENOMEM);
+  size_t byte_len = (size_t)count * 4;
+  if (len_a < byte_len || len_b < byte_len) return status(env, -ERANGE);
+  void *out_ptr = NULL;
+  napi_value diff = NULL;
+  if (napi_create_buffer(env, byte_len, &out_ptr, &diff) != napi_ok) return status(env, -ENOMEM);
+  uint8_t *out = (uint8_t *)out_ptr;
+  uint64_t changed = 0;
+  for (size_t i = 0; i < byte_len; i += 4) {
+    int r = (int)pb[i];
+    int g = (int)pb[i + 1];
+    int bl = (int)pb[i + 2];
+    int dr = (int)pa[i] - r;
+    int dg = (int)pa[i + 1] - g;
+    int db = (int)pa[i + 2] - bl;
+    if ((double)(dr * dr + dg * dg + db * db) > limit_sq) {
+      changed += 1;
+      out[i] = 255;
+      out[i + 1] = 0;
+      out[i + 2] = 0;
+      out[i + 3] = 255;
+    } else {
+      uint8_t light = (uint8_t)(255 - ((255 - ((r + g + bl) / 3)) >> 2));
+      out[i] = light;
+      out[i + 1] = light;
+      out[i + 2] = light;
+      out[i + 3] = 255;
+    }
+  }
+  napi_value pair = NULL;
+  if (napi_create_array(env, &pair) != napi_ok
+      || napi_set_element(env, pair, 0, number(env, (double)changed)) != napi_ok
+      || napi_set_element(env, pair, 1, diff) != napi_ok) {
+    return status(env, -ENOMEM);
+  }
+  return pair;
+}
+
 static bool define(napi_env env, napi_value exports, const char *name, napi_callback callback) {
   napi_value function = NULL;
   return napi_create_function(env, name, NAPI_AUTO_LENGTH, callback, NULL, &function) == napi_ok
@@ -1173,9 +1453,13 @@ __attribute__((visibility("default"))) napi_value napi_register_module_v1(napi_e
       && define(env, exports, "execProgram", exec_program)
       && define(env, exports, "zoneName", zone_name)
       && define(env, exports, "processInfo", process_info)
+      && define(env, exports, "processBasicInfo", process_basic_info)
       && define(env, exports, "accountHome", account_home)
       && define(env, exports, "confineProcess", confine_process)
-      && define(env, exports, "footprint", footprint);
+      && define(env, exports, "footprint", footprint)
+      && define(env, exports, "pngUnfilter", png_unfilter)
+      && define(env, exports, "pngPackRgba", png_pack_rgba)
+      && define(env, exports, "pngCompare", png_compare);
   return ok ? exports : NULL;
 }
 

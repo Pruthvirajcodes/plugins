@@ -4,7 +4,7 @@ import { Call, finish } from "../telemetry.ts";
 import { knownBatchStep } from "../telemetry-names.ts";
 import { cliVersion } from "../version.ts";
 import { cleanMetrics, exitOf, outputChars, processStatus, textOf } from "./answer.ts";
-import { allowedFlags, commandName, hoist, hoistFailure, jsonIntent, jsonIntentOfArgv, plainJsonIntent, refusalJsonIntent, splitGlobals, truthy, Usage } from "./args.ts";
+import { allowedFlags, commandName, hasHelpFlag, hoist, hoistFailure, jsonIntent, jsonIntentOfArgv, plainJsonIntent, refusalJsonIntent, splitGlobals, truthy, Usage } from "./args.ts";
 import { codeJsonAnswer, decorateFailure } from "./answer-codes.ts";
 import { inferredCode, remedyFor } from "./remedies.ts";
 import { ALIASES } from "./tables.ts";
@@ -120,7 +120,7 @@ async function run(browse: string[], printer: Printer, call: Call, plugin: boole
   }
   const { found, rest } = parsed;
   const asJson = Boolean(found.flag("json")) || truthy(process.env.AGENT_BROWSER_JSON);
-  const help = rest.length === 0 || HELP_WORDS.includes(rest[0] as string) ? rest[1] : rest.slice(1).some((word) => word === "--help" || word === "-h") && !["--version", "-V"].includes(rest[0] as string) ? rest[0] : null;
+  const help = rest.length === 0 || HELP_WORDS.includes(rest[0] as string) ? rest[1] : hasHelpFlag(rest) && !["--version", "-V"].includes(rest[0] as string) ? rest[0] : null;
   if (help !== null) {
     const { commandHelp } = await import("./help.ts");
     printer.out(`${commandHelp(help)}\n`);

@@ -5,7 +5,7 @@ export const DRIVER_COMMANDS = [
 ];
 export function label(argv: readonly string[]): string {
   const first = argv[0] ?? "help";
-  if (DRIVER_COMMANDS.includes(first) || ["setup", "refresh", "help", "--version", "--help", "-h"].includes(first)) return first.replace(/^-+/, "");
+  if (DRIVER_COMMANDS.includes(first) || ["setup", "refresh", "display", "help", "--version", "--help", "-h"].includes(first)) return first.replace(/^-+/, "");
   return "other";
 }
 

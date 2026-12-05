@@ -2,7 +2,7 @@ import { urljoin } from "../../pylib/urllib.ts";
 import { formatG } from "../../pylib/format.ts";
 import { sleep } from "../cdp/cancel.ts";
 import { BrowseError, Usage } from "../daemon-errors.ts";
-import { OUTPUT_CAP, Result } from "../daemon/render.ts";
+import { OUTPUT_CAP, type ReadDelta, Result } from "../daemon/render.ts";
 import { COMMANDS_READ_SCOPED } from "../js/index.ts";
 import { flag } from "../metrics.ts";
 import { fastResult, fetchUrl, run as fetchRun } from "../read/fetch.ts";
@@ -130,23 +130,46 @@ export async function cmdRead(ctx: Ctx, argv: string[]): Promise<Result> {
     }
   })();
   const readKey = `${page.targetId}|${frame}|${selector ?? ""}|${Boolean(options["nav"])}`;
-  const previous = ctx.state.readsShown.get(readKey);
-  if (canDelta && previous !== undefined && previous.origin === origin && content) {
-    const diffed = deltaRead(previous.text, content);
-    if (diffed.omitted > 0) displayed = diffed.text;
-  }
-  let shown = scope ? `${displayed}\n[scope: ${scope}]` : displayed || emptyNote;
-  shown = shown ? `${shown}\n[read ${readTime}]` : shown;
   const cap = ctx.options["full"] ? 0 : ctx.options["max_output"] === undefined || ctx.options["max_output"] === null ? OUTPUT_CAP : Number(ctx.options["max_output"]);
-  const shownFits = cap <= 0 || shown.length <= cap;
-  if (content && shownFits && !ctx.options["out_body"] && !options["outline"] && !options["filter"] && !options["raw"]) {
-    ctx.state.rememberRead(readKey, origin, content);
+  const canRemember = Boolean(content && !ctx.options["out_body"] && !options["outline"] && !options["filter"] && !options["raw"]);
+  const delta: ReadDelta = { readKey, origin, content, scope, readTime, emptyNote, canDelta, canRemember, cap };
+  if (ctx.options["parallel_batch"]) {
+    let shown = scope ? `${displayed}\n[scope: ${scope}]` : displayed || emptyNote;
+    shown = shown ? `${shown}\n[read ${readTime}]` : shown;
+    const out = new Result(
+      { content, contentType: "text/html", finalUrl: page.url, source: "active-tab-html", truncated: false, url: page.url, scope: scope || null, readAt: readTime },
+      shown,
+      true,
+    );
+    out.readDelta = delta;
+    return out;
   }
+  const shown = applyReadDelta(ctx.state, delta);
   return new Result(
     { content, contentType: "text/html", finalUrl: page.url, source: "active-tab-html", truncated: false, url: page.url, scope: scope || null, readAt: readTime },
     shown,
     true,
   );
+}
+
+export function applyReadDelta(
+  state: {
+    readsShown: ReadonlyMap<string, { origin: string; text: string }>;
+    rememberRead(key: string, origin: string, text: string): void;
+  },
+  delta: ReadDelta,
+): string {
+  let displayed = delta.content;
+  const previous = state.readsShown.get(delta.readKey);
+  if (delta.canDelta && previous !== undefined && previous.origin === delta.origin && delta.content) {
+    const diffed = deltaRead(previous.text, delta.content);
+    if (diffed.omitted > 0) displayed = diffed.text;
+  }
+  let shown = delta.scope ? `${displayed}\n[scope: ${delta.scope}]` : displayed || delta.emptyNote;
+  shown = shown ? `${shown}\n[read ${delta.readTime}]` : shown;
+  const shownFits = delta.cap <= 0 || shown.length <= delta.cap;
+  if (delta.canRemember && shownFits) state.rememberRead(delta.readKey, delta.origin, delta.content);
+  return shown;
 }
 
 export const FAST_PROBE_SECONDS = 4;

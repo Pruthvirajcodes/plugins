@@ -8,7 +8,7 @@ import { appTabMap } from "../state/apptabs.ts";
 import { type Element, type Page } from "../state/page.ts";
 import { type TabRow } from "../state/state.ts";
 import * as temptabs from "../state/temptabs.ts";
-import { newTab, offscreenNote, pageTitle, showTab, wantsShow } from "./core.ts";
+import { newTab, offscreenNote, pageTitle, PROFILE_NEEDS_NAME, showTab, wantsShow } from "./core.ts";
 import { type Ctx } from "./ctx.ts";
 import { register } from "./index.ts";
 import { need, parse } from "./parse.ts";
@@ -39,7 +39,8 @@ export async function closeTab(ctx: Ctx, which: string | undefined, options: { d
     throw new BrowseError(`Tab [${state.tabId(targetId)}] is already being closed (an earlier \`tab close\` was interrupted)`, null, "tab_closing");
   }
   if (!state.opened.has(targetId)) await state.readoptOpenedTabs();
-  if (!state.opened.has(targetId)) {
+  const cliOpened = state.opened.has(targetId) || (!options.detachBorrowed && state.registry.isCliOpened(state.instance, targetId));
+  if (!cliOpened) {
     if (options.detachBorrowed) {
       const tab = state.tabId(targetId);
       if (state.current === targetId) state.current = null;
@@ -74,10 +75,13 @@ export async function closeTab(ctx: Ctx, which: string | undefined, options: { d
 }
 
 export async function cmdTab(ctx: Ctx, argv: string[]): Promise<Result> {
-  const [options, args] = parse(argv, { "--label": "value", "--show": "bool", "--background": "bool" });
+  const [options, args] = parse(argv, { "--label": "value", "--show": "bool", "--background": "bool", "--profile": "value" });
   const state = ctx.state;
-  await state.connect();
   const action = args[0] ?? "list";
+  const profile = (options["profile"] as string | undefined) ?? null;
+  if (profile === "") throw new Usage(PROFILE_NEEDS_NAME);
+  if (profile !== null && action !== "new") throw new Usage("tab --profile only applies to `tab new`");
+  await state.connect();
   if (action === "list") {
     await state.refreshTargets();
     const tabs = state.describeTabs(await appTabMap(state));
@@ -85,8 +89,8 @@ export async function cmdTab(ctx: Ctx, argv: string[]): Promise<Result> {
   }
   if (action === "new") {
     const label = (options["label"] as string | undefined) ?? null;
-    const page = await newTab(ctx, args[1] ?? null, label, false, wantsShow(ctx, options), abandonedTab(ctx), null, options["background"] !== true);
-    return new Result({ tabId: state.tabId(page.targetId), targetId: page.targetId, url: page.url }, page.url || "about:blank");
+    const page = await newTab(ctx, args[1] ?? null, label, false, wantsShow(ctx, options), abandonedTab(ctx), null, options["background"] !== true, profile);
+    return new Result({ tabId: state.tabId(page.targetId), targetId: page.targetId, url: page.url, ...(profile ? { profile } : {}) }, page.url || "about:blank");
   }
   if (action === "close") return closeTab(ctx, args[1]);
   let targetId: string;
@@ -120,7 +124,7 @@ export async function cmdWindow(ctx: Ctx, argv: string[]): Promise<Result> {
 export async function elementBox(page: Page, element: Element): Promise<[number, number, number, number] | null> {
   let quads: unknown;
   try {
-    quads = (await page.send("DOM.getContentQuads", { backendNodeId: element.backendId }))["quads"];
+    quads = (await page.send("DOM.getContentQuads", { backendNodeId: element.backendId }, { session: page.sessionFor(element.frame) }))["quads"];
   } catch (error) {
     if (!(error instanceof CdpError) || !error.cdpMessage.includes("content quads")) throw error;
     return null;
@@ -164,7 +168,7 @@ export async function cmdFrame(ctx: Ctx, argv: string[]): Promise<Result> {
   if (frameId === null) {
     let element: Element;
     [page, element] = await state.locate(target, null, APPEAR_WAIT);
-    const described = await page.send("DOM.describeNode", { backendNodeId: element.backendId });
+    const described = await page.send("DOM.describeNode", { backendNodeId: element.backendId }, { session: page.sessionFor(element.frame) });
     const node = described["node"];
     const found = node !== null && typeof node === "object" ? (node as Record<string, unknown>)["frameId"] : undefined;
     frameId = typeof found === "string" && found ? found : null;
@@ -186,24 +190,36 @@ export async function cmdFrame(ctx: Ctx, argv: string[]): Promise<Result> {
   return new Result({ frame: frameId, url: page.frames.get(frameId)?.url });
 }
 
-async function dismissLeftOpen(page: Page): Promise<void> {
-  if (page.dialog === null || page.session === null) return;
+async function dismissLeftOpen(page: Page, seen: number): Promise<void> {
+  if (page.dialog === null || page.session === null || page.dialogEvents !== seen) return;
   try {
     await page.send("Page.handleJavaScriptDialog", { accept: false }, { timeout: DIALOG_FALLBACK_TIMEOUT });
   } catch (error) {
     if (error instanceof ConnectionLost || error instanceof Cancelled) throw error;
     return;
   }
-  page.dialog = null;
+  if (page.dialogEvents === seen) page.dialog = null;
   flag("dialog_dismissed_after_failure", true);
+}
+
+const DIALOG_BEFORE_ATTACH =
+  "The page isn't answering, most likely because a JavaScript dialog opened before this session attached to the tab. " +
+  "Ardia lets only a session that was watching when a dialog opened answer it, so answer it in the tab, then run the command again";
+
+function noDialogShowing(error: unknown): boolean {
+  return error instanceof CdpError && error.cdpMessage.includes("No dialog is showing");
 }
 
 export async function cmdDialog(ctx: Ctx, argv: string[]): Promise<Result> {
   const [, args] = parse(argv);
   const action = args[0] ?? "status";
-  const page = await ctx.state.page();
+  if (action !== "status" && action !== "accept" && action !== "dismiss") throw new Usage("Usage: ardia browse dialog accept [text] | dismiss | status");
+  const page = await ctx.state.page(null, true);
   const dialog = page.dialog;
   if (action === "status") {
+    if (!dialog && page.enableBlocked) {
+      return new Result({ hasDialog: null, unanswered: true }, `? ${DIALOG_BEFORE_ATTACH}`, true);
+    }
     if (!dialog) return new Result({ hasDialog: false }, "✓ No dialog is currently open");
     const message = dialog["message"] ?? "";
     return new Result(
@@ -212,19 +228,24 @@ export async function cmdDialog(ctx: Ctx, argv: string[]): Promise<Result> {
       true,
     );
   }
-  if (action !== "accept" && action !== "dismiss") throw new Usage("Usage: ardia browse dialog accept [text] | dismiss | status");
-  if (!dialog) throw new BrowseError("No dialog is currently open");
+  if (!dialog && !page.enableBlocked) throw new BrowseError("No dialog is currently open");
   const params: Record<string, unknown> = { accept: action === "accept" };
   if (action === "accept" && args.length > 1) params["promptText"] = args.slice(1).join(" ");
+  const seen = page.dialogEvents;
   await shield(async () => {
     try {
-      await page.send("Page.handleJavaScriptDialog", params);
+      await page.send("Page.handleJavaScriptDialog", params, { timeout: DIALOG_FALLBACK_TIMEOUT });
     } catch (error) {
-      if (!(error instanceof ConnectionLost)) await dismissLeftOpen(page);
+      if (noDialogShowing(error)) {
+        if (page.enableBlocked) throw new BrowseError(DIALOG_BEFORE_ATTACH, null, "dialog_blocked");
+        if (page.dialogEvents === seen) page.dialog = null;
+        throw new BrowseError("No dialog is currently open");
+      }
+      if (!(error instanceof ConnectionLost)) await dismissLeftOpen(page, seen);
       throw error;
     }
   });
-  page.dialog = null;
+  if (page.dialogEvents === seen) page.dialog = null;
   return new Result({ handled: action });
 }
 

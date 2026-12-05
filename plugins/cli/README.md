@@ -64,10 +64,13 @@ cd plugins/cli/ts
 bun install --frozen-lockfile --ignore-scripts
 sh scripts/build.sh
 bun run test
+bun run test:replay
 bun run test:parity
 ```
 
-`bun run test` runs every file under `ts/tests` except `ts/tests/parity`, in parallel. `bun run test:parity` runs the
+`bun run test` runs every file under `ts/tests` except `ts/tests/parity` and the m3 replay corpus, in parallel.
+`bun run test:replay` replays the m3 recordings (`ts/tests/m3/replay-corpus.test.ts`, macOS only) by themselves,
+since the replay diverges when other test files take its CPU (#192). `bun run test:parity` runs the
 parity cases: each `ardia` call in `ts/tests/parity/cases` checked against its captured result (`docs/cli.md` › Test).
 Both need the built `ts/dist/ardia-ts`. No test needs Python. `ts/assets/plugin.schema.json` is ardia's published
 `docs/plugin.schema.json`; CI compares it with ardia main and fails when they differ, so copy it over.

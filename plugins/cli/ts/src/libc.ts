@@ -37,13 +37,17 @@ type Native = {
   execProgram(path: string, argv: Buffer, env: Buffer): number;
   zoneName(seconds: number): string | number;
   processInfo(pid: number): [number, Buffer, Buffer] | null | number;
+  processBasicInfo(pid: number): [number, string, string] | null | number;
   accountHome(name: string): Buffer | null | number;
   confineProcess(): number;
   footprint(pid: number): number;
+  pngUnfilter(raw: Buffer, width: number, height: number, channels: number): Buffer | number;
+  pngPackRgba(pixels: Buffer, width: number, height: number): Buffer | number;
+  pngCompare(a: Buffer, b: Buffer, width: number, height: number, limitSq: number): [number, Buffer] | number;
 };
 
 
-const EXPORTS: readonly (keyof Native)[] = ["peerUid", "peerPid", "interruptsIgnored", "openAt", "connectAt", "socketInfoAt", "openFileAt", "mkdirAt", "renameAt", "renamePaths", "unlinkAt", "sizeAt", "statAt", "armWatchdog", "disarmWatchdog", "registerGroup", "unregisterGroup", "renameExclusiveAt", "removeDirAt", "swapAt", "nonBlocking", "listAt", "lock", "watchLifeline", "writeSome", "strerror", "execProgram", "zoneName", "processInfo", "accountHome", "confineProcess", "footprint"];
+const EXPORTS: readonly (keyof Native)[] = ["peerUid", "peerPid", "interruptsIgnored", "openAt", "connectAt", "socketInfoAt", "openFileAt", "mkdirAt", "renameAt", "renamePaths", "unlinkAt", "sizeAt", "statAt", "armWatchdog", "disarmWatchdog", "registerGroup", "unregisterGroup", "renameExclusiveAt", "removeDirAt", "swapAt", "nonBlocking", "listAt", "lock", "watchLifeline", "writeSome", "strerror", "execProgram", "zoneName", "processInfo", "processBasicInfo", "accountHome", "confineProcess", "footprint", "pngUnfilter", "pngPackRgba", "pngCompare"];
 const ERRNO_NAMES = new Map<number, string>(Object.entries(constants.errno).map(([name, value]) => [value, name]));
 const EWOULDBLOCK = constants.errno.EWOULDBLOCK ?? constants.errno.EAGAIN;
 
@@ -315,6 +319,19 @@ export function processInfo(pid: number): ProcessFacts | null {
   return { ppid: facts[0], path: facts[1], args: facts[2] };
 }
 
+export type ProcessBasic = { ppid: number; started: string; name: string };
+
+export function processBasicInfo(pid: number): ProcessBasic | null {
+  const facts = native().processBasicInfo(pid);
+  if (typeof facts === "number") throw errnoError(-facts, "proc_pidinfo");
+  if (facts === null) return null;
+  return { ppid: facts[0], started: facts[1], name: facts[2] };
+}
+
+export function libcLoaded(): boolean {
+  return loaded !== undefined;
+}
+
 export function confineProcess(): number {
   return checked(native().confineProcess(), "confine");
 }
@@ -322,4 +339,51 @@ export function confineProcess(): number {
 export function footprint(pid: number): number | null {
   const bytes = native().footprint(pid);
   return bytes < 0 ? null : bytes;
+}
+
+export class NativePngRefused extends Error {
+  constructor(
+    readonly call: string,
+    readonly code: string,
+  ) {
+    super(`the native PNG ${call} refused the image (${code})`);
+  }
+}
+
+function validDim(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= 0 && value <= 0x7fffffff;
+}
+
+function refused(call: string, result: number): NativePngRefused {
+  const errno = -result;
+  return new NativePngRefused(call, ERRNO_NAMES.get(errno) ?? `E${errno}`);
+}
+
+export function pngUnfilterNative(raw: Uint8Array, width: number, height: number, channels: number): Uint8Array | null {
+  if (loaded === undefined) return null;
+  if (!validDim(width) || !validDim(height) || (channels !== 3 && channels !== 4)) throw refused("unfilter", -constants.errno.EINVAL);
+  const view = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+  const out = loaded.pngUnfilter(view, width, height, channels);
+  if (typeof out === "number") throw refused("unfilter", out);
+  return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
+}
+
+export function pngPackRgbaNative(pixels: Uint8Array, width: number, height: number): Uint8Array | null {
+  if (loaded === undefined) return null;
+  if (!validDim(width) || !validDim(height)) throw refused("pack", -constants.errno.EINVAL);
+  const view = Buffer.from(pixels.buffer, pixels.byteOffset, pixels.byteLength);
+  const out = loaded.pngPackRgba(view, width, height);
+  if (typeof out === "number") throw refused("pack", out);
+  return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
+}
+
+export function pngCompareNative(a: Uint8Array, b: Uint8Array, width: number, height: number, limitSq: number): [number, Uint8Array] | null {
+  if (loaded === undefined) return null;
+  if (!validDim(width) || !validDim(height) || !Number.isFinite(limitSq)) throw refused("compare", -constants.errno.EINVAL);
+  const viewA = Buffer.from(a.buffer, a.byteOffset, a.byteLength);
+  const viewB = Buffer.from(b.buffer, b.byteOffset, b.byteLength);
+  const out = loaded.pngCompare(viewA, viewB, width, height, limitSq);
+  if (typeof out === "number") throw refused("compare", out);
+  const diff = out[1];
+  return [out[0], new Uint8Array(diff.buffer, diff.byteOffset, diff.byteLength)];
 }

@@ -70,28 +70,49 @@ export function rootOf(page: Page, frame: string): string | null {
 }
 
 export async function childFrames(page: Page, frames: Map<string, Frame>, frameOf: (raw: Json, parent: string | null) => Frame): Promise<Map<string, string>> {
+  const entries = [...page.oopifs];
   const kept = new Map<string, string>();
-  for (const [session, oopif] of [...page.oopifs]) {
-    let tree: Json;
-    try {
-      tree = record((await page.send("Page.getFrameTree", null, { session }))["frameTree"]);
-    } catch (error) {
-      if (!quiet(error)) throw error;
-      if (error instanceof BrowseError && error.code === "tab_detached" && page.session === null) throw error;
-      detached(page, session);
+  if (entries.length === 0) return kept;
+  const fetched = new Array<{ session: string; oopif: Oopif; tree: Json | null; error: unknown } | undefined>(entries.length);
+  let next = 0;
+  let terminal = false;
+  const isTerminal = (error: unknown): boolean => !quiet(error) || (error instanceof BrowseError && error.code === "tab_detached" && page.session === null);
+  const limit = Math.min(16, entries.length);
+  await Promise.all(
+    Array.from({ length: limit }, async () => {
+      while (next < entries.length && !terminal) {
+        const index = next++;
+        const [session, oopif] = entries[index]!;
+        try {
+          const tree = record((await page.send("Page.getFrameTree", null, { session }))["frameTree"]);
+          fetched[index] = { session, oopif, tree, error: null };
+        } catch (error) {
+          fetched[index] = { session, oopif, tree: null, error };
+          if (isTerminal(error)) terminal = true;
+        }
+      }
+    }),
+  );
+  for (const item of fetched) {
+    if (item === undefined) continue;
+    if (item.error !== null) {
+      if (isTerminal(item.error)) throw item.error;
+      detached(page, item.session);
       continue;
     }
+    if (!page.oopifs.has(item.session)) continue;
+    const tree = item.tree!;
     const walk = (node: Json, parent: string | null) => {
       const raw = record(node["frame"]);
       const frame = frameOf(raw, parent);
       frames.set(frame.id, frame);
-      kept.set(frame.id, session);
+      kept.set(frame.id, item.session);
       const children = node["childFrames"];
       for (const child of Array.isArray(children) ? children : []) walk(record(child), frame.id);
     };
     const root = record(tree["frame"]);
     walk(tree, typeof root["parentId"] === "string" && root["parentId"] ? root["parentId"] : null);
-    kept.set(oopif.root, session);
+    kept.set(item.oopif.root, item.session);
   }
   return kept;
 }

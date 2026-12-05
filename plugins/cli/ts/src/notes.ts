@@ -10,6 +10,15 @@ const LABEL = "[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?";
 export const HOST = new RegExp(`^(?:${LABEL}(?:\\.${LABEL})*|\\[[0-9a-f:.]+\\])(?::[0-9]{1,5})?$`, "u");
 export const DEFAULT_PORTS: Readonly<Record<string, number>> = { http: 80, https: 443 };
 export const USAGE = "Usage: ardia notes [get|set|append|list|rm] [SITE] [TEXT|-]";
+export const MAX_NOTE = 8 * 1024;
+
+export function refuseApproval(): never {
+  throw new BrowseError(
+    "Approving site notes needs you at a terminal: run `ardia notes approve <site>` yourself and answer the prompt",
+    null,
+    "needs_user",
+  );
+}
 
 export type NotesRequest = { action: string; site: string | null; text: string | null };
 

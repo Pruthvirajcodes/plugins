@@ -19,36 +19,55 @@ const FONT: Readonly<Record<string, readonly string[]>> = {
 export const LABEL: readonly [number, number, number] = [230, 30, 60];
 export const WHITE: readonly [number, number, number] = [255, 255, 255];
 
-export function fill(image: Image, left: number, top: number, right: number, bottom: number, color: readonly number[]): void {
+function fill32(pixels: Uint32Array, width: number, height: number, left: number, top: number, right: number, bottom: number, value: number): void {
   const x0 = Math.max(0, left);
-  const x1 = Math.min(image.width, right);
-  const value = ((color[0] as number) | ((color[1] as number) << 8) | ((color[2] as number) << 16) | 0xff000000) >>> 0;
-  const pixels = new Uint32Array(image.pixels.buffer, image.pixels.byteOffset, image.width * image.height);
-  for (let y = Math.max(0, top), y1 = Math.min(image.height, bottom); y < y1; y += 1) {
-    if (x1 > x0) pixels.fill(value, y * image.width + x0, y * image.width + x1);
+  const x1 = Math.min(width, right);
+  if (x1 <= x0) return;
+  for (let y = Math.max(0, top), y1 = Math.min(height, bottom); y < y1; y += 1) {
+    pixels.fill(value, y * width + x0, y * width + x1);
   }
 }
 
-export function outline(image: Image, left: number, top: number, right: number, bottom: number, color: readonly number[], thickness = 2): void {
-  fill(image, left, top, right, top + thickness, color);
-  fill(image, left, bottom - thickness, right, bottom, color);
-  fill(image, left, top, left + thickness, bottom, color);
-  fill(image, right - thickness, top, right, bottom, color);
+function color32(color: readonly number[]): number {
+  return ((color[0] as number) | ((color[1] as number) << 8) | ((color[2] as number) << 16) | 0xff000000) >>> 0;
 }
 
-export function text(image: Image, x: number, y: number, value: string, color: readonly number[], scale = 2): void {
+export function fill(image: Image, left: number, top: number, right: number, bottom: number, color: readonly number[]): void {
+  const pixels = new Uint32Array(image.pixels.buffer, image.pixels.byteOffset, image.width * image.height);
+  fill32(pixels, image.width, image.height, left, top, right, bottom, color32(color));
+}
+
+function outline32(pixels: Uint32Array, width: number, height: number, left: number, top: number, right: number, bottom: number, value: number, thickness: number): void {
+  fill32(pixels, width, height, left, top, right, top + thickness, value);
+  fill32(pixels, width, height, left, bottom - thickness, right, bottom, value);
+  fill32(pixels, width, height, left, top, left + thickness, bottom, value);
+  fill32(pixels, width, height, right - thickness, top, right, bottom, value);
+}
+
+export function outline(image: Image, left: number, top: number, right: number, bottom: number, color: readonly number[], thickness = 2): void {
+  const pixels = new Uint32Array(image.pixels.buffer, image.pixels.byteOffset, image.width * image.height);
+  outline32(pixels, image.width, image.height, left, top, right, bottom, color32(color), thickness);
+}
+
+function text32(pixels: Uint32Array, width: number, height: number, x: number, y: number, value: string, colorValue: number, scale: number): void {
   let at = x;
   for (const char of value) {
     const glyph = Object.hasOwn(FONT, char) ? FONT[char] : undefined;
     if (glyph) {
-      glyph.forEach((bits, row) => {
+      for (let row = 0; row < glyph.length; row += 1) {
+        const bits = glyph[row] as string;
         for (let column = 0; column < bits.length; column += 1) {
-          if (bits[column] === "1") fill(image, at + column * scale, y + row * scale, at + (column + 1) * scale, y + (row + 1) * scale, color);
+          if (bits[column] === "1") fill32(pixels, width, height, at + column * scale, y + row * scale, at + (column + 1) * scale, y + (row + 1) * scale, colorValue);
         }
-      });
+      }
     }
     at += 6 * scale;
   }
+}
+
+export function text(image: Image, x: number, y: number, value: string, color: readonly number[], scale = 2): void {
+  const pixels = new Uint32Array(image.pixels.buffer, image.pixels.byteOffset, image.width * image.height);
+  text32(pixels, image.width, image.height, x, y, value, color32(color), scale);
 }
 
 export type Box = { x: number; y: number; width: number; height: number };
@@ -60,6 +79,9 @@ export function drawAnnotations(png: Uint8Array, rows: readonly AnnotationRow[],
   if (!fullOffset && cssWidth === 0) throw new PyException("ZeroDivisionError", "division by zero");
   const scale = !fullOffset ? image.width / cssWidth : image.width / Math.max(cssWidth, 1);
   const [dx, dy] = fullOffset ?? [0, 0];
+  const pixels = new Uint32Array(image.pixels.buffer, image.pixels.byteOffset, image.width * image.height);
+  const labelColor = color32(LABEL);
+  const whiteColor = color32(WHITE);
   for (const row of rows) {
     const box = row.box;
     const left = Math.trunc((box.x + dx) * scale);
@@ -67,14 +89,14 @@ export function drawAnnotations(png: Uint8Array, rows: readonly AnnotationRow[],
     const right = Math.trunc((box.x + dx + box.width) * scale);
     const bottom = Math.trunc((box.y + dy + box.height) * scale);
     if (right <= 0 || bottom <= 0 || left >= image.width || top >= image.height) continue;
-    outline(image, left, top, right, bottom, LABEL, Math.max(2, Math.trunc(scale)));
+    outline32(pixels, image.width, image.height, left, top, right, bottom, labelColor, Math.max(2, Math.trunc(scale)));
     const label = String(row.number);
     const glyph = Math.max(2, Math.trunc(scale * 1.5));
     const width = label.length * 6 * glyph + 2 * glyph;
     const height = 7 * glyph + 2 * glyph;
     const labelTop = top - height >= 0 ? top - height : top;
-    fill(image, left, labelTop, left + width, labelTop + height, LABEL);
-    text(image, left + glyph, labelTop + glyph, label, WHITE, glyph);
+    fill32(pixels, image.width, image.height, left, labelTop, left + width, labelTop + height, labelColor);
+    text32(pixels, image.width, image.height, left + glyph, labelTop + glyph, label, whiteColor, glyph);
   }
   return encodePng(image);
 }

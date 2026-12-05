@@ -10,7 +10,7 @@ import { opaqueSlot } from "../opaque.ts";
 import { redact, redactJson } from "../../redact.ts";
 import { BrowseError, ConnectionLost, OutcomeUnknown, StaleRef, SUPERSEDED, Usage } from "../daemon-errors.ts";
 import type { JsonObject } from "../../json.ts";
-import { OUTPUT_CAP, pyValue, Result } from "../daemon/render.ts";
+import { OUTPUT_CAP, pyValue, type ReadDelta, Result } from "../daemon/render.ts";
 import { AS_TEXT, content, savedBodyLine, TAKES_OUT } from "../outfile.ts";
 import { add, failedStep, flag } from "../metrics.ts";
 import { wellFormed, writeAllFd } from "../paths.ts";
@@ -19,12 +19,18 @@ import { ALIASES, asksHelp, dispatch, hooks, register } from "./index.ts";
 import { parse } from "./parse.ts";
 import { inferredCode, remedyFor, remedyLine, tagged } from "../remedies.ts";
 import { commitShown } from "../snapshot/since.ts";
-import { attach, beginBatch, endBatch, flushBatch, hasPendingReaction } from "../changes/observe.ts";
+import { attach, beginBatch, endBatch, flushBatch, hasPendingReaction, reactionWaits, settleReaction } from "../changes/observe.ts";
 import type { Report } from "../changes/report.ts";
 import { parseRef, type Ref } from "../state/refs.ts";
-import type { State } from "../state/state.ts";
+import { activeTarget, type State, targetScope } from "../state/state.ts";
 import { openDialog } from "../changes/dialogs.ts";
 import { mayRetry, noteReadRetry } from "../act/retry.ts";
+import { ALIASES as READ_ALIASES, flags as readFlags } from "../read/args.ts";
+import { scrolls as readScrolls } from "../read/scroll.ts";
+import { applyReadDelta } from "./read-page.ts";
+import { parseReadUrls } from "./read-urls.ts";
+import { wantsShow } from "./core.ts";
+import { cmdTab } from "./tabs.ts";
 
 export const BATCH_DEFAULT_CAP = OUTPUT_CAP;
 const NESTED_BATCH = "batch can't run inside batch";
@@ -43,13 +49,16 @@ const LAUNCH_HINTS: Readonly<Record<string, string>> = {
   "--headers": "run `ardia browse set headers <json>` instead",
 };
 const COMMAND_OWNS: Readonly<Record<string, readonly string[]>> = { diff: ["--full"], screenshot: ["--annotate", "--full"], stream: ["--port"] };
-const COMMAND_LAUNCH_NAMES: Readonly<Record<string, readonly string[]>> = { wait: ["--state"] };
+const COMMAND_LAUNCH_NAMES: Readonly<Record<string, readonly string[]>> = { wait: ["--state"], "fill-otp": ["--profile"], open: ["--profile"], tab: ["--profile"] };
+const WAIT_VALUE_FLAGS = new Set(["--regex", "--flags", "--text", "-t", "--fn", "-f", "--url", "-u", "--load", "-l", "--state"]);
 const LINE_OPTIONS: Readonly<Record<string, string>> = {
   full: "full", max_output: "max_output", no_changes: "no_changes", no_text: "no_text", humanize: "humanize", show: "show", annotate: "annotate", capture_console: "capture_console",
 };
 const VALUE_ONLY_LINE = /^~ .*\(was .*\)$|^~ option .*\(was (\[selected\]|plain)\)$/u;
 const NOTHING_ELSE = "→ Nothing else on the page changed yet.";
 const COMPACTED_COMMANDS = new Set(["fill", "select", "check", "uncheck", "type"]);
+const PARALLEL_SAFE_COMMANDS = new Set(["get", "is", "query", "read", "read-urls"]);
+const BATCH_PARALLEL_LIMIT = 6;
 const HELD_FLAGS = new Set(["--no-humanize"]);
 const PARTLY_FAILED = "\n(this report also holds what the failed line after it did before it failed)";
 export const DIALOG_BAIL = "not run: a JavaScript dialog is open and --bail stops here; answer it with `dialog accept` or `dialog dismiss`";
@@ -77,6 +86,11 @@ export function splitGlobals(argv: readonly string[]): [Map<string, unknown>, st
     }
     const split = token.startsWith("--") && token.includes("=");
     const name = split ? token.slice(0, token.indexOf("=")) : token;
+    if (command === "wait" && !split && WAIT_VALUE_FLAGS.has(name) && index < argv.length) {
+      rest.push(token, argv[index] as string);
+      index += 1;
+      continue;
+    }
     let inline: string | null = split ? token.slice(token.indexOf("=") + 1) : null;
     const owned = (COMMAND_OWNS[command ?? ""] ?? []).includes(name);
     if (VALUE_FLAGS.includes(name) && !owned) {
@@ -241,9 +255,9 @@ const SELECTOR_FLAGS = new Set(["-s", "--selector"]);
 export const VALUE_FLAGS_TAKEN: ReadonlySet<string> = new Set([
   "--baseline", "--block", "--body", "--button", "--capability", "--categories", "--column", "--commit", "--concurrency", "--condition", "--content", "--content-type", "--count",
   "--credential-provider", "--curl", "--delay", "--depth", "--description", "--domain", "--duration", "--enable", "--eval", "--expires", "--field",
-  "--fields", "--file", "--filter", "--fixture", "--fn", "--format", "--from", "--headers", "--idle", "--init-script", "--item", "--kind", "--label", "--limit",
+  "--fields", "--file", "--filter", "--fixture", "--flags", "--fn", "--format", "--from", "--headers", "--idle", "--init-script", "--item", "--kind", "--label", "--limit",
   "--links", "--llms", "--load", "--match", "--max-chars", "--method", "--name", "--nth", "--origin", "--out", "--output", "--param", "--params",
-  "--password", "--password-selector", "--patch", "--path", "--payload", "--port", "--position", "--prefix", "--profile", "--property", "--region", "--resource-type", "--role",
+  "--password", "--password-selector", "--patch", "--path", "--payload", "--port", "--position", "--prefix", "--profile", "--property", "--regex", "--region", "--resource-type", "--role",
   "--save", "--scale", "--scope", "--screenshot-dir", "--screenshot-format", "--screenshot-quality", "--site", "--state", "--status", "--step",   "--submit-selector", "--tags", "--target", "--text", "--threshold", "--timeout", "--to", "--trace", "--type", "--url", "--username",
   "--username-selector", "--wait-until", "--where", "--with-screenshot", "--within",
 ]);
@@ -683,7 +697,9 @@ async function cmdBatch(ctx: Ctx, argv: string[]): Promise<Result> {
 }
 
 async function runBatch(ctx: Ctx, argv: string[]): Promise<Result> {
-  const [options, args] = parse(argv, { "--bail": "bool", "--out": "value", "--no-heal-nav": "bool" });
+  const [options, args] = parse(argv, { "--bail": "bool", "--out": "value", "--no-heal-nav": "bool", "--parallel": "bool" });
+  const parallel = Boolean(options["parallel"]);
+  if (parallel && options["bail"]) throw new Usage("--parallel can't be combined with --bail; parallel lines run concurrently");
   const healNav = !options["no_heal_nav"];
   const liveAtStart: ReadonlySet<string> = new Set(healNav && ctx.state.refs instanceof Map ? ctx.state.refs.keys() : []);
   const origins: NavOrigins = new Map();
@@ -698,6 +714,7 @@ async function runBatch(ctx: Ctx, argv: string[]): Promise<Result> {
   });
   const names = runs.map((item) => (item.length > 0 ? (ALIASES[item[0] as string] ?? (item[0] as string)) : ""));
   const closing = names.length > 0 && names.at(-1) === "close" && (runs.at(-1) as string[]).length === 1 && !names.slice(0, -1).includes("close");
+  if (parallel && closing) throw new Usage("--parallel can't be combined with close");
   if (closing) runs.pop();
   const state = extras(ctx);
   state.closeAfterBatch = false;
@@ -714,6 +731,256 @@ async function runBatch(ctx: Ctx, argv: string[]): Promise<Result> {
   };
   let running = -1;
   let lost: BrowseError | null = null;
+  if (parallel) {
+    type PreparedLine = {
+      index: number;
+      item: string[];
+      ran: string;
+      saving: string | null;
+      command: string[];
+      lineOptions: Record<string, unknown>;
+    };
+    const prepared: PreparedLine[] = [];
+    const outKey = (target: string) => (process.platform === "darwin" || process.platform === "win32" ? target.toLowerCase() : target);
+    const seenOut = new Set<string>();
+    if (wantsShow(ctx, options)) throw new Usage("batch --parallel doesn't allow --show because it activates a browser tab");
+    if (options["out"]) seenOut.add(outKey(ctx.path(String(options["out"]))));
+    let widenedFull = Boolean(ctx.options["full"]);
+    let widenedMaxOut: unknown = ctx.options["max_output"];
+    for (let index = 0; index < runs.length; index += 1) {
+      let item = runs[index] as string[];
+      const leading = item.length > 0 ? (ALIASES[item[0] as string] ?? (item[0] as string)) : "";
+      if (leading === "batch" || leading === "close") throw new Usage(leading === "batch" ? NESTED_BATCH : CLOSE_INSIDE);
+      const [stripped] = batchLineOptions(item);
+      const ran = stripped.length > 0 ? (ALIASES[stripped[0] as string] ?? (stripped[0] as string)) : "";
+      if (ran === "batch" || ran === "close") throw new Usage(ran === "batch" ? NESTED_BATCH : CLOSE_INSIDE);
+      if (!PARALLEL_SAFE_COMMANDS.has(ran)) {
+        throw new Usage(`batch --parallel only runs read-only commands (get, is, query, read, read-urls); "${ran || "(empty)"}" isn't allowed`);
+      }
+      let saving: string | null;
+      let command: string[];
+      let lineOptions: Record<string, unknown>;
+      [item, saving] = takeOut(item, ran);
+      [command, lineOptions] = batchLineOptions(item);
+      if (wantsShow(ctx, lineOptions)) throw new Usage("batch --parallel doesn't allow --show because it activates a browser tab");
+      if (ran === "read" && !asksHelp("read", command.slice(1))) {
+        let scrollsPage = false;
+        try {
+          const [readOpts] = parse(command.slice(1), readFlags(), READ_ALIASES);
+          scrollsPage = readScrolls(readOpts);
+        } catch (error) {
+          if (!(error instanceof Usage)) throw error;
+        }
+        if (scrollsPage) throw new Usage("batch --parallel doesn't allow read --scroll or --match because it scrolls the tab");
+      }
+      if (saving) {
+        const resolved = outKey(ctx.path(saving));
+        for (const existing of seenOut) {
+          if (resolved === existing || resolved.startsWith(`${existing}${path.sep}`) || existing.startsWith(`${resolved}${path.sep}`)) {
+            throw new Usage(`batch --parallel can't write overlapping --out paths (${saving})`);
+          }
+        }
+        seenOut.add(resolved);
+      }
+      const lineFull = Boolean(lineOptions["full"]);
+      const wider = lineOptions["max_output"] as number | undefined;
+      const effectiveFull = widenedFull || lineFull;
+      let effectiveMaxOut = widenedMaxOut;
+      if (wider !== undefined) {
+        const current = effectiveMaxOut === undefined || effectiveMaxOut === null ? BATCH_DEFAULT_CAP : Number(effectiveMaxOut);
+        effectiveMaxOut = current === 0 || wider === 0 ? 0 : Math.max(current, wider);
+      }
+      lineOptions["full"] = effectiveFull;
+      lineOptions["full_listing"] = fullListing || effectiveFull;
+      lineOptions["max_output"] = effectiveMaxOut;
+      lineOptions["parallel_batch"] = true;
+      widenedFull = effectiveFull;
+      widenedMaxOut = effectiveMaxOut;
+      if (saving && ran === "read") lineOptions["out_body"] = true;
+      prepared.push({ index, item, ran, saving, command, lineOptions });
+    }
+    flag("batch_parallel", true);
+    if (hasPendingReaction(ctx.state)) {
+      const waiting = prepared.find((entry) => !asksHelp(entry.ran, entry.command.slice(1)) && reactionWaits(entry.ran, entry.command.slice(1)));
+      if (waiting !== undefined) await settleReaction(ctx.state, waiting.ran, waiting.command.slice(1));
+    }
+    const validReadUrls = (argv: string[]): boolean => {
+      try {
+        parseReadUrls(argv);
+        return true;
+      } catch (error) {
+        if (error instanceof Usage) return false;
+        throw error;
+      }
+    };
+    const firstReadUrls = prepared.find((entry) => entry.ran === "read-urls" && !asksHelp("read-urls", entry.command.slice(1)) && validReadUrls(entry.command.slice(1)));
+    let preboundNotice: { index: number; notice: string } | null = null;
+    if (firstReadUrls !== undefined && targetScope.getStore() == null) {
+      try {
+        await ctx.state.connect();
+        const active = activeTarget(ctx.state);
+        if (active === null || !ctx.state.targetInfos.has(active)) {
+          const tabCtx = new Ctx(
+            ctx.state,
+            { ...ctx.options, show: Boolean(ctx.options["show"] || firstReadUrls.lineOptions["show"]) },
+            ctx.cwd,
+            ctx.env,
+            ctx.stdin,
+            "read-urls",
+          );
+          await cmdTab(tabCtx, ["active"]);
+          if (ctx.state.current) {
+            preboundNotice = {
+              index: firstReadUrls.index,
+              notice: `→ Read through your active tab [${ctx.state.tabId(ctx.state.current)}], as \`tab active\` picks it`,
+            };
+          }
+        }
+      } catch (error) {
+        if (!(error instanceof BrowseError)) throw error;
+      }
+    }
+    if (healNav) noteOrigins(ctx.state, origins);
+    let navHealGate: Promise<void> = Promise.resolve();
+    const serializedNavSuccessor = async (err: StaleRef, cmd: string): Promise<Ref | null> => {
+      let release!: () => void;
+      const prev = navHealGate;
+      navHealGate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      await prev;
+      try {
+        return await navSuccessor(ctx.state, err, cmd, origins, liveAtStart);
+      } finally {
+        release();
+      }
+    };
+    const ordered: (Outcome | null)[] = new Array(prepared.length).fill(null);
+    const orderedNotices: (string | null)[] = new Array(prepared.length).fill(null);
+    const orderedReadDeltas: (ReadDelta | null)[] = new Array(prepared.length).fill(null);
+    const orderedHeals: (string[] | null)[] = new Array(prepared.length).fill(null);
+    let cursor = 0;
+    let aborted = false;
+    let hasFatal = false;
+    let fatalError: unknown = null;
+    let fatalIndex = -1;
+    const workers = Array.from({ length: Math.min(BATCH_PARALLEL_LIMIT, prepared.length) }, async () => {
+      while (!aborted && cursor < prepared.length) {
+        const entry = prepared[cursor]!;
+        cursor += 1;
+        try {
+          let command = entry.command;
+          let [result, error] = await runOne(ctx, command, entry.lineOptions);
+          if (error !== null && mayRetry(entry.ran, error)) {
+            noteReadRetry();
+            [result, error] = await runOne(ctx, command, entry.lineOptions);
+          }
+          const heals: string[] = [];
+          while (error instanceof StaleRef && error.successor !== null && heals.length < MAX_HEALS) {
+            const swapped = rebound(command, error.staleRef, error.successor);
+            if (swapped === null) break;
+            heals.push(`↻ @${error.staleRef}→@${error.successor}`);
+            command = swapped;
+            add("batch_refs_healed");
+            flag("batch_ref_healed", true);
+            [result, error] = await runOne(ctx, command, entry.lineOptions);
+          }
+          if (healNav && error instanceof StaleRef && error.code === SUPERSEDED && heals.length < MAX_HEALS) {
+            let fresh: Ref | null = null;
+            try {
+              fresh = await serializedNavSuccessor(error, entry.ran);
+            } catch (caught) {
+              if (caught instanceof ConnectionLost) error = caught;
+              else throw caught;
+            }
+            if (error instanceof StaleRef) {
+              const swapped = fresh === null ? null : rebound(command, error.staleRef, fresh.id);
+              if (fresh !== null && swapped !== null) {
+                heals.push(`↻ @${error.staleRef}→@${fresh.id} (the page reloaded; same ${fresh.role} "${fresh.name}" on the same site)`);
+                command = swapped;
+                add("batch_refs_healed");
+                flag("followed_ref_after_reload", true);
+                [result, error] = await runOne(ctx, command, entry.lineOptions);
+              } else flag("batch_ref_not_followed", true);
+            }
+          }
+          const failed = error === null && Boolean(result?.failed);
+          if (result?.pageContent || error !== null) fromPage = true;
+          const outcome: Outcome = {
+            command: entry.item,
+            success: error === null && !failed,
+            result: result ? result.data : null,
+            error: error ? error.message : failed ? "the command reported a failure" : null,
+            text: result ? result.text : null,
+          };
+          if (error !== null && error.code) outcome.code = error.code;
+          if (result?.notice && outcome.text?.endsWith(result.notice)) outcome.text = outcome.text.slice(0, outcome.text.length - result.notice.length).replace(/\n$/u, "");
+          if (heals.length > 0) {
+            outcome.healed = heals.map((heal) => heal.slice(2).replace(/ \(.*$/u, ""));
+            if (outcome.success) outcome.text = `${heals.join("\n")}\n${outcome.text || "✓ Done"}`;
+          }
+          if (error instanceof StaleRef && error.successor === null && error.matches.length > 0) {
+            if (error.text.includes(" is now @")) flag("batch_ref_not_followed", true);
+            outcome.matches = [...error.matches];
+            outcome.text = `${failureLine(outcome)}\n${staleMatches(ctx.state, error)}`;
+            flag(error.ambiguous ? "batch_ref_ambiguous" : "batch_ref_missing", true);
+          }
+          let wrote = false;
+          if (entry.saving && outcome.success && result) {
+            [outcome.text, wrote] = saveBatchLine(ctx, entry.ran, result, entry.saving);
+            if (!wrote) {
+              outcome.success = false;
+              outcome.error = (outcome.text ?? "").split("\n")[0]?.replace(/^✗ /u, "") ?? "the output couldn't be saved";
+              outcome.code = "failed";
+            }
+          }
+          if (!wrote && result?.readDelta && outcome.success) {
+            orderedReadDeltas[entry.index] = result.readDelta;
+            if (heals.length > 0) orderedHeals[entry.index] = heals;
+          }
+          if (!wrote && result?.notice) orderedNotices[entry.index] = result.notice;
+          if (!wrote && preboundNotice !== null && preboundNotice.index === entry.index && outcome.success && orderedNotices[entry.index] === null) {
+            orderedNotices[entry.index] = preboundNotice.notice;
+          }
+          ordered[entry.index] = outcome;
+          if (error instanceof ConnectionLost && lost === null) lost = error;
+          if (error instanceof OutcomeUnknown || error instanceof ConnectionLost) aborted = true;
+        } catch (caught) {
+          aborted = true;
+          if (!hasFatal) {
+            hasFatal = true;
+            fatalError = caught;
+            fatalIndex = entry.index;
+          }
+          break;
+        }
+      }
+    });
+    await Promise.all(workers);
+    if (hasFatal) {
+      if (!noted && fatalIndex >= 0) failedStep(fatalIndex, stepName(runs[fatalIndex]), fatalError instanceof BrowseError ? fatalError.code : null, true);
+      throw fatalError;
+    }
+    if (widenedFull) ctx.options["full"] = true;
+    if (widenedMaxOut !== undefined) ctx.options["max_output"] = widenedMaxOut;
+    for (let i = 0; i < prepared.length; i += 1) {
+      if (orderedNotices[i] !== null) notices.push(orderedNotices[i] as string);
+      const outcome = ordered[i] ?? {
+        command: runs[i] as string[],
+        success: false,
+        result: null,
+        error: "not run: an earlier command's outcome is unknown",
+        code: "not_run",
+        text: null,
+      };
+      if (orderedReadDeltas[i] !== null && outcome.success) {
+        const applied = applyReadDelta(ctx.state, orderedReadDeltas[i] as ReadDelta);
+        const heals = orderedHeals[i];
+        outcome.text = heals && heals.length > 0 ? `${heals.join("\n")}\n${applied || "✓ Done"}` : applied;
+      }
+      settle(outcome, i);
+    }
+  } else {
   const observing = beginBatch(ctx.state);
   let held: { outcome: Outcome; result: Result } | null = null;
   const placeReport = (report: Report | null, partly = false) => {
@@ -875,6 +1142,7 @@ async function runBatch(ctx: Ctx, argv: string[]): Promise<Result> {
       break;
     }
     if (!outcome.success && options["bail"]) break;
+  }
   }
   }
   if (closing) {

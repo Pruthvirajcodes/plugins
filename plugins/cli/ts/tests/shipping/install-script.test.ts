@@ -8,7 +8,7 @@ import path from "node:path";
 const INSTALL_SH = path.resolve(import.meta.dir, "..", "..", "..", "install.sh");
 
 function commandExists(name: string): boolean {
-  return spawnSync("/bin/sh", ["-c", `command -v ${name}`], { stdio: "ignore" }).status === 0;
+  return spawnSync("/bin/sh", ["-c", `command -v ${name}`], { stdio: "ignore", timeout: 20_000 }).status === 0;
 }
 
 const RUNS_HERE = process.platform === "linux" && process.arch === "x64" && commandExists("flock") && commandExists("sha256sum");
@@ -21,7 +21,7 @@ function sha256(file: string): string {
 }
 
 function tarUp(tarball: string, stage: string, members: string[]): void {
-  const done = spawnSync("tar", ["-czf", tarball, "-C", stage, ...members], { encoding: "utf8" });
+  const done = spawnSync("tar", ["-czf", tarball, "-C", stage, ...members], { encoding: "utf8", timeout: 60_000 });
   if (done.status !== 0) throw new Error(`tar: ${done.stderr}`);
 }
 
@@ -116,7 +116,7 @@ describe.skipIf(!RUNS_HERE)("install.sh on Linux x86_64", () => {
     expect(run.lines).toEqual(["step resolve", "version 0.0.1", "step download", "step verify", "step install", "step link", `path ${path.join(it.home, ".zprofile")}`, `installed ${it.bin}`]);
     expect(fs.readlinkSync(it.bin)).toBe(path.join(it.cliHome, "current", "bin", "ardia"));
     expect(it.current()).toBe("0.0.1");
-    expect(spawnSync(it.bin, { encoding: "utf8" }).stdout.trim()).toBe("ardia 0.0.1");
+    expect(spawnSync(it.bin, { encoding: "utf8", timeout: 20_000 }).stdout.trim()).toBe("ardia 0.0.1");
     expect(fs.readFileSync(path.join(it.home, ".zprofile"), "utf8")).toBe(`${POSIX_LINE}\n`);
 
     run = it.install("0.0.1");
@@ -135,7 +135,7 @@ describe.skipIf(!RUNS_HERE)("install.sh on Linux x86_64", () => {
 
     const lease = path.join(it.cliHome, "0.0.2", ".leases", String(process.pid));
     fs.writeFileSync(lease, "");
-    const dead = spawnSync("true");
+    const dead = spawnSync("true", [], { timeout: 20_000 });
     fs.writeFileSync(path.join(it.cliHome, "0.0.3", ".leases", String(dead.pid)), "");
     run = it.install("0.0.4");
     expect(run.status, run.stderr).toBe(0);

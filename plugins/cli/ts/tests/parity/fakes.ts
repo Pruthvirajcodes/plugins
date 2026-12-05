@@ -246,7 +246,7 @@ export function stampedSessionKey(namespace: string, keySource: string, session:
   return createHash("sha256").update(raw, "utf8").digest("hex").slice(0, 24);
 }
 
-function urlSplit(url: string): { scheme: string; netloc: string; path: string } {
+function urlSplit(url: string): { scheme: string; netloc: string; path: string; query: string } {
   let rest = url.replace(/^[\x00-\x20]+/, "");
   for (const unsafe of ["\t", "\r", "\n"]) rest = rest.split(unsafe).join("");
   let scheme = "";
@@ -264,16 +264,20 @@ function urlSplit(url: string): { scheme: string; netloc: string; path: string }
   }
   const hash = rest.indexOf("#");
   if (hash >= 0) rest = rest.slice(0, hash);
-  const query = rest.indexOf("?");
-  if (query >= 0) rest = rest.slice(0, query);
-  return { scheme, netloc, path: rest };
+  const question = rest.indexOf("?");
+  const query = question >= 0 ? rest.slice(question + 1) : "";
+  if (question >= 0) rest = rest.slice(0, question);
+  return { scheme, netloc, path: rest, query };
 }
 
 export function endpointKeySource(endpoint: Py | undefined, data: string): string {
   if (isObject(endpoint) && endpoint.has("port")) return `port:${Number(endpoint.get("port"))}`;
   if (isObject(endpoint) && endpoint.has("ws")) {
-    const parts = urlSplit(String(endpoint.get("ws")));
-    return `ws:${parts.scheme}://${parts.netloc}${parts.path}`;
+    const url = String(endpoint.get("ws"));
+    const parts = urlSplit(url);
+    const host = parts.netloc.slice(parts.netloc.lastIndexOf("@") + 1);
+    const whole = `${parts.scheme}://${parts.netloc}${parts.path}${parts.query ? `?${parts.query}` : ""}`;
+    return `ws:${parts.scheme}://${host}${parts.path}#${createHash("sha256").update(whole, "utf8").digest("hex").slice(0, 32)}`;
   }
   if (isObject(endpoint) && endpoint.has("plugin")) {
     return `plugin:${createHash("sha256").update(String(endpoint.get("plugin")), "utf8").digest("hex").slice(0, 32)}`;

@@ -2,6 +2,26 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { isObject, loads, type Py, type PyObject } from "./pyjson.ts";
 
+export const LOCAL_COPY = /^data\/Telemetry\/local\/cli-(\d{4}-\d{2}-\d{2})\.jsonl$/;
+const DAY_MS = 86_400_000;
+
+function utcDayStart(ms: number): number {
+  return Math.floor(ms / DAY_MS) * DAY_MS;
+}
+
+function capturedDayStart(): number | undefined {
+  const capture = JSON.parse(readFileSync(join(import.meta.dirname, "capture.json"), "utf8")) as { platforms: Record<string, { captured_at?: string }> };
+  const at = Date.parse(capture.platforms[process.platform]?.captured_at ?? "");
+  return Number.isNaN(at) ? undefined : utcDayStart(at);
+}
+
+export function agedLikeCapture(rel: string, now: number = Date.now(), captured: number | undefined = capturedDayStart()): string {
+  const day = LOCAL_COPY.exec(rel)?.[1];
+  const seeded = Date.parse(`${day}T00:00:00Z`);
+  if (day === undefined || captured === undefined || Number.isNaN(seeded)) return rel;
+  return `data/Telemetry/local/cli-${new Date(seeded + utcDayStart(now) - captured).toISOString().slice(0, 10)}.jsonl`;
+}
+
 export const PARITY = import.meta.dirname;
 export const CASE_ROOT = join(PARITY, "cases");
 export const BLOBS = join(PARITY, "blobs.json");

@@ -1,11 +1,25 @@
 import { BrowseError, ConnectionLost } from "../daemon-errors.ts";
 import { Result } from "../daemon/render.ts";
 import { type Page } from "../state/page.ts";
-import { waitUntil } from "../state/wait.ts";
+import { waitPageEvents } from "../state/wait.ts";
 import { type Ctx } from "./ctx.ts";
 import { register } from "./index.ts";
 import { need, parse } from "./parse.ts";
 import { borrowedAhead, borrowedDepth, borrowedStepAllowed, borrowedTab, historyFrom, noteBorrowedStep, refuseOnBorrowed } from "./borrowed.ts";
+
+const NAV_EVENTS = new Set(["Page.lifecycleEvent", "Page.frameNavigated", "Page.navigatedWithinDocument", "Page.loadEventFired"]);
+
+function isMainNavEvent(page: Page, method: string, params: Record<string, unknown>): boolean {
+  if (method === "Page.loadEventFired") return true;
+  if (method === "Page.frameNavigated") {
+    const frame = params["frame"];
+    return frame !== null && typeof frame === "object" && !(frame as Record<string, unknown>)["parentId"];
+  }
+  const frameId = typeof params["frameId"] === "string" ? params["frameId"] : null;
+  if (page.mainFrame !== null && frameId !== null && frameId !== page.mainFrame) return false;
+  if (method === "Page.lifecycleEvent") return params["name"] === "load";
+  return true;
+}
 
 function entryUrl(entry: unknown): unknown {
   return entry !== null && typeof entry === "object" ? (entry as Record<string, unknown>)["url"] : undefined;
@@ -43,7 +57,7 @@ export async function cmdHistory(ctx: Ctx, _argv: string[]): Promise<Result> {
       }
       return page.url !== beforeUrl;
     };
-    await waitUntil(moved, ctx.timeout, 0.05, "the history navigation");
+    await waitPageEvents(page, NAV_EVENTS, moved, ctx.timeout, 0.05, "the history navigation", (m, p) => isMainNavEvent(page, m, p));
   } catch (error) {
     if (borrowed !== null && trailBefore !== null && (page.navigations !== before || page.url !== beforeUrl)) {
       noteBorrowedStep(ctx.state, borrowed, step, trailBefore);
@@ -71,7 +85,7 @@ export async function cmdReload(ctx: Ctx, _argv: string[]): Promise<Result> {
   }
   const before = page.navigations;
   await page.send("Page.reload", {});
-  await waitUntil(async () => settled(page, before), ctx.timeout, 0.05, "the reload");
+  await waitPageEvents(page, NAV_EVENTS, () => settled(page, before), ctx.timeout, 0.05, "the reload", (m, p) => isMainNavEvent(page, m, p));
   await page.refreshFrames();
   return new Result({ url: page.url }, page.url);
 }

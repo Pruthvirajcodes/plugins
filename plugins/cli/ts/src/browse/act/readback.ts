@@ -168,12 +168,17 @@ export function secretField(facts: Record<string, unknown>): boolean {
   return facts["tag"] === "input" && String(facts["type"] ?? "").toLowerCase() === "password";
 }
 
-export async function readBack(page: Page, element: Element, wanted: string, secret = false): Promise<Readback> {
-  let read: FieldRead;
+export async function readField(page: Page, element: Element, secret = false): Promise<FieldRead | null> {
   try {
-    read = fieldRead(asRecord(await page.call(READ_FIELD, [element, secret], { frame: element.frame, read: true })));
+    return fieldRead(asRecord(await page.call(READ_FIELD, [element, secret], { frame: element.frame, read: true })));
   } catch (error) {
     if (!(error instanceof BrowseError) || error instanceof ConnectionLost) throw error;
+    return null;
+  }
+}
+
+export function settleReadback(read: FieldRead | null, wanted: string): Readback {
+  if (read === null) {
     flag("fill_readback_unverified", true);
     return { status: "unverified", kind: "text", reason: "the field couldn't be read back", held: null };
   }
@@ -181,6 +186,17 @@ export async function readBack(page: Page, element: Element, wanted: string, sec
   if (judgedRead.status === "did_not_commit") flag("fill_readback_mismatch", true);
   if (judgedRead.status === "unverified") flag("fill_readback_unverified", true);
   return judgedRead;
+}
+
+export function heldPastTyped(read: FieldRead | null, wanted: string): boolean {
+  if (read === null || read.secret || read.value === null || wanted === "") return false;
+  const held = read.value;
+  if (held.length <= wanted.length || held.slice(0, wanted.length).toLowerCase() !== wanted.toLowerCase()) return false;
+  return judgeReadback(read, wanted).status === "did_not_commit";
+}
+
+export async function readBack(page: Page, element: Element, wanted: string, secret = false): Promise<Readback> {
+  return settleReadback(await readField(page, element, secret), wanted);
 }
 
 export function readbackNote(readback: Readback | null | undefined): string {

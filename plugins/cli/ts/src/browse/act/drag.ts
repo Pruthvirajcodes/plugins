@@ -316,7 +316,10 @@ export async function drag(page: Page, source: Element, target: Element, humaniz
         if (interception !== null) await interception.finish();
       }
     };
-    const needs = interception === null ? { mousedown: 1, mouseup: 1 } : { mousedown: 1, "dragend|mouseup": 1 };
+    const needs =
+      interception === null
+        ? { "mousedown|pointerdown": 1, "mouseup|pointerup": 1 }
+        : { "mousedown|pointerdown": 1, "dragend|mouseup|pointerup": 1 };
     try {
       await expectInput(page, source.frame, () => input.gesture("drag", run), needs, "The drag");
     } catch (error) {

@@ -69,6 +69,7 @@ export const MUTATING_METHODS: ReadonlySet<string> = new Set([
   "Page.navigate",
   "Page.reload",
   "Page.handleJavaScriptDialog",
+  "Page.setInterceptFileChooserDialog",
   "Page.addScriptToEvaluateOnNewDocument",
   "Page.removeScriptToEvaluateOnNewDocument",
   "Page.bringToFront",
@@ -275,6 +276,7 @@ export async function claimedAttach(browser: Browser, method: string, params?: C
   const link = browser.link;
   if (link !== null && !link.connected) throw new ConnectionLost();
   let attaching: Promise<CdpResult>;
+  let reserved: number | null = null;
   if (link === null) {
     attaching = browser[sendReserved](method, params, { session, timeout: null, signal: null });
   } else {
@@ -287,9 +289,15 @@ export async function claimedAttach(browser: Browser, method: string, params?: C
         "attaches_unanswered",
       );
     }
+    reserved = ident;
     attaching = browser[sendReserved](method, params, { session, timeout: null, signal: null }, ident);
   }
   type Outcome = { kind: "answered"; result: CdpResult } | { kind: "failed"; error: unknown } | { kind: "late"; error: Error };
+  let unsent = false;
+  const withdrawn = (error: Error): boolean => {
+    if (!unsent && link !== null && reserved !== null) unsent = link.withdraw(reserved, error);
+    return unsent;
+  };
   let stopTimer = () => {};
   let stopListening = () => {};
   const outcome = await new Promise<Outcome>((resolve) => {
@@ -299,17 +307,18 @@ export async function claimedAttach(browser: Browser, method: string, params?: C
     );
     const ms = timerMs(wait);
     if (ms !== null) {
-      stopTimer = later(ms, () =>
-        resolve({
-          kind: "late",
-          error: unknown
-            ? new OutcomeUnknown(`\`${method}\``, `Ardia didn't answer ${method} in ${formatG(wait)}s after it was sent`)
-            : new CdpTimeout(method, wait),
-        }),
-      );
+      stopTimer = later(ms, () => {
+        const timedOut = new CdpTimeout(method, wait);
+        const error = withdrawn(timedOut) || !unknown ? timedOut : new OutcomeUnknown(`\`${method}\``, `Ardia didn't answer ${method} in ${formatG(wait)}s after it was sent`);
+        resolve({ kind: "late", error });
+      });
     }
     if (signal !== null) {
-      const stop = () => resolve({ kind: "late", error: new Cancelled() });
+      const stop = () => {
+        const cancelled = new Cancelled();
+        withdrawn(cancelled);
+        resolve({ kind: "late", error: cancelled });
+      };
       signal.addEventListener("abort", stop, { once: true });
       stopListening = () => signal.removeEventListener("abort", stop);
     }
@@ -318,6 +327,7 @@ export async function claimedAttach(browser: Browser, method: string, params?: C
   stopListening();
   if (outcome.kind === "answered") return outcome.result;
   if (outcome.kind === "failed") throw outcome.error;
+  if (withdrawn(outcome.error)) throw outcome.error;
   attaching.then(
     (result) => detachUnclaimed(browser, result, session),
     () => {},

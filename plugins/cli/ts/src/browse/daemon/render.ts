@@ -38,6 +38,18 @@ const TEMP_ATTEMPTS = 100;
 export type Options = Record<string, unknown>;
 export type Answer = [number, string, string, Uint8Array?];
 
+export type ReadDelta = {
+  readKey: string;
+  origin: string;
+  content: string;
+  scope: string;
+  readTime: string;
+  emptyNote: string;
+  canDelta: boolean;
+  canRemember: boolean;
+  cap: number;
+};
+
 export class Result {
   failed = false;
   body: Uint8Array | null = null;
@@ -46,6 +58,7 @@ export class Result {
   outputCap: number | null = null;
   whole = false;
   lost: BrowseError | null = null;
+  readDelta: ReadDelta | null = null;
 
   constructor(
     readonly data: unknown = {},
@@ -342,7 +355,7 @@ export function encodeAnswer(
       : new BrowseError(`The answer was too large (${data.length} bytes, the limit is ${limit}); narrow it (snapshot -s, -d, --max-output)`);
   const [exit, shownOut, shownErr] = renderPlain({ json: asJson }, null, error);
   const given = fields.find(([key]) => key === "code")?.[1];
-  const kept = fields.filter(([key]) => key === "daemon" || key === "failed_step_command" || key === "metrics");
+  const kept = fields.filter(([key]) => key === "daemon" || key === "failed_step_command" || key === "metrics" || key === "req_id");
   const shownCode = error.code ?? (typeof given === "string" && given ? given : FAILED_WITHOUT_CODE);
   const fallback = (extra: [string, Value][]) =>
     Buffer.from(`${dumps(new Map<string, Value>([["exit", BigInt(exit)], ["out", shownOut], ["err", shownErr], ["code", shownCode], ...extra]), "spaced", true)}\n`, "utf8");
