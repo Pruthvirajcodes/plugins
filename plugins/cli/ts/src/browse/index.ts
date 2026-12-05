@@ -141,6 +141,20 @@ async function run(browse: string[], printer: Printer, call: Call, plugin: boole
   const [stripped, outPath] = taken;
   const secrets = new Secrets();
   if (plugin) return { status: printError(new BrowseError(message(UNAVAILABLE_WHY), REFUSED, UNAVAILABLE), asJson, secrets, printer, call) };
+  if (rest[0] === "stdio") {
+    if (rest.length > 1) return { status: printError(new BrowseError("Usage: ardia browse [options] stdio", 1, undefined, "usage_error"), asJson, secrets, printer, call) };
+    try {
+      const { runStdio } = await import("./stdio-client.ts");
+      return { status: await runStdio(found, secrets, call, python) };
+    } catch (error) {
+      if (handBackReason(error) !== undefined) throw error;
+      if (error instanceof BrowseError) return { status: printError(error, asJson, secrets, printer, call) };
+      if (error instanceof Usage) return { status: printError(new BrowseError(error.message, 1, undefined, "usage_error"), asJson, secrets, printer, call) };
+      if (error instanceof Refused) return { status: printError(new BrowseError(error.message, 1, undefined, "invalid_name"), asJson, secrets, printer, call) };
+      if (error instanceof PathError) return { status: printError(new BrowseError(error.message), asJson, secrets, printer, call) };
+      throw error;
+    }
+  }
   try {
     if (outPath !== null) {
       const given = ALIASES[rest[0] as string] ?? (rest[0] as string);

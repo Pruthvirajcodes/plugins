@@ -2075,7 +2075,7 @@ When `<key>.sock` doesn't answer, the client starts the session's daemon itself:
 (`ensureSession` in `ts/src/browse/serve.ts`, through `spawnDaemon` and `awaitDaemon` in `browse/daemon/spawn.ts`),
 with its config on stdin (`docs/browse-daemon-protocol.md`, Spawn), and waits up to 15 s for it to listen. A daemon
 that exits first or doesn't listen in time ends the command with `daemon_unreachable` (exit 2) and the reason ("the
-ardia browse daemon exited before it listened: <log tail>" or "didn't start in 15 s"). Telemetry records
+ardia browse daemon exited before it listened (<exit status or signal>; <lock file>): <log tail>" or "didn't start in 15 s"). Telemetry records
 `daemon_spawned` and `daemon_start_ms`. A side daemon for `busy_elsewhere` starts the same way. Plugin mode starts
 nothing until F1-early; then the same `awaitDaemon` call starts the plugin daemon, with no flusher and no other child.
 

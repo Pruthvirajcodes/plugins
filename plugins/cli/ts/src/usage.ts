@@ -33,13 +33,20 @@ function promptAllowed(): boolean {
   return !CI_ENV.some((name) => !["", "0", "false"].includes(lowered(name)));
 }
 
-function isTestContext(argv: string[]): boolean {
+function isTestContext(argv: string[], options?: UsageOptions): boolean {
   const tokens = leadingTokens(argv);
-  if (namesTestEndpoint(tokens) || TEST_ENDPOINT_ENV.some((name) => envSet(name) !== undefined)) return true;
-  const dataDir = dataDirArg(tokens) ?? envSet("ARDIA_DATA_DIR");
+  if (namesTestEndpoint(tokens)) return true;
+  if (options?.thinClient) {
+    if (options.testEndpoint) return true;
+  } else if (TEST_ENDPOINT_ENV.some((name) => envSet(name) !== undefined)) {
+    return true;
+  }
+  const dataDir = options?.thinClient ? options.dataRoot : (dataDirArg(tokens) ?? envSet("ARDIA_DATA_DIR"));
   if (dataDir === undefined) return false;
+  const installed = options?.thinClient ? options.installedRoot : installedDataDir();
+  if (installed === undefined) return true;
   try {
-    return realpath(expandUser(dataDir)) !== realpath(installedDataDir());
+    return realpath(expandUser(dataDir)) !== realpath(installed);
   } catch {
     return true;
   }
@@ -56,11 +63,11 @@ function dueForPrompt(state: JsonObject): boolean {
 }
 
 const CARRIED_FORWARD = [["skills.json"], [FOLDER, STATE]];
-let carried = false;
+const carriedTargets = new Set<string>();
 
 function carryForward(from: string, to: string): void {
-  if (carried) return;
-  carried = true;
+  if (carriedTargets.has(to)) return;
+  carriedTargets.add(to);
   for (const parts of CARRIED_FORWARD) {
     const target = join(to, ...parts);
     const source = join(from, ...parts);
@@ -153,8 +160,32 @@ export function note(state: JsonObject, name: string, status: number | bigint, a
   return true;
 }
 
-export function recordUsage(call: Call, status: number | bigint): void {
-  const where = recordingHome();
+export type UsageOptions = {
+  thinClient?: boolean | undefined;
+  promptAllowed?: boolean | undefined;
+  onPrompt?: (() => void) | undefined;
+  home?: string | undefined;
+  xdgDataHome?: string | undefined;
+  dataRoot?: string | undefined;
+  installedRoot?: string | undefined;
+  testEndpoint?: boolean | undefined;
+};
+
+function recordingHomeFor(options?: UsageOptions): string | undefined {
+  if (options?.thinClient) {
+    if (isDevBuild() || options.home === undefined) return undefined;
+    const mac = join(options.home, "Library", "Application Support", "Ardia", "CLI");
+    if (!LINUX) return purePath(mac);
+    const xdg = options.xdgDataHome && options.xdgDataHome.startsWith("/") ? options.xdgDataHome : join(options.home, ".local", "share");
+    const target = join(xdg, "ardia", "cli");
+    carryForward(mac, target);
+    return purePath(target);
+  }
+  return recordingHome();
+}
+
+export function recordUsage(call: Call, status: number | bigint, options?: UsageOptions): void {
+  const where = recordingHomeFor(options);
   if (where === undefined || NOT_RECORDED.includes(call.command)) return;
   const name = call.usageWord !== undefined ? `${call.command} ${call.usageWord}` : [call.command, call.subcommand].filter((part): part is string => part !== undefined && part !== "").join(" ");
   try {
@@ -177,8 +208,8 @@ export function recordUsage(call: Call, status: number | bigint): void {
     }
     const parsed = raw === undefined ? undefined : parse(raw, TELEMETRY_JSON_DEPTH);
     const state: JsonObject = parsed instanceof Map ? parsed : new Map();
-    const task = BigInt(status) === 0n && call.command === "browse" && TASK_COMMANDS.includes(call.subcommand ?? "") && !isTestContext(call.argv);
-    prompt = note(state, name, status, now(), task, promptAllowed());
+    const task = BigInt(status) === 0n && call.command === "browse" && TASK_COMMANDS.includes(call.subcommand ?? "") && !isTestContext(call.argv, options);
+    prompt = note(state, name, status, now(), task, options?.promptAllowed ?? promptAllowed());
     try {
       writePrivate(STATE, dir, utf8(dumps(state, "spaced")));
     } catch {}
@@ -189,6 +220,10 @@ export function recordUsage(call: Call, status: number | bigint): void {
     closeDir(dir);
   }
   if (prompt) {
+    if (options?.onPrompt !== undefined) {
+      options.onPrompt();
+      return;
+    }
     try {
       writeAll(2, `${STAR_PROMPT}\n`);
     } catch {}

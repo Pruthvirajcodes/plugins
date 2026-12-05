@@ -3,12 +3,15 @@
 # from beside itself (bin/ardia-libc.so), and esbuild (libexec/esbuild), the helper `ardia scripts` and userscripts
 # bundle with. No Python, no Rust: axe-core and every other asset are embedded in bin/ardia.
 #
-#   plugins/cli/scripts/build.sh <version> <out dir> [--platform macos-arm64|linux-x64] [--from <folder>]
+#   plugins/cli/scripts/build.sh <version> <out dir> [--platform macos-arm64|linux-x64] [--from <folder>] [--bun-only]
 #   plugins/cli/scripts/build.sh -h | --help
 #
-# Writes <out dir>/ardia-cli-<version>-<platform>.tar.gz and its .sha256 (sha256sum format). --from packs the bin and
+# Writes <out dir>/ardia-cli-<version>-<platform>.tar.gz and its .sha256 (sha256sum format). bin/ardia is the native
+# launcher and bin/ardia-core the Bun executable, with one build id; --bun-only (or ARDIA_BUN_ONLY=1) ships the Bun
+# executable alone as bin/ardia. --from packs the bin and
 # libexec folders of a folder built before (plugins/cli/build.sh's signed plugin folder) instead of building them, with
-# the same layout, after checking that its ardia says <version>. The platform defaults to
+# the same layout, after checking that its ardia (and ardia-core, when there is one) says <version> with one build
+# id. The platform defaults to
 # the host's (macos-arm64 on Apple silicon, linux-x64 on Linux x86_64) and must be the host's: the build runs the
 # program it made. Needs Bun 1.3.14 (on PATH or ~/.bun/bin/bun), a C compiler (xcrun clang on macOS, cc on Linux) and
 # the network for esbuild from npm, which is pinned by sha256 and npm's sha512 integrity and cached in
@@ -31,8 +34,11 @@ out=$2
 shift 2
 platform=
 from=
+bun_only=${ARDIA_BUN_ONLY:-}
+case $bun_only in ''|0) bun_only= ;; *) bun_only=1 ;; esac
 while [ $# -gt 0 ]; do
   case $1 in
+    --bun-only) bun_only=1; shift ;;
     --platform) [ $# -ge 2 ] || usage; platform=$2; shift 2 ;;
     --platform=*) platform=${1#--platform=}; shift ;;
     --from) [ $# -ge 2 ] || usage; from=$2; shift 2 ;;
@@ -82,6 +88,21 @@ fi
 
 cli_dir=$(cd "$(dirname "$0")/.." && pwd)
 
+build_ids() {
+  pattern=$(printf '%s' "$version" | sed 's/[.]/\\./g')
+  LC_ALL=C grep -a -o -E "$pattern\+[0-9a-f]{12}" "$1" | LC_ALL=C sort -u
+}
+
+check_pair() {
+  [ "$("$1/bin/ardia" --version)" = "ardia $version" ] || { echo "build.sh: the ardia in $2 doesn't say $version" >&2; exit 1; }
+  [ -e "$1/bin/ardia-core" ] || return 0
+  [ "$("$1/bin/ardia-core" --version)" = "ardia $version" ] || { echo "build.sh: the ardia-core in $2 doesn't say $version" >&2; exit 1; }
+  launcher_ids=$(build_ids "$1/bin/ardia")
+  core_ids=$(build_ids "$1/bin/ardia-core")
+  [ -n "$launcher_ids" ] && [ "$launcher_ids" = "$core_ids" ] \
+    || { echo "build.sh: the ardia and ardia-core in $2 are from different builds (ardia: ${launcher_ids:-none}, ardia-core: ${core_ids:-none})" >&2; exit 1; }
+}
+
 pack() {
   links=$(find "$root" -type l | head -n 5)
   [ -z "$links" ] || { echo "build.sh: the CLI has links, and Ardia refuses them: $links" >&2; exit 1; }
@@ -108,7 +129,7 @@ if [ -n "$from" ]; then
   mkdir "$root"
   cp -pR "$from/bin" "$from/libexec" "$root/"
   mkdir "$root/.leases"
-  [ "$("$root/bin/ardia" --version)" = "ardia $version" ] || { echo "build.sh: the ardia in $from doesn't say $version" >&2; exit 1; }
+  check_pair "$root" "$from"
   [ "$("$root/libexec/esbuild" --version)" = "$esbuild_version" ] || { echo "build.sh: the esbuild in $from doesn't run" >&2; exit 1; }
   pack
   exit 0
@@ -136,9 +157,10 @@ trap 'rm -rf "$work"' EXIT
 root=$work/ardia-cli-$version
 mkdir -p "$root/bin" "$root/libexec"
 
-PATH=$(dirname "$bun"):$PATH sh "$cli_dir/ts/scripts/build.sh" --version "$version" ${bun_target:+--target "$bun_target"} \
-  --out "$root/bin/ardia" >/dev/null
+PATH=$(dirname "$bun"):$PATH ARDIA_BUN_ONLY= sh "$cli_dir/ts/scripts/build.sh" --version "$version" ${bun_target:+--target "$bun_target"} \
+  --out "$root/bin/ardia" ${bun_only:+--bun-only} >/dev/null
 chmod 755 "$root/bin/ardia"
+[ -n "$bun_only" ] || chmod 755 "$root/bin/ardia-core"
 chmod 644 "$root/bin/ardia-libc.so"
 
 mkdir "$work/esbuild"
@@ -175,7 +197,7 @@ unset ARDIA_BROWSE_FOR_PLUGIN ARDIA_DATA_DIR
   || { echo "build.sh: bin/ardia browse doesn't run by itself ($smoke: $(cat "$work/smoke"))" >&2; exit 1; }
 rm -rf "$work/cli-home" "$work/no-ardia" "$work/smoke"
 mkdir "$root/.leases"
-[ "$("$root/bin/ardia" --version)" = "ardia $version" ] || { echo "build.sh: the built ardia doesn't say $version" >&2; exit 1; }
+check_pair "$root" "the build"
 [ ! -e "$root/python" ] || { echo "build.sh: the CLI has a python folder, and it ships no Python" >&2; exit 1; }
 elsewhere=$(awk 'NF >= 2 && $NF != "ts" { print $0 }' "$cli_dir/ts/assets/served.txt" | head -n 3)
 [ -z "$elsewhere" ] || { echo "build.sh: served.txt routes rows somewhere other than TypeScript: $elsewhere" >&2; exit 1; }

@@ -1,6 +1,7 @@
 import { afterAll, afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { type ChildProcess, spawn } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
@@ -16,6 +17,7 @@ import { closeFd } from "../../src/browse/paths.ts";
 import * as temptabs from "../../src/browse/state/temptabs.ts";
 import { dumps } from "../../src/json.ts";
 import { BUILT_LIBC } from "../libc-loaded.ts";
+import { writeSome } from "../../src/libc.ts";
 import { alive, ask, config, keyOf, lockHolder, PROGRAM, type Scratch, scratch, socketFile, staleSocket, start, until, quietWatchdog, D2_FIRST_PORT } from "./daemon-helpers.ts";
 
 setDefaultTimeout(120_000);
@@ -137,11 +139,14 @@ setTimeout(() => {}, 5000);`;
     const reader = fs.openSync(fifo, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
     const writer = fs.openSync(fifo, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK);
     const block = Buffer.alloc(4096, 0x78);
+    let filled = 0;
     for (;;) {
+      expect(filled).toBeLessThan(64 * 1024 * 1024);
       try {
-        fs.writeSync(writer, block);
-      } catch {
-        break;
+        filled += writeSome(writer, block);
+      } catch (error) {
+        if (Math.abs((error as NodeJS.ErrnoException).errno ?? 0) === os.constants.errno.EAGAIN) break;
+        throw error;
       }
     }
     const child = spawn(PROGRAM, ["daemon"], { stdio: ["pipe", writer, writer], detached: true });

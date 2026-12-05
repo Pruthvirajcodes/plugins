@@ -76,7 +76,7 @@ describe("plugins/cli/build.sh", () => {
             "set -eu",
             '[ -f "$1/plugin.json" ] && [ -f "$1/dist/main.js" ] || { echo "the folder isn\'t complete" >&2; exit 1; }',
             'for packed in "$(dirname "$1")"/cli-plugin-*; do [ ! -e "$packed" ] || { echo "packed before signing" >&2; exit 1; }; done',
-            "for macho in bin/ardia bin/ardia-libc.so libexec/esbuild; do printf '%s\\n' \"$macho\" >>\"$(dirname \"$1/$macho\")/signed-by-test\"; done",
+            "for macho in bin/ardia bin/ardia-core bin/ardia-libc.so libexec/esbuild; do printf '%s\\n' \"$macho\" >>\"$(dirname \"$1/$macho\")/signed-by-test\"; done",
             "",
           ].join("\n"),
           { mode: 0o755 },

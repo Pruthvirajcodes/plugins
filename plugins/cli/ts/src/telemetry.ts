@@ -47,6 +47,8 @@ export class Call {
   errorCode: string | undefined;
   readonly metrics = new Map<string, Value>();
   task = false;
+  thinStartupMs: number | undefined;
+  thinElapsedMs: number | undefined;
 
   constructor(readonly argv: string[]) {}
 
@@ -228,8 +230,8 @@ function wholeMs(value: number): bigint {
 }
 
 function timings(call: Call, into: [string, Value][]): void {
-  const elapsed = performance.now() - call.startedMs;
-  const startup = (call.startedAt - performance.timeOrigin / 1000) * 1000;
+  const elapsed = call.thinElapsedMs !== undefined ? call.thinElapsedMs : performance.now() - call.startedMs;
+  const startup = call.thinStartupMs !== undefined ? call.thinStartupMs : (call.startedAt - performance.timeOrigin / 1000) * 1000;
   for (const [key, value] of call.metrics) if (key !== "startup_ms" && key !== "total_ms") into.push([key, value]);
   if (startup >= 0 && startup <= MAX_MS) {
     into.push(["startup_ms", wholeMs(startup)], ["total_ms", wholeMs(startup + elapsed)]);
@@ -291,11 +293,66 @@ export function finish(call: Call, status: number | bigint, python: string | nul
   }
 }
 
+export type ThinFinishOptions = {
+  recordTelemetry: boolean;
+  promptAllowed: boolean;
+  dataRoot: string;
+  installedRoot?: string | undefined;
+  testEndpoint?: boolean | undefined;
+  home?: string | undefined;
+  xdgDataHome?: string | undefined;
+};
+
+function environmentForWithInstalled(root: string, installedRoot: string | undefined): string {
+  if (isDevBuild()) return "dev";
+  if (installedRoot === undefined) return "test";
+  try {
+    return realpath(installedRoot) === realpath(root) ? "production" : "test";
+  } catch {
+    return "test";
+  }
+}
+
+export function finishThin(call: Call, status: number | bigint, opts: ThinFinishOptions): boolean {
+  if (pluginMode()) return false;
+  let starPrompt = false;
+  recordUsage(call, status, {
+    thinClient: true,
+    promptAllowed: opts.promptAllowed,
+    home: opts.home,
+    xdgDataHome: opts.xdgDataHome,
+    dataRoot: opts.dataRoot,
+    installedRoot: opts.installedRoot,
+    testEndpoint: opts.testEndpoint,
+    onPrompt: () => {
+      starPrompt = true;
+    },
+  });
+  if (opts.recordTelemetry) {
+    const url = isDevBuild() ? undefined : LOGS_URL;
+    if (url !== undefined) {
+      const root = abspath(opts.dataRoot);
+      const target: Target = { root, url, environment: environmentForWithInstalled(root, opts.installedRoot) };
+      try {
+        recordForTarget(call, status, target, undefined, false, true);
+      } catch (error) {
+        if (!(error instanceof TooDeep)) throw error;
+      }
+    }
+  }
+  return starPrompt;
+}
+
 function record(call: Call, status: number | bigint, python: string | null, crash: Crash | undefined): void {
+  void python;
   const target = cliTarget(call.argv);
   if (target === undefined) return;
+  recordForTarget(call, status, target, crash, optedOut(), false);
+}
+
+function recordForTarget(call: Call, status: number | bigint, target: Target, crash: Crash | undefined, isOptedOut: boolean, cleanFlushEnv: boolean): void {
   const doc = readConsent(target.root);
-  const installId = optedOut() ? undefined : sharingId(doc);
+  const installId = isOptedOut ? undefined : sharingId(doc);
   const distinctId = installId ?? LOCAL_ONLY_ID;
   const session = sessionId(doc);
   const shaped: [string, [string, Value][]][] = [];
@@ -311,7 +368,7 @@ function record(call: Call, status: number | bigint, python: string | null, cras
     return;
   }
   const spooled = appendToSpool(target.root, records);
-  if (spooled !== undefined) startFlush(spooled, target);
+  if (spooled !== undefined) startFlush(spooled, target, process.execPath, cleanFlushEnv);
 }
 
 const EXCEPTION_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,60}$/;

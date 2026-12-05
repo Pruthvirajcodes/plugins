@@ -60,6 +60,21 @@ parity cases: each `ardia` call in `ts/tests/parity/cases` checked against its c
 Both need the built `ts/dist/ardia-ts`. No test needs Python. `ts/assets/plugin.schema.json` is ardia's published
 `docs/plugin.schema.json`; CI compares it with ardia main and fails when they differ, so copy it over.
 
+A test that feeds a child a fixed input passes it as `stdin: Buffer.from(...)` to `Bun.spawn` (or `input` to
+`spawnSync`), never `proc.stdin.write(...)` then `proc.stdin.end()`. Bun 1.3's FileSink keeps small writes in a
+userspace buffer, reports them as written, and `end()` can close the pipe before they reach it, so the child reads an
+empty stdin and EOF. A test that writes to a child over time spawns it with `Bun.spawn` and awaits
+`proc.stdin.flush()` after each write and before `end()`. The stdin of `node:child_process` in Bun wraps the same
+FileSink in a stream that has no `flush()` method, so it can't be fed safely this way.
+
+Nothing passes `"pipe"` past stdio 2 to `node:child_process` (`stdio: [.., .., .., "pipe"]`, `child.stdio[3]`). Bun 1.3
+wraps that descriptor in a socket that closes it, and its subprocess closes the same number again when it's garbage
+collected, by which time the number belongs to something else: a folder, a socket, Bun's own kqueue.
+`tests/no-extra-child-pipes.test.ts` parses every file under `ts/src` and `ts/tests` with the TypeScript compiler and
+fails on a `stdio` option whose array has `"pipe"` past index 2, or on `stdio[3]` and later read as `.stdio[n]`,
+`.stdio?.[n]` or `["stdio"][n]`. To hand a child a descriptor past 2, redirect it from one of 0-2 in a shell, with the
+program as the shell's `$0`: `sh -c 'exec "$0" daemon 3>&1 1>&2' /path/to/ardia-core`.
+
 The command and Ardia talk over the control socket, whose protocol both sides check at `hello`
 (`ts/src/protocol.ts` `PROTOCOL`, `MIN_APP_PROTOCOL`; ardia's `automationMethods.ts` `PROTOCOL`,
 `MIN_CLIENT_PROTOCOL`): raise your minimum when you need the other side's newer behaviour, and the mismatch says which

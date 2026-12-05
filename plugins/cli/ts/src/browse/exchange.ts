@@ -27,6 +27,8 @@ const connectSocket = bunConnect as unknown as (options: { fd: number; allowHalf
 
 export type FrameState = "never-started" | "partial" | "fully-sent";
 
+const SENT = new Uint8Array(0);
+
 export class OutgoingFrame {
   state: FrameState = "never-started";
 
@@ -58,7 +60,14 @@ export class Link {
   socket: Socket | undefined;
   onChunk: ((chunk: Uint8Array) => void) | undefined;
   onEnd: ((failure?: string) => void) | undefined;
+  onDrained: (() => void) | undefined;
   private readonly writeQueue: OutgoingFrame[] = [];
+
+  get queuedBytes(): number {
+    let total = 0;
+    for (const frame of this.writeQueue) total += frame.bytes.length;
+    return total;
+  }
 
   wake(): void {
     this.waking?.();
@@ -118,13 +127,24 @@ export class Link {
       if (wrote < head.bytes.length) {
         if (wrote > 0) head.state = "partial";
         head.bytes = head.bytes.subarray(wrote);
+        if (wrote > 0) this.onDrained?.();
         return;
       }
       head.state = "fully-sent";
+      head.bytes = SENT;
       this.writeQueue.shift();
       head.flushed?.();
     }
     this.wake();
+    this.onDrained?.();
+  }
+
+  pause(): void {
+    this.socket?.pause();
+  }
+
+  resume(): void {
+    this.socket?.resume();
   }
 
   destroy(): void {
