@@ -546,7 +546,7 @@ describe("Wave 29: direct thin-client daemon spawn and deferred command load", (
     });
 
     try {
-      const orderRes = await new Promise<{ code: number; lines: string[] }>((resolve) => {
+      const orderRes = await new Promise<{ code: number; lines: string[] }>((resolve, reject) => {
         const child = spawn(BIN, ["browse", "--port", String(cdp.port), "--session", "ord1", "stdio"], {
           env: { ...process.env, ...env },
           stdio: ["pipe", "pipe", "pipe"],
@@ -570,7 +570,15 @@ describe("Wave 29: direct thin-client daemon spawn and deferred command load", (
             if (stage === 0 && lines.length === 1) {
               stage = 1;
               child.stdin.write(`${JSON.stringify({ id: 3, argv: ["open", "https://c.test"] })}\n`);
-              void listenPrivate(mockServer, sockPath).then(() => locker.stdin.end());
+              listenPrivate(mockServer, sockPath).then(
+                () => locker.stdin.end(),
+                (error: unknown) => {
+                  clearTimeout(timer);
+                  killChild();
+                  killLocker();
+                  reject(error);
+                },
+              );
             } else if (stage === 1 && lines.length === 3) {
               child.stdin.end();
             }

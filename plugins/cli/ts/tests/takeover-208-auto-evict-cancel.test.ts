@@ -6,7 +6,7 @@ import "./libc-loaded.ts";
 import { splitGlobals } from "../src/browse/args.ts";
 import { closeFd, takeLock } from "../src/browse/paths.ts";
 import { openPersistentSession } from "../src/browse/serve.ts";
-import { AUTO_SESSION_CAP, openBrowseDir, readRegistry, writeRegistry } from "../src/browse/session.ts";
+import { AUTO_SESSION_CAP, type AutoRegistry, freshToken, openBrowseDir, readRegistry, useAutoSession, withoutClaim, withoutSession, writeRegistry } from "../src/browse/session.ts";
 import { closeDir } from "../src/privatefs.ts";
 import { Secrets } from "../src/redact.ts";
 import { Call } from "../src/telemetry.ts";
@@ -28,7 +28,7 @@ async function until(check: () => boolean, ms: number, what: string): Promise<vo
   }
 }
 
-type Victim = { root: string; victim: string; keys: string[]; asked: () => number; hangUps: () => number };
+type Victim = { root: string; victim: string; keys: string[]; asked: () => number; tokens: () => string[]; hangUps: () => number };
 
 async function fullOfAutomaticSessions(): Promise<Victim> {
   const root = fs.realpathSync(fs.mkdtempSync(path.join("/tmp", "ardia-t208-evict-")));
@@ -73,7 +73,14 @@ async function fullOfAutomaticSessions(): Promise<Victim> {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
-  return { root, victim, keys, asked: () => asked.join("").split('"close"').length - 1, hangUps: () => closes };
+  return {
+    root,
+    victim,
+    keys,
+    asked: () => asked.join("").split('"close"').length - 1,
+    tokens: () => [...asked.join("").matchAll(/"evict_token":\s*"(\d+)"/g)].map((match) => match[1] as string),
+    hangUps: () => closes,
+  };
 }
 
 function registryOf(root: string) {
@@ -106,7 +113,7 @@ test("a startup cancelled while it evicts the least recently used automatic sess
 });
 
 test("a startup retried right after a cancelled one waits for its cleanup, then keeps its own registry entry and eviction reservation", async () => {
-  const { root, victim, keys, asked, hangUps } = await fullOfAutomaticSessions();
+  const { root, victim, keys, asked, tokens, hangUps } = await fullOfAutomaticSessions();
   const { found } = splitGlobals(["--port", "9", "--data-dir", root, "stdio"]);
   const session = await openPersistentSession(found, new Secrets(), new Call(["stdio"]), null);
   const first = new AbortController();
@@ -115,8 +122,7 @@ test("a startup retried right after a cancelled one waits for its cleanup, then 
     (error: unknown) => error,
   );
   await until(() => asked() === 1, 10_000, "the first startup's eviction to ask the victim to close");
-  const firstToken = (registryOf(root).reserved ?? {})[victim];
-  expect(firstToken).toBeDefined();
+  expect(String((registryOf(root).reserved ?? {})[victim])).toBe(tokens()[0] as string);
   first.abort();
   expect(String(await firstConnect)).toContain("cancelled");
   const second = new AbortController();
@@ -138,10 +144,80 @@ test("a startup retried right after a cancelled one waits for its cleanup, then 
   await Bun.sleep(50);
   const registry = registryOf(root);
   expect(Object.keys(registry.sessions).filter((key) => !keys.includes(key)).length).toBe(1);
-  const secondToken = (registry.reserved ?? {})[victim];
-  expect(secondToken).toBeDefined();
-  expect(secondToken).not.toBe(firstToken);
+  expect(tokens().length).toBe(2);
+  expect(String((registry.reserved ?? {})[victim])).toBe(tokens()[1] as string);
   second.abort();
   expect(String(await secondConnect)).toContain("cancelled");
   await until(() => hangUps() === 2, 2_000, "the second abandoned eviction to hang up");
+});
+
+test("an independent caller for the same automatic session waits while another caller's eviction is pending, instead of using its provisional entry", async () => {
+  const { root, keys, asked } = await fullOfAutomaticSessions();
+  const { found } = splitGlobals(["--port", "9", "--data-dir", root, "stdio"]);
+  const first = await openPersistentSession(found, new Secrets(), new Call(["stdio"]), null);
+  const other = await openPersistentSession(found, new Secrets(), new Call(["stdio"]), null);
+  const firstStop = new AbortController();
+  const otherStop = new AbortController();
+  cleanups.push(() => {
+    firstStop.abort();
+    otherStop.abort();
+  });
+  const firstConnect = first.connect(firstStop.signal).then(
+    () => "connected",
+    (error: unknown) => String(error),
+  );
+  await until(() => asked() === 1, 10_000, "the first caller's eviction to ask the victim to close");
+  let otherOutcome = "pending";
+  const otherConnect = other.connect(otherStop.signal).then(
+    () => (otherOutcome = "connected"),
+    (error: unknown) => (otherOutcome = String(error)),
+  );
+  await Bun.sleep(300);
+  expect(otherOutcome).toBe("pending");
+  expect(asked()).toBe(1);
+  const own = Object.keys(registryOf(root).sessions).filter((key) => !keys.includes(key));
+  expect(own.length).toBe(1);
+  expect(Object.hasOwn(registryOf(root).claims ?? {}, own[0] as string)).toBe(true);
+  firstStop.abort();
+  expect(await firstConnect).toContain("cancelled");
+  await until(() => asked() === 2, 10_000, "the waiting caller to run its own eviction once the first one's claim is gone");
+  expect(otherOutcome).toBe("pending");
+  otherStop.abort();
+  await otherConnect;
+  expect(otherOutcome).toContain("cancelled");
+  await until(() => Object.keys(registryOf(root).claims ?? {}).length === 0, 2_000, "every claim to be released");
+});
+
+test("a fresh token never repeats one the registry still holds, even when only one value is left in its second", () => {
+  const now = 1_800_000_000;
+  const taken = Array.from({ length: 999 }, (_, index) => now * 1000 + index);
+  expect(freshToken(now, taken)).toBe(now * 1000 + 999);
+  const many = new Set<number>();
+  for (let round = 0; round < 500; round += 1) many.add(freshToken(now, many));
+  expect(many.size).toBe(500);
+});
+
+test("a claim belongs to the caller that made it: a same-key caller waits on it, and only the owner's cleanup removes the entry", () => {
+  const now = 1_800_000_000;
+  const keys = Array.from({ length: AUTO_SESSION_CAP }, (_, index) => `k-${index}`);
+  const live = new Set(keys);
+  const full: AutoRegistry = { sessions: Object.fromEntries(keys.map((key, index) => [key, now - 500 + index])), evicted: {}, reserved: {}, claims: {} };
+  const first = useAutoSession(full, "mine", now, (key) => live.has(key));
+  expect(first.evict.length).toBe(1);
+  expect(first.claim).not.toBeNull();
+  const claim = first.claim as number;
+  expect(first.registry.claims?.["mine"]).toBe(claim);
+  const second = useAutoSession(first.registry, "mine", now, (key) => live.has(key));
+  expect(second.pending).toBe(true);
+  expect(second.registry).toBe(first.registry);
+  expect(withoutSession(first.registry, "mine", claim + 1)).toBe(first.registry);
+  const cleaned = withoutSession(first.registry, "mine", claim);
+  expect(Object.hasOwn(cleaned.sessions, "mine")).toBe(false);
+  expect(Object.hasOwn(cleaned.claims ?? {}, "mine")).toBe(false);
+  const admitted = withoutClaim(first.registry, "mine", claim);
+  expect(Object.hasOwn(admitted.sessions, "mine")).toBe(true);
+  expect(Object.hasOwn(admitted.claims ?? {}, "mine")).toBe(false);
+  expect(useAutoSession(admitted, "mine", now, (key) => live.has(key)).pending).toBe(false);
+  const expired = useAutoSession(first.registry, "mine", now + 1000, (key) => live.has(key));
+  expect(expired.pending).toBe(false);
 });

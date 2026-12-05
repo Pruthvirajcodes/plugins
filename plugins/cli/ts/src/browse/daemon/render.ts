@@ -334,31 +334,39 @@ export function joinedBatch(out: string, closed: string, options: Options): stri
 const NEEDS_ESCAPE = /[\u0000-\u001f"\\\ud800-\udfff]/;
 
 export function jsonStringBytes(text: string): number {
-  const bytes = Buffer.byteLength(text, "utf8") + 2;
-  if (!NEEDS_ESCAPE.test(text)) return bytes;
-  let extra = 0;
+  if (!NEEDS_ESCAPE.test(text)) return Buffer.byteLength(text, "utf8") + 2;
+  let total = 2;
   for (let index = 0; index < text.length; index += 1) {
     const unit = text.charCodeAt(index);
-    if (unit === 0x0a || unit === 0x0d || unit === 0x09 || unit === 0x08 || unit === 0x0c || unit === 0x22 || unit === 0x5c) extra += 1;
-    else if (unit < 0x20) extra += 5;
-    else if (isHigh(unit) && !isLow(text.charCodeAt(index + 1))) extra += 3;
+    if (unit === 0x0a || unit === 0x0d || unit === 0x09 || unit === 0x08 || unit === 0x0c || unit === 0x22 || unit === 0x5c) total += 2;
+    else if (unit < 0x20) total += 6;
+    else if (unit < 0x80) total += 1;
+    else if (unit < 0x800) total += 2;
+    else if (isHigh(unit) && isLow(text.charCodeAt(index + 1))) {
+      total += 4;
+      index += 1;
+    } else if (isHigh(unit) || isLow(unit)) total += 6;
+    else total += 3;
   }
-  return bytes + extra;
+  return total;
 }
 
-const FLOOR_ADJUSTED = /[\u0000-\u001f"\\\uffff]/;
+const FLOOR_ADJUSTED = /[\u0000-\u001f"\\\ud800-\udfff\uffff]/;
 
 export function jsonFloorBytes(text: string): number {
-  const bytes = Buffer.byteLength(text, "utf8");
-  if (!FLOOR_ADJUSTED.test(text)) return bytes;
-  let extra = 0;
+  if (!FLOOR_ADJUSTED.test(text)) return Buffer.byteLength(text, "utf8");
+  let total = 0;
   for (let index = 0; index < text.length; index += 1) {
     const unit = text.charCodeAt(index);
-    if (unit === 0x0a || unit === 0x0d || unit === 0x09 || unit === 0x08 || unit === 0x0c || unit === 0x22 || unit === 0x5c) extra += 1;
-    else if (unit < 0x20) extra += 5;
-    else if (unit === SPLIT && index > 0 && isHigh(text.charCodeAt(index - 1))) extra -= 3;
+    if (unit === 0x0a || unit === 0x0d || unit === 0x09 || unit === 0x08 || unit === 0x0c || unit === 0x22 || unit === 0x5c) total += 2;
+    else if (unit < 0x20) total += 6;
+    else if (unit < 0x80) total += 1;
+    else if (unit < 0x800) total += 2;
+    else if (isHigh(unit) || isLow(unit)) total += 2;
+    else if (unit === SPLIT && index > 0 && isHigh(text.charCodeAt(index - 1))) total += 0;
+    else total += 3;
   }
-  return bytes + extra;
+  return total;
 }
 
 export function jsonValueBytes(value: Value): number {

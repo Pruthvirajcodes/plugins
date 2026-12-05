@@ -244,21 +244,44 @@ describe("a reply's floor counts the JSON escapes every encoding makes", () => {
     expect(refused["req_id"]).toBe(7);
   });
 
-  test("the floor is never above the encoded reply, lone surrogates and their stripped separators included", () => {
+  test("the floor is never above the encoded reply and the estimate never below it, lone surrogates and their stripped separators included", () => {
     const alphabet = ["a", "é", "\u0001", "\n", '"', "\\", "\ud800", "\udbff", "\udc00", "\uffff", "😀", "\u0085", "\u007f"];
     let seed = 12345;
     const next = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff);
     const empty = encodeAnswer(0, "", "", [], 1 << 30).length;
     const over: string[] = [];
+    const under: string[] = [];
     for (let round = 0; round < 20_000; round += 1) {
       let text = "";
       const length = next() % 14;
       for (let index = 0; index < length; index += 1) text += alphabet[next() % alphabet.length];
       const body = encodeAnswer(0, text, "", [], 1 << 30).length - empty;
       if (replyFloorBytes(text, "", []) > body) over.push(JSON.stringify(text));
+      const fields: [string, Value][] = [["req_id", 7n], ["code", text]];
+      if (replyBytes(1, text, text, fields) < encodeAnswer(1, text, text, fields, 1 << 30).length) under.push(JSON.stringify(text));
     }
     expect(over.slice(0, 5)).toEqual([]);
-    expect(replyFloorBytes("\ud800\uffff\udc00", "", [])).toBeLessThanOrEqual(encodeAnswer(0, "\ud800\uffff\udc00", "", [], 1 << 30).length - empty);
+    expect(under.slice(0, 5)).toEqual([]);
+  });
+
+  test("surrogates are sized the same on every platform, whatever Buffer.byteLength makes of a lone one", () => {
+    expect(replyFloorBytes("\ud800\uffff\udc00", "", [])).toBe(4);
+    expect(replyFloorBytes("\ud800\udc00", "", [])).toBe(4);
+    expect(replyFloorBytes("\udbff", "", [])).toBe(2);
+    expect(replyFloorBytes("\udc00", "", [])).toBe(2);
+    expect(replyFloorBytes("\uffff", "", [])).toBe(3);
+    expect(replyBytes(0, "\udc00", "", []) - replyBytes(0, "", "", [])).toBe(6);
+    expect(replyBytes(0, "\ud800\udc00", "", []) - replyBytes(0, "", "", [])).toBe(4);
+    const empty = encodeAnswer(0, "", "", [], 1 << 30).length;
+    for (const text of [
+      ' 😀\n\udc00"\udbff\r\udbff\uffff\udc00\na',
+      "é\u0001\r\udbff\ud800😀\udbff\ud800\uffff\udc00",
+      '\ud800\uffff\udc00\u0001é  \\"😀',
+      "😀a\ud800a\udbff\uffff\udc00\udbfféa",
+      '\ud800\u0001\uffff\udbff\uffff\udc00\ud800"',
+    ]) {
+      expect(replyFloorBytes(text, "", [])).toBeLessThanOrEqual(encodeAnswer(0, text, "", [], 1 << 30).length - empty);
+    }
   });
 
   test("a reply whose escaped encoding fits is still sent whole", () => {

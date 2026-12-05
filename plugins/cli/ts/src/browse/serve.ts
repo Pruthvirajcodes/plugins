@@ -14,7 +14,7 @@ import { loadAnswer } from "./pyjson.ts";
 import type { Secrets } from "../redact.ts";
 import { agentEnv, endpointChoice, endpointKey, envSession, namespaceName, optionsFrom, rootOf, sessionKey, sessionName, sessionOwner, splitUrl, urlsWithSecrets } from "./request.ts";
 import { closeDir } from "../privatefs.ts";
-import { AUTO_SESSION_CAP, checkSocket, deriveAutoSession, EVICT_TOKEN, withoutSession, NoDaemon, openBrowseDir, osFailure, type Reservation, reservationHolds, resetNotice, settleEviction, useAutoSession, withRegistry } from "./session.ts";
+import { AUTO_SESSION_CAP, checkSocket, deriveAutoSession, EVICT_TOKEN, withoutClaim, withoutSession, NoDaemon, openBrowseDir, osFailure, type Reservation, reservationHolds, resetNotice, settleEviction, useAutoSession, withRegistry } from "./session.ts";
 import { lockHeld } from "./paths.ts";
 import { truthy as argTruthy } from "./args.ts";
 import { awaitDaemon, type DaemonChoice, DaemonDidNotStart, spawnDaemon } from "./daemon/spawn.ts";
@@ -274,24 +274,48 @@ export async function claimAutoSession(root: string, namespace: string, keySourc
   return (await autoSession(root, namespace, keySource, timeout, call, id, signal)) as Auto;
 }
 
+const CLAIM_POLL_MS = 25;
+
+function claimWait(signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new BrowseError("cancelled", 130, "interrupted"));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new BrowseError("cancelled", 130, "interrupted"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, CLAIM_POLL_MS);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 async function autoSession(root: string, namespace: string, keySource: string, timeout: Value, call: Call, given: string | null = null, signal?: AbortSignal): Promise<Auto | null> {
   if (signal?.aborted) throw new BrowseError("cancelled", 130, "interrupted");
   const id = given ?? deriveAutoSession(process.cwd());
   if (id === null) return null;
   const daemonKey = sessionKey(namespace, keySource, id);
   const now = () => Math.trunc(Date.now() / 1000);
-  const claimedAt = now();
-  const dir = openBrowseDir(root);
-  const live = (key: string) => lockHeld(`${key}.lock`, dir.fd);
-  let used: { reset: boolean; evict: Reservation[]; overCap: boolean } | null;
-  try {
-    used = registryIn(root, (registry) => {
-      const next = useAutoSession(registry, daemonKey, claimedAt, live);
-      return { registry: next.registry, value: { reset: next.reset, evict: next.evict, overCap: next.overCap } };
-    });
-  } finally {
-    closeDir(dir);
+  let used: { reset: boolean; evict: Reservation[]; overCap: boolean; pending: boolean; claim: number | null } | null;
+  for (;;) {
+    const dir = openBrowseDir(root);
+    const live = (key: string) => lockHeld(`${key}.lock`, dir.fd);
+    try {
+      used = registryIn(root, (registry) => {
+        const next = useAutoSession(registry, daemonKey, now(), live);
+        return { registry: next.pending ? null : next.registry, value: { reset: next.reset, evict: next.evict, overCap: next.overCap, pending: next.pending, claim: next.claim } };
+      });
+    } finally {
+      closeDir(dir);
+    }
+    if (!used?.pending) break;
+    await claimWait(signal);
   }
+  const claim = used?.claim ?? null;
   if (used?.overCap) {
     throw new BrowseError(
       `All ${AUTO_SESSION_CAP} automatic sessions are open and none can be closed right now (they're starting or busy); wait a moment, close one with \`ardia browse close\`, or name a session with --session`,
@@ -305,7 +329,7 @@ async function autoSession(root: string, namespace: string, keySource: string, t
     const victim = victims[index] as Reservation;
     if (signal?.aborted) {
       for (const rest of victims.slice(index)) registryIn(root, (registry) => ({ registry: settleEviction(registry, rest, false, now()), value: null }));
-      registryIn(root, (registry) => ({ registry: withoutSession(registry, daemonKey, claimedAt), value: null }));
+      registryIn(root, (registry) => ({ registry: withoutSession(registry, daemonKey, claim), value: null }));
       throw new BrowseError("cancelled", 130, "interrupted");
     }
     const stillReserved = registryIn(root, (registry) => ({ registry: null, value: reservationHolds(registry, victim.id, victim.token, now()) }));
@@ -314,17 +338,18 @@ async function autoSession(root: string, namespace: string, keySource: string, t
     registryIn(root, (registry) => ({ registry: settleEviction(registry, victim, closed, now()), value: null }));
   }
   if (signal?.aborted) {
-    registryIn(root, (registry) => ({ registry: withoutSession(registry, daemonKey, claimedAt), value: null }));
+    registryIn(root, (registry) => ({ registry: withoutSession(registry, daemonKey, claim), value: null }));
     throw new BrowseError("cancelled", 130, "interrupted");
   }
   if (refused) {
-    registryIn(root, (registry) => ({ registry: withoutSession(registry, daemonKey, claimedAt), value: null }));
+    registryIn(root, (registry) => ({ registry: withoutSession(registry, daemonKey, claim), value: null }));
     throw new BrowseError(
       `All ${AUTO_SESSION_CAP} automatic sessions are open and the least recently used one is still busy, so no new session was started; try again, or name a session with --session`,
       1,
       "session_busy",
     );
   }
+  if (claim !== null) registryIn(root, (registry) => ({ registry: withoutClaim(registry, daemonKey, claim), value: null }));
   call.metrics.set("session_auto", true);
   const reset = used?.reset ?? false;
   if (reset) call.metrics.set("session_reset", true);
