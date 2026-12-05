@@ -346,6 +346,20 @@ export function jsonStringBytes(text: string): number {
   return bytes + extra;
 }
 
+const ALWAYS_ESCAPED = /[\u0000-\u001f"\\]/;
+
+export function jsonFloorBytes(text: string): number {
+  const bytes = Buffer.byteLength(text, "utf8");
+  if (!ALWAYS_ESCAPED.test(text)) return bytes;
+  let extra = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const unit = text.charCodeAt(index);
+    if (unit === 0x0a || unit === 0x0d || unit === 0x09 || unit === 0x08 || unit === 0x0c || unit === 0x22 || unit === 0x5c) extra += 1;
+    else if (unit < 0x20) extra += 5;
+  }
+  return bytes + extra;
+}
+
 export function jsonValueBytes(value: Value): number {
   if (value === null || value === true || value === false) return 5;
   if (typeof value === "bigint") return value.toString().length;
@@ -369,8 +383,8 @@ export function replyBytes(code: number, out: string, err: string, fields: reado
 }
 
 export function replyFloorBytes(out: string, err: string, fields: readonly [string, Value][], bodyLength: number | null = null): number {
-  let total = Buffer.byteLength(out, "utf8") + Buffer.byteLength(err, "utf8");
-  for (const [, value] of fields) if (typeof value === "string") total += Buffer.byteLength(value, "utf8");
+  let total = jsonFloorBytes(out) + jsonFloorBytes(err);
+  for (const [, value] of fields) if (typeof value === "string") total += jsonFloorBytes(value);
   if (bodyLength !== null) total += Math.ceil(bodyLength / 3) * 4;
   return total;
 }
@@ -385,9 +399,7 @@ export function encodeAnswer(
   asJson = false,
   presized = 0,
 ): Buffer {
-  let floor = Buffer.byteLength(out, "utf8") + Buffer.byteLength(err, "utf8");
-  for (const [, value] of fields) if (typeof value === "string") floor += Buffer.byteLength(value, "utf8");
-  floor = Math.max(floor, presized);
+  const floor = Math.max(replyFloorBytes(out, err, fields), presized);
   let size = floor;
   if (floor <= limit) {
     const answer = new Map<string, Value>([["exit", BigInt(code)], ["out", out], ["err", err], ...fields]);

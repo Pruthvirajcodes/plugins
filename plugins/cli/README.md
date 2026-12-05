@@ -63,8 +63,9 @@ Both need the built `ts/dist/ardia-ts`. No test needs Python. `ts/assets/plugin.
 A test that feeds a child a fixed input passes it as `stdin: Buffer.from(...)` to `Bun.spawn` (or `input` to
 `spawnSync`), never `proc.stdin.write(...)` then `proc.stdin.end()`. Bun 1.3's FileSink keeps small writes in a
 userspace buffer, reports them as written, and `end()` can close the pipe before they reach it, so the child reads an
-empty stdin and EOF. The stdin of `node:child_process` in Bun is the same FileSink. A test that writes to a child over
-time awaits `proc.stdin.flush()` after each write and before `end()`.
+empty stdin and EOF. A test that writes to a child over time spawns it with `Bun.spawn` and awaits
+`proc.stdin.flush()` after each write and before `end()`. The stdin of `node:child_process` in Bun wraps the same
+FileSink in a stream that has no `flush()` method, so it can't be fed safely this way.
 
 Nothing passes `"pipe"` past stdio 2 to `node:child_process` (`stdio: [.., .., .., "pipe"]`, `child.stdio[3]`). Bun 1.3
 wraps that descriptor in a socket that closes it, and its subprocess closes the same number again when it's garbage

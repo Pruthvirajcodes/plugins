@@ -514,21 +514,20 @@ bool stdio_handle_input_line(
     buf_free(&wire);
     goto cleanup;
   }
+  slots[free_idx].cut_requested = false;
+  slots[free_idx].cancel_sent = false;
   if (defer_send) {
     slots[free_idx].pending_wire = wire.data;
     slots[free_idx].pending_wire_len = wire.len;
     slots[free_idx].pending_wire_cap = wire.cap;
     slots[free_idx].frame_queued = false;
-    slots[free_idx].cut_requested = false;
     slots[free_idx].frame_started = false;
-    slots[free_idx].cancel_sent = false;
     wire.data = NULL;
     wire.len = 0;
   } else {
     size_t frame_start = daemon_out->len;
     stdio_adopt_or_append(daemon_out, wire.data, wire.len, wire.cap);
     stdio_frame_queued(&slots[free_idx], frame_start, daemon_out->len);
-    slots[free_idx].cancel_sent = false;
     wire.data = NULL;
     wire.len = 0;
     wire.cap = 0;

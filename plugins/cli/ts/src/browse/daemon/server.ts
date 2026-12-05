@@ -1595,6 +1595,7 @@ export class Outbound {
   dead = false;
   pressured = false;
   private readonly waiting: Queued[] = [];
+  private readonly lifetime = new AbortController().signal;
   private writing = false;
   private deadline: unknown = null;
 
@@ -1614,13 +1615,26 @@ export class Outbound {
 
   write(data: Buffer, admitted?: Admitted): Promise<void> {
     if (this.dead || this.socket.destroyed) return Promise.reject(new Gone());
-    const limits = this.budget.limits();
     const covered = admitted !== undefined && admitted.bytes >= data.length;
     admitted?.release();
-    if (!covered && (this.queued + this.reserved + data.length > limits.connection || !this.budget.makeRoom(this, data.length))) {
-      if (!this.holdsAdmitted()) this.drop();
-      return Promise.reject(new Gone());
+    if (!covered && !this.roomFor(data.length)) {
+      const limits = this.budget.limits();
+      if (!this.holdsAdmitted() || data.length > Math.min(limits.connection, limits.daemon)) {
+        this.drop();
+        return Promise.reject(new Gone());
+      }
+      return this.budget.until(() => this.roomFor(data.length), this.lifetime, this).then(() => this.enqueue(data, false));
     }
+    return this.enqueue(data, covered);
+  }
+
+  private roomFor(bytes: number): boolean {
+    return this.queued + this.reserved + bytes <= this.budget.limits().connection && this.budget.makeRoom(this, bytes);
+  }
+
+  private enqueue(data: Buffer, covered: boolean): Promise<void> {
+    if (this.dead || this.socket.destroyed) return Promise.reject(new Gone());
+    const limits = this.budget.limits();
     this.queued += data.length;
     if (covered) this.admittedQueued += data.length;
     this.budget.total += data.length;

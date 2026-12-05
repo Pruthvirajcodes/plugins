@@ -175,12 +175,13 @@ describe("cancelling the last request waiting on a daemon start ends that start"
         stdout.push(decoder.decode(value, { stream: true }));
       }
     })();
-    const replies = () =>
-      stdout
-        .join("")
+    const replies = (includeTail = false) => {
+      const text = stdout.join("");
+      return (includeTail ? text : text.slice(0, text.lastIndexOf("\n") + 1))
         .split("\n")
         .filter((line) => line.trim() !== "")
         .map((line) => JSON.parse(line) as Record<string, unknown>);
+    };
     proc.stdin.write(`${JSON.stringify({ id: "a", argv: ["get", "title"] })}\n`);
     await proc.stdin.flush();
     expect(await until(() => lines().includes("started 1"), 10_000)).toBe(true);
@@ -193,7 +194,7 @@ describe("cancelling the last request waiting on a daemon start ends that start"
     await pump.catch(() => {});
     const stderr = await new Response(proc.stderr).text().catch(() => "");
     if (!answered) throw new Error(`b was never answered (connect log ${JSON.stringify(lines())}, stdout ${JSON.stringify(stdout.join(""))}): ${stderr}`);
-    const byId = new Map(replies().map((reply) => [reply["id"], reply]));
+    const byId = new Map(replies(true).map((reply) => [reply["id"], reply]));
     expect(byId.get("a")).toMatchObject({ ok: false, exit: 130, code: "interrupted" });
     expect(byId.get("b")).toMatchObject({ ok: true, exit: 0 });
     expect(lines()).toEqual(["started 1", "aborted", "started 2"]);

@@ -34,7 +34,7 @@ sys.stdout.write("ready\n")
 sys.stdout.flush()
 conn, _ = server.accept()
 report("connected")
-if mode == "hold":
+if mode in ("hold", "hold-again"):
     while len(received) < hold_bytes:
         chunk = conn.recv(min(65536, hold_bytes - len(received)))
         if not chunk:
@@ -60,3 +60,21 @@ while True:
         report("reading")
 conn.close()
 report("closed")
+if mode == "hold-again":
+    again, _ = server.accept()
+    report("reconnected")
+    pending = bytearray()
+    while b"\n" not in pending:
+        chunk = again.recv(1 << 20)
+        if not chunk:
+            break
+        pending.extend(chunk)
+    if b"\n" in pending:
+        request = json.loads(bytes(pending).split(b"\n")[0])
+        reply = {"req_id": request["req_id"], "exit": 0, "out": "second\n", "err": ""}
+        again.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+        report("answered")
+    while again.recv(1 << 20):
+        pass
+    again.close()
+    report("closed-again")

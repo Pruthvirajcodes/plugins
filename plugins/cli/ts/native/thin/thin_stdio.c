@@ -85,6 +85,8 @@ static void stdio_fail_all_slots(
       slots[i].pending_wire_cap = 0;
       free(slots[i].caller_id_json);
       slots[i].caller_id_json = NULL;
+      slots[i].cut_requested = false;
+      slots[i].cancel_sent = false;
       slots[i].active = false;
     }
   }
@@ -98,6 +100,8 @@ static void stdio_release_slot(StdioSlot *slot, size_t *in_flight) {
   slot->pending_wire_cap = 0;
   free(slot->caller_id_json);
   slot->caller_id_json = NULL;
+  slot->cut_requested = false;
+  slot->cancel_sent = false;
   slot->active = false;
   if (*in_flight > 0) (*in_flight)--;
 }

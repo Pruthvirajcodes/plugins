@@ -5,7 +5,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import "./libc-loaded.ts";
 import { DAEMON_PRODUCERS_PER_LANE, Daemon, ResponseBudget, type ResponseLimits, type Timers } from "../src/browse/daemon/server.ts";
 import { parseConfig } from "../src/browse/daemon/config.ts";
-import { encodeAnswer, MAX_RESPONSE, replyBytes } from "../src/browse/daemon/render.ts";
+import { encodeAnswer, MAX_RESPONSE, replyBytes, replyFloorBytes } from "../src/browse/daemon/render.ts";
 import { dumps, Float, type Value } from "../src/json.ts";
 
 const cleanups: (() => void | Promise<void>)[] = [];
@@ -233,6 +233,25 @@ describe("reply production is admitted daemon-wide", () => {
   });
 });
 
+describe("a reply's floor counts the JSON escapes every encoding makes", () => {
+  test("control characters count at their escaped size, so a reply they push past the limit is refused before it is built", () => {
+    const controls = "\u0001".repeat(1000);
+    expect(replyFloorBytes(controls, "", [])).toBe(6000);
+    expect(replyFloorBytes('a"b\\c\n', "\t", [["code", "x\r"]])).toBe(14);
+    const refused = JSON.parse(encodeAnswer(0, controls, "", [["req_id", 7n]], 2000).toString("utf8")) as Record<string, unknown>;
+    expect(refused["exit"]).not.toBe(0);
+    expect(String(refused["err"])).toContain("(6000 bytes, the limit is 2000)");
+    expect(refused["req_id"]).toBe(7);
+  });
+
+  test("a reply whose escaped encoding fits is still sent whole", () => {
+    const controls = "\u0001".repeat(300);
+    const sent = JSON.parse(encodeAnswer(0, controls, "", [["req_id", 8n]], 2000).toString("utf8")) as Record<string, unknown>;
+    expect(sent["out"]).toBe(controls);
+    expect(sent["exit"]).toBe(0);
+  });
+});
+
 const NO_TIMERS: Timers = { set: () => 0, clear: () => {} };
 
 function stuckSocket(): net.Socket {
@@ -315,7 +334,51 @@ describe("a connection holding an admitted reply is never shed for unadmitted by
     expect(budget.total).toBe(80);
   });
 
-  test("a connection's own unadmitted write that doesn't fit is refused and its admitted reply stays queued", async () => {
+  test("a connection's own terminal reply that doesn't fit yet waits behind its admitted reply instead of being dropped", async () => {
+    const budget = new ResponseBudget(
+      () => limits,
+      () => NO_TIMERS,
+    );
+    const signal = new AbortController().signal;
+    const held: (() => void)[] = [];
+    const written: number[] = [];
+    const socket = {
+      destroyed: false,
+      once: () => socket,
+      write: (chunk: Buffer, done: (error?: Error | null) => void) => {
+        written.push(chunk.length);
+        held.push(() => done(null));
+        return true;
+      },
+      destroy: () => {
+        socket.destroyed = true;
+      },
+    };
+    const holder = budget.open(socket as unknown as net.Socket);
+    const release = await budget.reserve(holder, 60, signal);
+    const admittedWrite = holder.write(Buffer.alloc(60), { bytes: 60, release });
+    let outcome: unknown = "pending";
+    const cancelled = holder.write(Buffer.alloc(50)).then(
+      () => (outcome = "written"),
+      (error: unknown) => (outcome = error),
+    );
+    await Bun.sleep(10);
+    expect(outcome).toBe("pending");
+    expect(holder.dead).toBe(false);
+    expect(holder.admittedQueued).toBe(60);
+    expect(budget.total).toBe(60);
+    held.shift()?.();
+    await admittedWrite;
+    await Bun.sleep(10);
+    held.shift()?.();
+    await cancelled;
+    expect(outcome).toBe("written");
+    expect(written).toEqual([60, 50]);
+    expect(holder.dead).toBe(false);
+    expect(budget.total).toBe(0);
+  });
+
+  test("a connection's unadmitted write larger than any budget can never be sent, so it fails the connection instead of hanging it", async () => {
     const budget = new ResponseBudget(
       () => limits,
       () => NO_TIMERS,
@@ -324,14 +387,13 @@ describe("a connection holding an admitted reply is never shed for unadmitted by
     const holder = budget.open(stuckSocket());
     const release = await budget.reserve(holder, 60, signal);
     void holder.write(Buffer.alloc(60), { bytes: 60, release }).catch(() => {});
-    const refused = await holder.write(Buffer.alloc(50)).then(
+    const refused = await holder.write(Buffer.alloc(150)).then(
       () => null,
       (error: unknown) => error,
     );
     expect(refused).not.toBeNull();
-    expect(holder.dead).toBe(false);
-    expect(holder.admittedQueued).toBe(60);
-    expect(budget.total).toBe(60);
+    expect(holder.dead).toBe(true);
+    expect(budget.total).toBe(0);
   });
 
   test("the reply estimate is never below the encoded reply, a zero-length body included", () => {
@@ -469,7 +531,7 @@ describe("uncovered control replies never drop a connection holding an admitted 
   const limits: ResponseLimits = { connection: 1000, daemon: 120, highWater: 10_000, lowWater: 5_000, progressTimeout: 3600 };
   const controlReply = (reqId: number) => Buffer.from(`${JSON.stringify({ exit: 1, out: "", err: "duplicate request id", code: "usage", req_id: reqId })}\n`);
 
-  test("with the daemon budget nearly full, control replies on holders and bystanders are refused and every admitted reply stays", async () => {
+  test("with the daemon budget nearly full, control replies on holders wait, a bystander's is refused, and every admitted reply stays", async () => {
     const budget = new ResponseBudget(
       () => limits,
       () => NO_TIMERS,
@@ -483,13 +545,18 @@ describe("uncovered control replies never drop a connection holding an admitted 
     void mixed.write(Buffer.alloc(40), { bytes: 40, release: mixedRelease }).catch(() => {});
     void mixed.write(Buffer.alloc(20)).catch(() => {});
     expect(budget.total).toBe(110);
-    const refusals: unknown[] = [];
-    for (const [outbound, reqId] of [[holder, 1], [mixed, 2]] as const) {
-      refusals.push(await outbound.write(controlReply(reqId)).then(() => null, (error: unknown) => error));
+    const outcomes: unknown[] = ["pending", "pending"];
+    for (const [index, [outbound, reqId]] of ([[holder, 1], [mixed, 2]] as const).entries()) {
+      void outbound.write(controlReply(reqId)).then(
+        () => (outcomes[index] = "written"),
+        (error: unknown) => (outcomes[index] = error),
+      );
     }
     const oneShot = budget.open(stuckSocket());
-    refusals.push(await oneShot.write(Buffer.from(`${JSON.stringify({ recorded: false })}\n`)).then(() => null, (error: unknown) => error));
-    expect(refusals.every((error) => error !== null)).toBe(true);
+    const bystander = await oneShot.write(Buffer.from(`${JSON.stringify({ recorded: false })}\n`)).then(() => null, (error: unknown) => error);
+    await Bun.sleep(10);
+    expect(outcomes).toEqual(["pending", "pending"]);
+    expect(bystander).not.toBeNull();
     expect(holder.dead).toBe(false);
     expect(mixed.dead).toBe(false);
     expect(holder.admittedQueued).toBe(50);

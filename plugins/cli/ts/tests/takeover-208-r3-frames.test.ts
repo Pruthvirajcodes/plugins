@@ -94,7 +94,7 @@ function sessionSocket(dir: string, session: string, build: string): string {
   return path.join(dir, "Browse", `${key}.sock`);
 }
 
-async function probeDaemon(session: string, build: string, mode: "hold" | "lines" | "answer", holdBytes = 0): Promise<Probe> {
+async function probeDaemon(session: string, build: string, mode: "hold" | "hold-again" | "lines" | "answer", holdBytes = 0): Promise<Probe> {
   const dir = tempDir("ardia-t208r4-");
   fs.mkdirSync(path.join(dir, "Browse"), { mode: 0o700 });
   const statusPath = path.join(dir, "probe-status.json");
@@ -150,23 +150,26 @@ function openStdio(exe: string, dir: string, session: string, build: string, env
       chunks.push(decoder.decode(value, { stream: true }));
     }
   })();
-  const parsed = () =>
-    chunks
-      .join("")
+  const parse = (text: string) =>
+    text
       .split("\n")
       .filter((raw) => raw.trim())
       .map((raw) => JSON.parse(raw) as Record<string, unknown>);
+  const completeReplies = () => {
+    const text = chunks.join("");
+    return parse(text.slice(0, text.lastIndexOf("\n") + 1));
+  };
   return {
     send: async (line) => {
       proc.stdin.write(`${typeof line === "string" ? line : JSON.stringify(line)}\n`);
       await proc.stdin.flush();
     },
-    replies: parsed,
+    replies: completeReplies,
     finish: async () => {
       await proc.stdin.end();
       const code = await proc.exited;
       await pumped.catch(() => {});
-      return { code, lines: parsed(), text: chunks.join("") };
+      return { code, lines: parse(chunks.join("")), text: chunks.join("") };
     },
   };
 }
@@ -192,6 +195,23 @@ describe("cancelling a request whose frame is half written never lets the daemon
       expect(final.newline).toBe(false);
       expect(final.total).toBeLessThan(BIG.length);
       expect(run.lines.filter((line) => line["id"] === "m")).toEqual([expect.objectContaining({ ok: false, exit: 130, code: "interrupted" })]);
+    });
+
+    test(`${label}: a request after a cut-off cancelled one gets its own answer on a new connection`, async () => {
+      const probe = await probeDaemon("again", "t208r5-again", "hold-again", HELD);
+      const stdio = openStdio(exe, probe.dir, "again", "t208r5-again", { ARDIA_TEST_STDIO_DEADLINE_MS: "30000" });
+      await stdio.send({ id: "m", argv: ["click", "#buy"], stdin: BIG });
+      await until(() => probe.status()?.state === "held", 20_000, "the daemon to receive the start of the frame");
+      await stdio.send({ cancel: "m" });
+      await until(() => stdio.replies().some((line) => line["id"] === "m"), 10_000, "the client to answer the cancelled request");
+      probe.drain();
+      await until(() => probe.status()?.state === "closed", 20_000, "the client to close the connection the frame was cut on");
+      await stdio.send({ id: "n", argv: ["get", "title"] });
+      await until(() => stdio.replies().some((line) => line["id"] === "n"), 10_000, "the client to answer the request sent after the cut");
+      const run = await stdio.finish();
+      expect(run.code).toBe(0);
+      expect(run.lines.filter((line) => line["id"] === "m")).toEqual([expect.objectContaining({ ok: false, exit: 130, code: "interrupted" })]);
+      expect(run.lines.filter((line) => line["id"] === "n")).toEqual([expect.objectContaining({ ok: true, exit: 0, out: "second\n" })]);
     });
 
     test(`${label}: a fully sent request that is cancelled and then times out sends its cancel once`, async () => {

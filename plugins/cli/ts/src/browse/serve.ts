@@ -446,13 +446,18 @@ export async function openPersistentSession(found: Found, secrets: Secrets, call
   const pinTab = options.get("pin_tab") ?? null;
   const plainOptions: Record<string, unknown> = {};
   for (const [k, v] of options) plainOptions[k] = typeof v === "bigint" ? Number(v) : v;
-  let resolved: { session: string; isAuto: boolean; key: string; config: Map<string, Value> } | null = null;
-  let resolving: Promise<{ session: string; isAuto: boolean; key: string; config: Map<string, Value> }> | null = null;
-  const resolveTarget = async () => {
-    if (!useAuto && resolved !== null) return resolved;
-    if (resolving === null) {
-      resolving = (async () => {
-        const auto = useAuto ? await autoSession(root, namespace, keySource, timeout, call) : null;
+  type Target = { session: string; isAuto: boolean; key: string; config: Map<string, Value> };
+  type Resolution = { promise: Promise<Target>; waiters: number; stop: AbortController };
+  let resolved: Target | null = null;
+  let resolving: Resolution | null = null;
+  const cancelled = () => new BrowseError("cancelled", 130, "interrupted");
+  const startResolution = (): Resolution => {
+    const stop = new AbortController();
+    const resolution: Resolution = {
+      waiters: 0,
+      stop,
+      promise: (async () => {
+        const auto = useAuto ? await autoSession(root, namespace, keySource, timeout, call, null, stop.signal) : null;
         const session = auto !== null ? auto.session : initialSession;
         const key = sessionKey(namespace, keySource, session, forPlugin);
         const config = object([
@@ -474,14 +479,39 @@ export async function openPersistentSession(found: Found, secrets: Secrets, call
         resolved = { session, isAuto: auto !== null, key, config };
         return resolved;
       })().finally(() => {
-        resolving = null;
+        if (resolving === resolution) resolving = null;
+      }),
+    };
+    resolution.promise.catch(() => {});
+    return resolution;
+  };
+  const resolveTarget = async (signal: AbortSignal | null): Promise<Target> => {
+    if (!useAuto && resolved !== null) return resolved;
+    if (signal?.aborted) throw cancelled();
+    if (resolving === null) resolving = startResolution();
+    const resolution = resolving;
+    resolution.waiters += 1;
+    let detach = () => {};
+    try {
+      if (signal === null) return await resolution.promise;
+      return await new Promise<Target>((resolve, reject) => {
+        const onAbort = () => reject(cancelled());
+        signal.addEventListener("abort", onAbort, { once: true });
+        detach = () => signal.removeEventListener("abort", onAbort);
+        resolution.promise.then(resolve, reject);
       });
+    } finally {
+      detach();
+      resolution.waiters -= 1;
+      if (resolution.waiters === 0 && signal?.aborted && !resolution.stop.signal.aborted) {
+        resolution.stop.abort();
+        if (resolving === resolution) resolving = null;
+      }
     }
-    return resolving;
   };
   return {
     connect: async (signal?: AbortSignal | null) => {
-      const target = await resolveTarget();
+      const target = await resolveTarget(signal ?? null);
       return ensureSession({ root, key: target.key, config: target.config, python, call, signal: signal ?? null });
     },
     options: plainOptions,
