@@ -4,6 +4,7 @@ import { casefold } from "../../pylib/unicode.ts";
 import { sleep } from "../cdp/cancel.ts";
 import { BrowseError, CdpError, ConnectionLost, OutcomeUnknown } from "../daemon-errors.ts";
 import { FORMATS, normalize, SET_DIRECTLY, SET_VALUE } from "../fields.ts";
+import { roundCoordinate } from "../input/human.ts";
 import { inputOf } from "../input/input.ts";
 import {
   ACTIONS_CELL_EDITOR,
@@ -21,13 +22,14 @@ import {
   ACTIONS_SETTLED_FRAMES,
 } from "../js/index.ts";
 import { add, flag } from "../metrics.ts";
+import { mapTopPoint } from "../state/frames.ts";
 import { Element, type Page } from "../state/page.ts";
 import { nativeText } from "../state/tabtools.ts";
 import { monotonic } from "../state/wait.ts";
 import { asRecord, type Counts, expectInput, poll, POLL, pollTimes, type Postcondition, textInserted } from "./common.ts";
 import { checkedFrom, CHECK_STATE, HOLDS_FOCUS, matchOptions, OPTION_ROWS, type OptionRow, OVERLAY_INPUT, splitFinal } from "./choices.ts";
 import { heldPastTyped, latchSecret, type Readback, readField, SECRET_PROBE, secretField, settleReadback } from "./readback.ts";
-import { click, scrollIntoView, targetPoint, waitEnabled } from "./pointer.ts";
+import { type Box, BOX_SETTLE_LIMIT, BOX_SETTLE_POLL, click, elementBox, scrollIntoView, settledBox, targetPoint, waitEnabled } from "./pointer.ts";
 import { isSecret, markSecret, masked } from "../state/secrets.ts";
 
 export const SUGGESTION_TIMEOUT = 4.0;
@@ -915,13 +917,120 @@ async function unlinkedNote(page: Page, element: Element): Promise<string> {
 
 export const SUGGESTION_MOVED = "the suggestion \"{was}\" moved out from under the pointer as it arrived, so nothing was clicked; run select again";
 export const SUGGESTION_CHANGED = "the suggestion \"{was}\" became \"{now}\" as the pointer reached it, so it wasn't clicked; run select again";
+export const SUGGESTION_ARRIVALS = 3;
 
-async function sameSuggestion(page: Page, option: Element, chosen: string): Promise<void> {
-  const now = await page.call("(el) => el.isConnected ? [ardiaBrowse.optionFacts(el).text, el.matches(':hover')] : null", [option], { frame: option.frame, read: true });
-  const [text, hovered] = Array.isArray(now) ? now : [null, false];
-  if (text === chosen && hovered === true) return;
-  if (text === chosen) throw new BrowseError(SUGGESTION_MOVED.replace("{was}", chosen), null, "target_replaced");
-  throw new BrowseError(SUGGESTION_CHANGED.replace("{was}", chosen).replace("{now}", typeof text === "string" ? text : "gone"), null, "target_replaced");
+class SuggestionMoved extends BrowseError {}
+
+async function frameAncestorsClear(page: Page, frame: string, rx: number, ry: number): Promise<boolean> {
+  let here = frame;
+  while (here !== page.mainFrame) {
+    const parent = page.frames.get(here)?.parent ?? null;
+    if (parent === null) return false;
+    const parentSession = page.sessionFor(parent);
+    let owner: Record<string, unknown>;
+    try {
+      owner = await page.send("DOM.getFrameOwner", { frameId: here }, { session: parentSession });
+    } catch (error) {
+      if (error instanceof CdpError) return false;
+      throw error;
+    }
+    const backendId = owner["backendNodeId"];
+    if (typeof backendId !== "number") return false;
+    const ownerEl = await page.resolveBackend(backendId, parent, "the frame");
+    if (ownerEl === null) return false;
+    const local = await mapTopPoint(page, parent, rx, ry);
+    if (local === null) return false;
+    const hit = await page.call(
+      "(el, x, y) => ardiaBrowse.hitTest(el, x, y) === null",
+      [ownerEl, local[0], local[1]],
+      { frame: parent, read: true },
+    );
+    if (hit !== true) return false;
+    here = parent;
+  }
+  return true;
+}
+
+const CHECK_SUGGESTION = `(el, x, y) => {
+  if (!el.isConnected) return { state: "gone" };
+  if (!ardiaBrowse.visible(el)) return { state: "hidden" };
+  let hit = ardiaBrowse.hitTest(el, x, y) === null;
+  if (!hit) {
+    const root = el.getRootNode();
+    if (root instanceof ShadowRoot) {
+      const inner = root.elementFromPoint(x, y);
+      let through = !!inner && (inner === el || el.contains(inner));
+      for (let host = root.host; host && through; ) {
+        const outer = host.getRootNode();
+        const found = outer.elementFromPoint(x, y);
+        through = found === host || (!!found && host.contains(found));
+        host = outer instanceof ShadowRoot ? outer.host : null;
+      }
+      hit = through;
+    }
+  }
+  return { state: "shown", facts: ardiaBrowse.optionFacts(el), hit };
+}`;
+
+async function sameSuggestion(page: Page, option: Element, chosen: string, wanted: string, expectedLevel: number): Promise<void> {
+  const [px, py] = inputOf(page).pointer.position;
+  const rx = roundCoordinate(px);
+  const ry = roundCoordinate(py);
+  const local = await mapTopPoint(page, option.frame, rx, ry);
+  if (local === null) throw new SuggestionMoved(SUGGESTION_MOVED.replace("{was}", chosen), null, "target_replaced");
+  if (option.frame !== page.mainFrame && !(await frameAncestorsClear(page, option.frame, rx, ry))) {
+    throw new SuggestionMoved(SUGGESTION_MOVED.replace("{was}", chosen), null, "target_replaced");
+  }
+  const [fx, fy] = local;
+  const now = await page.call(CHECK_SUGGESTION, [option, fx, fy], { frame: option.frame, read: true });
+  const rec = asRecord(now);
+  if (rec["state"] === "hidden") throw new SuggestionMoved(SUGGESTION_MOVED.replace("{was}", chosen), null, "target_replaced");
+  const facts = rec["facts"] as Item | undefined;
+  const text = facts?.text ?? null;
+  const stillMatches = rec["state"] === "shown" && text === chosen && facts !== undefined && matchLevel(wanted, facts) === expectedLevel;
+  if (stillMatches && rec["hit"] === true) {
+    if (option.frame !== page.mainFrame) {
+      const after = await mapTopPoint(page, option.frame, rx, ry);
+      if (after === null || Math.hypot(after[0] - fx, after[1] - fy) > 1) {
+        throw new SuggestionMoved(SUGGESTION_MOVED.replace("{was}", chosen), null, "target_replaced");
+      }
+    }
+    return;
+  }
+  if (stillMatches) throw new SuggestionMoved(SUGGESTION_MOVED.replace("{was}", chosen), null, "target_replaced");
+  const nowLabel = typeof text === "string" && text !== chosen ? text : (facts?.exact?.find((v) => v !== chosen) ?? text ?? "gone");
+  throw new BrowseError(SUGGESTION_CHANGED.replace("{was}", chosen).replace("{now}", nowLabel), null, "target_replaced");
+}
+
+async function waitSuggestionBox(page: Page, option: Element, labelled: Element): Promise<Box | null> {
+  const deadline = monotonic() + BOX_SETTLE_LIMIT;
+  while (monotonic() < deadline) {
+    const state = await page.call("(el) => !el.isConnected ? 'gone' : ardiaBrowse.visible(el) ? 'visible' : 'hidden'", [option], { frame: option.frame, read: true });
+    if (state === "gone") return null;
+    if (state === "visible") {
+      const box = await elementBox(page, labelled);
+      if (box !== null) {
+        const settled = await settledBox(page, labelled, box);
+        if (settled !== null && (await page.call("(el) => ardiaBrowse.visible(el)", [option], { frame: option.frame, read: true })) === true) return settled;
+      }
+    }
+    await sleep(BOX_SETTLE_POLL);
+  }
+  if ((await page.call("(el) => ardiaBrowse.visible(el)", [option], { frame: option.frame, read: true })) !== true) return null;
+  return elementBox(page, labelled);
+}
+
+async function clickSuggestion(page: Page, option: Element, chosen: string, wanted: string, expectedLevel: number, humanize: boolean): Promise<void> {
+  const labelled = new Element(option.frame, option.objectId, option.backendId, `the suggestion "${chosen}"`);
+  for (let arrival = 1; ; arrival += 1) {
+    try {
+      await click(page, labelled, humanize, 1, "left", () => sameSuggestion(page, option, chosen, wanted, expectedLevel));
+      return;
+    } catch (error) {
+      if (!(error instanceof SuggestionMoved) || arrival >= SUGGESTION_ARRIVALS) throw error;
+    }
+    if ((await waitSuggestionBox(page, option, labelled)) === null) throw new BrowseError(SUGGESTION_MOVED.replace("{was}", chosen), null, "target_replaced");
+  }
 }
 
 export async function watchSuggestions(page: Page, element: Element): Promise<void> {
@@ -1046,11 +1155,10 @@ export async function choose(
     } finally {
       await unwatchSuggestions(page, element);
     }
-    if (matchLevel(value, items[index] as Item) === WORDS) flag("select_word_match", true);
-    const option = options[index] as Element;
+    const matchedLevel = matchLevel(value, items[index] as Item);
+    if (matchedLevel === WORDS) flag("select_word_match", true);
     const chosen = (items[index] as Item).text;
-    const labelled = new Element(option.frame, option.objectId, option.backendId, `the suggestion "${chosen}"`);
-    await click(page, labelled, humanize, 1, "left", () => sameSuggestion(page, option, chosen));
+    await clickSuggestion(page, options[index] as Element, chosen, value, matchedLevel, humanize);
     picked.push({ value, picked: (items[index] as Item).text });
   }
   return picked;

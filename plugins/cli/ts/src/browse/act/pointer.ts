@@ -1109,7 +1109,7 @@ export async function click(
     primed = page.loader(element.frame) === loader ? ((facts["counts"] as Counts | null | undefined) ?? null) : null;
   } catch (error) {
     if (!(error instanceof BrowseError)) throw error;
-    if (error.code === "not_visible" && position === null) {
+    if (error.code === "not_visible" && position === null && beforePress === null) {
       let standIn = await visibleLabel(page, element);
       if (standIn !== null) {
         flag("clicked_label_of_hidden_input", true);
@@ -1124,7 +1124,7 @@ export async function click(
       page.state.clickNote = `${element.label} has no box of its own, so the click went to its visible content`;
       return;
     }
-    if (position !== null || error.code !== "outside_viewport" || count !== 1 || button !== "left") throw error;
+    if (beforePress !== null || position !== null || error.code !== "outside_viewport" || count !== 1 || button !== "left") throw error;
     await domClick(page, element, error);
     return;
   }
