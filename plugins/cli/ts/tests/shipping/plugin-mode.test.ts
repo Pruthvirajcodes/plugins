@@ -144,6 +144,11 @@ describe.skipIf(!BUILT)("ardia browse for a plugin", () => {
     fs.mkdirSync(path.join(root, "bin"));
     fs.copyFileSync(PROGRAM, path.join(root, "bin", "ardia"));
     fs.chmodSync(path.join(root, "bin", "ardia"), 0o755);
+    const core = path.join(path.dirname(PROGRAM), "ardia-core");
+    if (fs.existsSync(core)) {
+      fs.copyFileSync(core, path.join(root, "bin", "ardia-core"));
+      fs.chmodSync(path.join(root, "bin", "ardia-core"), 0o755);
+    }
     fs.copyFileSync(BUILT_LIBC, path.join(root, "bin", "ardia-libc.so"));
   });
 
@@ -316,6 +321,11 @@ describe.skipIf(!BUILT)("ardia browse for a plugin", () => {
     fs.mkdirSync(path.join(bare, "bin"), { recursive: true });
     fs.copyFileSync(path.join(root, "bin", "ardia"), path.join(bare, "bin", "ardia"));
     fs.chmodSync(path.join(bare, "bin", "ardia"), 0o755);
+    const core = path.join(root, "bin", "ardia-core");
+    if (fs.existsSync(core)) {
+      fs.copyFileSync(core, path.join(bare, "bin", "ardia-core"));
+      fs.chmodSync(path.join(bare, "bin", "ardia-core"), 0o755);
+    }
     useLongDataDir();
     for (const json of [true, false]) {
       const argv = ["browse", "--session", "plugin-ai", ...(json ? ["--json"] : []), "get", "--", "title"];

@@ -264,6 +264,8 @@ export class State extends Refs implements temptabs.TempTabState {
   pinTab: boolean;
   backgroundLive: boolean | null = null;
   hadTab = false;
+  readonly openingTabs = new Set<string>();
+  private committedTab = false;
   attached: string | null = null;
   lostTab: LostTab | null = null;
   notice: string | null = null;
@@ -443,6 +445,12 @@ export class State extends Refs implements temptabs.TempTabState {
     this.usedAt.delete(targetId);
     const page = this.pages.get(targetId);
     this.pages.delete(targetId);
+    if (![...this.pages.values()].some((other) => other.overrides?.has("Ardia.setLeanMode"))) {
+      this.leases.delete("lean");
+    }
+    if (![...this.pages.values()].some((other) => other.overrides?.has("Animation.setPlaybackRate"))) {
+      this.leases.delete("motion");
+    }
     for (const forget of this.onForget) forget(targetId, page);
     page?.detach();
     const wasOpened = this.opened.has(targetId);
@@ -725,8 +733,25 @@ export class State extends Refs implements temptabs.TempTabState {
       attached.dialogAttach = false;
     }
     this.hadTab = true;
+    if (!this.openingTabs.has(targetId)) this.committedTab = true;
     spent("attach_ms", started);
     return page;
+  }
+
+  tabOpening(targetId: string): void {
+    if (this.hadTab && this.openingTabs.size === 0) this.committedTab = true;
+    this.openingTabs.add(targetId);
+  }
+
+  tabOpened(targetId: string): void {
+    this.openingTabs.delete(targetId);
+    this.committedTab = true;
+    this.hadTab = true;
+  }
+
+  tabOpenFailed(targetId: string): void {
+    this.openingTabs.delete(targetId);
+    if (!this.committedTab && this.openingTabs.size === 0) this.hadTab = false;
   }
 
   attachedFully(page: Page): boolean {

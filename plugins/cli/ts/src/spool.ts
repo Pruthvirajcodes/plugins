@@ -288,7 +288,7 @@ function pyInt(value: PyNumber): bigint | undefined {
   return Number.isFinite(value) ? BigInt(Math.trunc(value)) : undefined;
 }
 
-export function startFlush(dir: Dir, target: Target, flusher: string = process.execPath): void {
+export function startFlush(dir: Dir, target: Target, flusher: string = process.execPath, cleanOptOutEnv = false): void {
   let claim: number | undefined;
   try {
     claim = takeLock(FLUSH_CLAIM_LOCK, dir);
@@ -323,24 +323,30 @@ export function startFlush(dir: Dir, target: Target, flusher: string = process.e
     }
     close(claim);
     claim = undefined;
-    spawnFlusher(flusher, target);
+    spawnFlusher(flusher, target, cleanOptOutEnv);
   } finally {
     close(claim);
     closeDir(dir);
   }
 }
 
-function spawnFlusher(flusher: string, target: Target): void {
+function spawnFlusher(flusher: string, target: Target, cleanOptOutEnv = false): void {
   const config = object([
     ["data_root", target.root],
     ["url", target.url],
     ["environment", target.environment],
   ]);
+  const env = cleanOptOutEnv ? { ...process.env } : undefined;
+  if (env !== undefined) {
+    delete env["DO_NOT_TRACK"];
+    delete env["ARDIA_TELEMETRY"];
+  }
   try {
     const child = spawn(flusher, [FLUSH_ARGUMENT], {
       stdio: ["pipe", "ignore", "ignore"],
       cwd: "/",
       detached: true,
+      ...(env !== undefined ? { env } : {}),
     });
     child.on("error", () => {});
     child.stdin?.on("error", () => {});

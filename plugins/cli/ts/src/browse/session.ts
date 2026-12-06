@@ -1,10 +1,10 @@
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomInt } from "node:crypto";
 import { existsSync, constants as fsConstants, lstatSync, readFileSync, realpathSync, type Stats } from "node:fs";
 import { readPrivateJson, writePrivateJson } from "./paths.ts";
 import { constants } from "node:os";
 import { codeOf, errnoOf, join, uid } from "../paths.ts";
-import { close, type Dir, O_CREAT, O_RDONLY, O_RDWR, openPrivate, openPrivateFile, PathError } from "../privatefs.ts";
+import { close, type Dir, O_CREAT, O_RDONLY, O_RDWR, openPrivate, openPrivateFile, PathError, readPrivate } from "../privatefs.ts";
 import { BrowseError, PythonCrash } from "./errors.ts";
 import { osCrash } from "../crash.ts";
 import { pythonOsError } from "../printable.ts";
@@ -232,7 +232,8 @@ export function deriveAutoSession(cwd: string, rows: ReadonlyMap<number, Process
   return autoSessionId(worktreeRoot(cwd), salt, launcherOf(rows, parent));
 }
 
-export type AutoRegistry = { sessions: Record<string, number>; evicted: Record<string, number>; reserved?: Record<string, number> };
+export type Token = number;
+export type AutoRegistry = { sessions: Record<string, number>; evicted: Record<string, number>; reserved?: Record<string, Token>; claims?: Record<string, Token> };
 
 export function readRegistry(dir: number): AutoRegistry {
   let raw: unknown;
@@ -247,14 +248,32 @@ export function readRegistry(dir: number): AutoRegistry {
     for (const [key, item] of value) if (typeof key === "string" && (typeof item === "bigint" || typeof item === "number")) out[key] = Number(item);
     return out;
   };
+  const tokens = (value: unknown): Record<string, Token> => {
+    const out: Record<string, Token> = {};
+    if (!(value instanceof Map)) return out;
+    for (const [key, item] of value) {
+      if (typeof key !== "string") continue;
+      if (typeof item === "bigint" || typeof item === "number") out[key] = Number(item);
+    }
+    return out;
+  };
   return raw instanceof Map
-    ? { sessions: plain(raw.get("sessions")), evicted: plain(raw.get("evicted")), reserved: plain(raw.get("reserved")) }
-    : { sessions: {}, evicted: {}, reserved: {} };
+    ? { sessions: plain(raw.get("sessions")), evicted: plain(raw.get("evicted")), reserved: tokens(raw.get("reserved")), claims: tokens(raw.get("claims")) }
+    : { sessions: {}, evicted: {}, reserved: {}, claims: {} };
 }
 
 export function writeRegistry(dir: number, registry: AutoRegistry): void {
-  const asMap = (record: Record<string, number>) => new Map(Object.entries(record).map(([key, value]): [string, bigint] => [key, BigInt(Math.trunc(value))]));
-  writePrivateJson(AUTO_REGISTRY, dir, new Map([["sessions", asMap(registry.sessions)], ["evicted", asMap(registry.evicted)], ["reserved", asMap(registry.reserved ?? {})]]));
+  const asMap = (record: Record<string, Token>) => new Map(Object.entries(record).map(([key, value]): [string, bigint] => [key, BigInt(Math.trunc(value))]));
+  writePrivateJson(
+    AUTO_REGISTRY,
+    dir,
+    new Map([
+      ["sessions", asMap(registry.sessions)],
+      ["evicted", asMap(registry.evicted)],
+      ["reserved", asMap(registry.reserved ?? {})],
+      ["claims", asMap(registry.claims ?? {})],
+    ]),
+  );
 }
 
 export const AUTO_LOCK = ".auto-sessions.lock";
@@ -275,8 +294,40 @@ export function withRegistry<T>(dir: Dir, change: (registry: AutoRegistry) => { 
 export const RESERVATION_TTL = 120;
 export const EVICT_TOKEN = "evict_token";
 
-export function reservedAt(token: number): number {
+export function reservedAt(token: Token): number {
   return Math.floor(token / 1000);
+}
+
+export const AUTO_TOKEN = ".auto-token";
+
+const TOKEN_TEXT = /^(0|[1-9][0-9]*)$/;
+
+function tokenFailure(why: string): BrowseError {
+  return new BrowseError(`The automatic session token counter (Browse/${AUTO_TOKEN}) ${why}; move it away to reset it`, 1, "session_registry");
+}
+
+export function issueToken(dir: number, now: number): Token {
+  let raw: Buffer | undefined;
+  try {
+    raw = readPrivate(AUTO_TOKEN, { fd: dir }, 64);
+  } catch (error) {
+    throw tokenFailure(`couldn't be read (${codeOf(error) ?? String(error)})`);
+  }
+  let last = 0;
+  if (raw !== undefined) {
+    const text = raw.toString("utf8");
+    if (!TOKEN_TEXT.test(text)) throw tokenFailure("doesn't hold a whole number");
+    last = Number(text);
+    if (!Number.isSafeInteger(last)) throw tokenFailure("is past the largest token");
+  }
+  const token = Math.max(now * 1000, last + 1);
+  if (!Number.isSafeInteger(token) || token <= last) throw tokenFailure("is past the largest token");
+  try {
+    writePrivateJson(AUTO_TOKEN, dir, BigInt(token));
+  } catch (error) {
+    throw tokenFailure(`couldn't be written (${codeOf(error) ?? String(error)})`);
+  }
+  return token;
 }
 
 export function reservationHolds(registry: AutoRegistry, daemonKey: string, token: unknown, now: number = Math.trunc(Date.now() / 1000)): boolean {
@@ -286,8 +337,12 @@ export function reservationHolds(registry: AutoRegistry, daemonKey: string, toke
   return now - reservedAt(held) < RESERVATION_TTL;
 }
 
-export type Reservation = { id: string; token: number };
-export type AutoUse = { registry: AutoRegistry; reset: boolean; evict: Reservation[]; overCap: boolean };
+export type Reservation = { id: string; token: Token };
+export type AutoUse = { registry: AutoRegistry; reset: boolean; evict: Reservation[]; overCap: boolean; pending: boolean; claim: Token | null };
+
+export function freshToken(now: number): Token {
+  return now * 1000 + randomInt(1000);
+}
 
 export function useAutoSession(
   registry: AutoRegistry,
@@ -295,8 +350,14 @@ export function useAutoSession(
   now: number,
   live: (id: string) => boolean,
   cap = AUTO_SESSION_CAP,
-  token: () => number = () => now * 1000 + Math.floor(Math.random() * 1000),
+  token: (() => Token) | null = null,
 ): AutoUse {
+  const freshClaims: Record<string, Token> = {};
+  for (const [key, held] of Object.entries(registry.claims ?? {})) if (now - reservedAt(held) < RESERVATION_TTL) freshClaims[key] = held;
+  const claimedElsewhere = freshClaims[id];
+  if (claimedElsewhere !== undefined && !live(id)) return { registry, reset: false, evict: [], overCap: false, pending: true, claim: null };
+  delete freshClaims[id];
+  const next = () => token?.() ?? freshToken(now);
   const sessions: Record<string, number> = {};
   const running = new Set<string>();
   for (const [key, at] of Object.entries(registry.sessions)) {
@@ -304,7 +365,7 @@ export function useAutoSession(
     if (live(key)) running.add(key);
     if (running.has(key) || now - at < STARTING_GRACE) sessions[key] = at;
   }
-  const reserved: Record<string, number> = {};
+  const reserved: Record<string, Token> = {};
   for (const [key, at] of Object.entries(registry.reserved ?? {})) {
     if (key !== id && Object.hasOwn(sessions, key) && now - reservedAt(at) < RESERVATION_TTL) reserved[key] = at;
   }
@@ -315,31 +376,43 @@ export function useAutoSession(
   if (existing) {
     delete evicted[id];
     sessions[id] = now;
-    return { registry: { sessions, evicted, reserved }, reset, evict: [], overCap: false };
+    return { registry: { sessions, evicted, reserved, claims: freshClaims }, reset, evict: [], overCap: false, pending: false, claim: null };
   }
   let open = Object.keys(sessions).length + 1 - Object.keys(reserved).length;
   const candidates = Object.entries(sessions)
     .filter(([key]) => running.has(key) && !Object.hasOwn(reserved, key))
     .sort((a, b) => a[1] - b[1]);
   const evict: Reservation[] = [];
-  const claimed: Record<string, number> = { ...reserved };
+  const claimed: Record<string, Token> = { ...reserved };
   for (const [key] of candidates) {
     if (open <= cap) break;
-    const held = token();
+    const held = next();
     claimed[key] = held;
     evict.push({ id: key, token: held });
     open -= 1;
   }
-  if (open > cap) return { registry: { sessions, evicted: registry.evicted, reserved }, reset: false, evict: [], overCap: true };
+  if (open > cap) return { registry: { sessions, evicted: registry.evicted, reserved, claims: freshClaims }, reset: false, evict: [], overCap: true, pending: false, claim: null };
   delete evicted[id];
   sessions[id] = now;
-  return { registry: { sessions, evicted, reserved: claimed }, reset, evict, overCap: false };
+  if (evict.length === 0) return { registry: { sessions, evicted, reserved: claimed, claims: freshClaims }, reset, evict, overCap: false, pending: false, claim: null };
+  const claim = next();
+  return { registry: { sessions, evicted, reserved: claimed, claims: { ...freshClaims, [id]: claim } }, reset, evict, overCap: false, pending: false, claim };
 }
 
-export function withoutSession(registry: AutoRegistry, daemonKey: string): AutoRegistry {
+export function withoutSession(registry: AutoRegistry, daemonKey: string, claim: Token | null = null): AutoRegistry {
+  if (claim !== null && registry.claims?.[daemonKey] !== claim) return registry;
   const sessions = { ...registry.sessions };
   delete sessions[daemonKey];
-  return { ...registry, sessions };
+  const claims = { ...(registry.claims ?? {}) };
+  delete claims[daemonKey];
+  return { ...registry, sessions, claims };
+}
+
+export function withoutClaim(registry: AutoRegistry, daemonKey: string, claim: Token): AutoRegistry {
+  if (registry.claims?.[daemonKey] !== claim) return registry;
+  const claims = { ...registry.claims };
+  delete claims[daemonKey];
+  return { ...registry, claims };
 }
 
 export function settleEviction(registry: AutoRegistry, victim: Reservation, closed: boolean, now: number): AutoRegistry {
@@ -353,7 +426,7 @@ export function settleEviction(registry: AutoRegistry, victim: Reservation, clos
     evicted[victim.id] = now;
   }
   const kept = Object.entries(evicted).sort((a, b) => b[1] - a[1]).slice(0, EVICTED_KEEP);
-  return { sessions, evicted: Object.fromEntries(kept), reserved };
+  return { sessions, evicted: Object.fromEntries(kept), reserved, claims: registry.claims ?? {} };
 }
 
 export function resetNotice(id: string, cap = AUTO_SESSION_CAP): string {

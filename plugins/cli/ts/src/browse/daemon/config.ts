@@ -15,6 +15,7 @@ export type DaemonConfig = {
   noAutoDialog: boolean;
   pinTab: boolean;
   harnessSeed: bigint | null;
+  readyFd: number | null;
 };
 
 export const CONFIG_LIMIT = 1024 * 1024;
@@ -101,5 +102,9 @@ export function parseConfig(text: string): DaemonConfig {
     noAutoDialog: flag(parsed, "no_auto_dialog"),
     pinTab: flag(parsed, "pin_tab"),
     harnessSeed: wholeNumber(parsed, "harness_seed", 0n, 2n ** 64n),
+    readyFd: (() => {
+      const fd = wholeNumber(parsed, "ready_fd", 3n, 3n);
+      return fd === null ? null : Number(fd);
+    })(),
   };
 }

@@ -7,7 +7,7 @@ import { Cancelled, sleep, withSignal } from "../../src/browse/cdp/cancel.ts";
 import { parseCookieFile } from "../../src/browse/commands/storage.ts";
 import { Ctx } from "../../src/browse/commands/ctx.ts";
 import { parse } from "../../src/browse/commands/parse.ts";
-import { BrowseError, Usage } from "../../src/browse/daemon-errors.ts";
+import { BrowseError, ConnectionLost, OutcomeUnknown, Usage } from "../../src/browse/daemon-errors.ts";
 import { OUTPUT_CAP, render as renderAnswer } from "../../src/browse/daemon/render.ts";
 import { begin } from "../../src/browse/metrics.ts";
 import { browseDir, closeFd } from "../../src/browse/paths.ts";
@@ -273,7 +273,7 @@ describe("CookieFileTest", () => {
   });
 });
 
-type Reader = { targetId: string; sessionId: string | null; attach(): Promise<void>; keepAwake(): Promise<void>; enableNetwork(): Promise<void>; detach(): void };
+type Reader = { targetId: string; sessionId: string | null; overrides: Map<string, Record<string, unknown>>; attach(): Promise<void>; keepAwake(): Promise<void>; enableNetwork(): Promise<void>; detach(): void };
 
 function readerState() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ardia-d4-read-"));
@@ -308,6 +308,8 @@ function readerState() {
   return { state, created, closed, refuseAttach };
 }
 
+const realReadIn = pages.readers.readIn;
+
 describe("ReadingTabs", () => {
   function scene(delay = 0.02) {
     const found = readerState();
@@ -320,6 +322,7 @@ describe("ReadingTabs", () => {
       const page: Reader = {
         targetId,
         sessionId: `S${targetId}`,
+        overrides: new Map(),
         async attach() {
           if (found.refuseAttach.has(targetId)) throw new BrowseError("Target.attachToTarget: No target with given id found");
         },
@@ -533,8 +536,214 @@ describe("ReadingTabs", () => {
     const run = scene();
     run.refuseAttach.add("R1");
     try {
-      await expect(pages.readTabs(run.ctx, ["http://s/p/1"], null, 5, {})).rejects.toBeInstanceOf(BrowseError);
+      const records = await pages.readTabs(run.ctx, ["http://s/p/1"], null, 5, {});
+      expect(String(records[0]?.["error"])).toContain("No target with given id found");
       expect(run.closed).toEqual(["R1"]);
+    } finally {
+      run.restore();
+    }
+  });
+
+  test("test_a_reader_that_fails_to_attach_fails_its_page_only", async () => {
+    const run = scene();
+    run.refuseAttach.add("R1");
+    try {
+      const urls = ["http://s/p/1", "http://s/p/2", "http://s/p/3"];
+      const records = await pages.readTabs(run.ctx, urls, null, 5, {});
+      expect(records.map((item) => item["url"])).toEqual(urls);
+      expect(records.filter((item) => item["error"]).length).toBe(1);
+      expect(records.filter((item) => String(item["text"] ?? "").startsWith("text of ")).length).toBe(2);
+      expect([...run.closed].sort()).toEqual([...run.created].sort());
+    } finally {
+      run.restore();
+    }
+  });
+
+  test("test_a_reader_tab_that_crashes_fails_its_page_only", async () => {
+    const run = scene();
+    const readIn = pages.readers.readIn;
+    pages.readers.readIn = async (page, url, ...rest) => {
+      if (url.endsWith("/crash")) throw new BrowseError("the tab crashed", null, "tab_crashed");
+      return readIn(page, url, ...rest);
+    };
+    try {
+      const records = await pages.readTabs(run.ctx, ["http://s/crash", "http://s/p/2"], null, 5, {});
+      expect(records[0]?.["error"]).toBe("the tab crashed");
+      expect(records[1]?.["text"]).toBe("text of http://s/p/2");
+    } finally {
+      run.restore();
+    }
+  });
+
+  function withRealReadIn(run: ReturnType<typeof scene>, stage: (target: Page, url: string) => void): string[] {
+    const sceneReadIn = pages.readers.readIn;
+    const makePage = pages.readers.makePage;
+    const staged: string[] = [];
+    pages.readers.makePage = (state, targetId) => {
+      const page = makePage(state, targetId) as unknown as Record<string, unknown>;
+      page["crashed"] = false;
+      page["state"] = {
+        targetInfos: new Map(),
+        reattach: async (target: Page, url: string) => {
+          staged.push(target.targetId);
+          stage(target, url);
+          return target;
+        },
+      };
+      return page as unknown as Page;
+    };
+    pages.readers.readIn = async (page, url, ...rest) => (url.includes("/real/") ? realReadIn(page, url, ...rest) : sceneReadIn(page, url, ...rest));
+    return staged;
+  }
+
+  test("test_a_crashed_reader_is_never_used_again", async () => {
+    const run = scene(0.05);
+    const staged = withRealReadIn(run, (target) => {
+      (target as unknown as { crashed: boolean }).crashed = true;
+      throw new BrowseError("Ardia's renderer for this tab crashed", null, "tab_crashed");
+    });
+    try {
+      const urls = ["http://s/real/crash", "http://s/p/2", "http://s/p/3", "http://s/p/4", "http://s/p/5", "http://s/p/6"];
+      const records = await pages.readTabs(run.ctx, urls, null, 5, {});
+      expect(String(records[0]?.["error"])).toContain("crashed");
+      expect(records.slice(1).map((item) => item["text"])).toEqual(urls.slice(1).map((url) => `text of ${url}`));
+      const crashed = staged[0] as string;
+      expect(run.visits.some(([target]) => target === crashed)).toBe(false);
+      expect(run.created.length).toBe(5);
+      expect([...run.closed].sort()).toEqual([...run.created].sort());
+    } finally {
+      run.restore();
+    }
+  });
+
+  test("test_an_unknown_navigation_outcome_on_a_vanished_tab_fails_the_whole_read", async () => {
+    const run = scene();
+    withRealReadIn(run, () => {
+      throw new OutcomeUnknown("`Page.navigate`", "Ardia detached the tab before it answered Page.navigate");
+    });
+    try {
+      await expect(pages.readTabs(run.ctx, ["http://s/real/gone", "http://s/p/2"], null, 5, {})).rejects.toBeInstanceOf(OutcomeUnknown);
+      expect([...run.closed].sort()).toEqual([...run.created].sort());
+    } finally {
+      run.restore();
+    }
+  });
+
+  test("test_a_reader_that_fails_to_attach_is_closed_before_its_replacement_opens", async () => {
+    const run = scene();
+    for (let n = 1; n <= 8; n += 1) run.refuseAttach.add(`R${n}`);
+    const browser = run.state.browser as unknown as { send: (method: string, params: Record<string, unknown>) => Promise<Record<string, unknown>> };
+    const send = browser.send.bind(browser);
+    let peak = 0;
+    browser.send = async (method, params) => {
+      const got = await send(method, params);
+      if (method === "Target.createTarget") peak = Math.max(peak, run.created.length - run.closed.length);
+      return got;
+    };
+    try {
+      const urls = Array.from({ length: 8 }, (_, n) => `http://s/p/${n}`);
+      const records = await pages.readTabs(run.ctx, urls, null, 5, {});
+      expect(records.every((item) => String(item["error"] ?? "").includes("No target"))).toBe(true);
+      expect(peak).toBeLessThanOrEqual(4);
+      expect([...run.closed].sort()).toEqual([...run.created].sort());
+    } finally {
+      run.restore();
+    }
+  });
+
+  function logged(run: ReturnType<typeof scene>, stuck: ReadonlySet<string> = new Set()): { log: string[]; attempts: Map<string, number> } {
+    const browser = run.state.browser as unknown as { send: (method: string, params: Record<string, unknown>) => Promise<Record<string, unknown>> };
+    const send = browser.send.bind(browser);
+    const log: string[] = [];
+    const attempts = new Map<string, number>();
+    browser.send = async (method, params) => {
+      if (method === "Target.closeTarget") {
+        const targetId = String(params["targetId"]);
+        attempts.set(targetId, (attempts.get(targetId) ?? 0) + 1);
+        log.push(`close:${targetId}`);
+        if (stuck.has(targetId)) return { success: true };
+      }
+      const got = await send(method, params);
+      if (method === "Target.createTarget") log.push(`create:${String(got["targetId"])}`);
+      return got;
+    };
+    return { log, attempts };
+  }
+
+  test("test_a_reader_whose_close_is_unconfirmed_blocks_its_lane_and_stays_for_cleanup", async () => {
+    const run = scene();
+    run.refuseAttach.add("R1");
+    const { attempts } = logged(run, new Set(["R1"]));
+    try {
+      const urls = Array.from({ length: 6 }, (_, n) => `http://s/p/${n}`);
+      const records = await pages.readTabs(run.ctx, urls, null, 5, {});
+      expect(records.map((item) => item["url"])).toEqual(urls);
+      expect(records.filter((item) => item["error"]).length).toBe(1);
+      expect(run.created).toEqual(["R1", "R2", "R3", "R4"]);
+      expect(attempts.get("R1") ?? 0).toBeGreaterThanOrEqual(2);
+    } finally {
+      run.restore();
+    }
+  }, 20000);
+
+  test("test_a_detached_reader_is_closed_before_its_replacement_opens", async () => {
+    const run = scene();
+    run.detaches.add("R1");
+    const { log } = logged(run);
+    try {
+      const records = await pages.readTabs(run.ctx, ["http://s/p/1"], null, 5, {});
+      expect(records[0]?.["text"]).toBe("text of http://s/p/1");
+      expect(log.indexOf("close:R1")).toBeGreaterThanOrEqual(0);
+      expect(log.indexOf("close:R1")).toBeLessThan(log.indexOf("create:R2"));
+    } finally {
+      run.restore();
+    }
+  });
+
+  test("test_a_detached_listing_reader_is_closed_before_its_replacement_opens", async () => {
+    const run = scene();
+    const { log } = logged(run);
+    const previous = pages.readers.linksIn;
+    pages.readers.linksIn = async (page, listing) => {
+      if (listing.endsWith("/a")) (page as unknown as { sessionId: string | null }).sessionId = null;
+      return ["http://s/p/1"];
+    };
+    try {
+      const [, , , failures] = await pages.collectLinksFrom(run.ctx, ["http://s/a", "http://s/b"], "/p/", 5);
+      expect(failures).toEqual([]);
+      expect(log.indexOf("close:R1")).toBeGreaterThanOrEqual(0);
+      expect(log.indexOf("close:R1")).toBeLessThan(log.indexOf("create:R2"));
+    } finally {
+      pages.readers.linksIn = previous;
+      run.restore();
+    }
+  });
+
+  test("test_a_listing_reader_whose_close_is_unconfirmed_stops_new_readers", async () => {
+    const run = scene();
+    run.refuseAttach.add("R1");
+    const { attempts } = logged(run, new Set(["R1"]));
+    const previous = pages.readers.linksIn;
+    pages.readers.linksIn = async () => ["http://s/p/1"];
+    try {
+      const [, , , failures] = await pages.collectLinksFrom(run.ctx, ["http://s/a", "http://s/b"], "/p/", 5);
+      expect(failures.map((failure) => failure.url)).toEqual(["http://s/a", "http://s/b"]);
+      expect(run.created).toEqual(["R1"]);
+      expect(attempts.get("R1") ?? 0).toBeGreaterThanOrEqual(2);
+    } finally {
+      pages.readers.linksIn = previous;
+      run.restore();
+    }
+  }, 20000);
+
+  test("test_a_lost_connection_still_fails_the_whole_read", async () => {
+    const run = scene();
+    pages.readers.readIn = async () => {
+      throw new ConnectionLost();
+    };
+    try {
+      await expect(pages.readTabs(run.ctx, ["http://s/p/1", "http://s/p/2"], null, 5, {})).rejects.toBeInstanceOf(ConnectionLost);
+      expect([...run.closed].sort()).toEqual([...run.created].sort());
     } finally {
       run.restore();
     }

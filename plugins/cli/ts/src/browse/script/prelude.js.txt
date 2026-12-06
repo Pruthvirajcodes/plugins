@@ -224,6 +224,13 @@
     }
     return out;
   };
+  const actFlags = (options, table, label, extra = []) => {
+    if (!plainObject(options)) return [];
+    const allowed = [...Object.keys(table), ...extra, "receipt"];
+    const unknown = Object.keys(options).filter((key) => options[key] !== undefined && !allowed.includes(key));
+    if (unknown.length > 0) throw new TypeError(`${label} doesn't take ${unknown.join(", ")}; it takes ${allowed.join(", ")}`);
+    return flags(options, table);
+  };
   const trailing = (args) => (args.length > 0 && plainObject(args[args.length - 1]) ? [args.slice(0, -1), args[args.length - 1]] : [args, undefined]);
   const absoluteOn = async (url, pBrowse) => {
     url = String(url);
@@ -244,7 +251,7 @@
     }
     const urls = [];
     for (const url of words(what)) urls.push(await absolute(url));
-    const rest = flags(options, { links: "--links", selector: "-s", limit: "--limit", timeout: "--timeout", http: "--http" });
+    const rest = flags(options, { links: "--links", selector: "-s", limit: "--limit", timeout: "--timeout", http: "--http", auto: "--auto", lean: "--lean" });
     if (options.links != null || options.limit != null || urls.length <= READ_BATCH) return (await browse(["read"].concat(urls, rest))).data.pages;
     const pages = [];
     for (let i = 0; i < urls.length; i += READ_BATCH) pages.push(...(await browse(["read"].concat(urls.slice(i, i + READ_BATCH), rest))).data.pages);
@@ -744,7 +751,13 @@
       : () => pBrowse("get", "url").then(data("url"));
     const pApi = {
       here: () => pBrowse("here").then(text),
-      goto: async (url) => (await pBrowse("open", "--", await pAbsolute(url))).data,
+      goto: async (url, options) => {
+        const opts = plainObject(options) ? options : {};
+        const extra = [];
+        if (opts.lean === true) extra.push("--lean");
+        if (opts.instantMotion === true) extra.push("--instant-motion");
+        return (await pBrowse("open", ...extra, "--", await pAbsolute(url))).data;
+      },
       back: () => pBrowse("back").then(data("url")),
       forward: () => pBrowse("forward").then(data("url")),
       reload: () => pBrowse("reload").then(data("url")),
@@ -761,11 +774,11 @@
         await request("fillForm", bind({ entries: flat })).then(track);
         return pairs.length;
       },
-      click: (selector, options) => runAct(["click", selStr(selector, "page.click()"), ...flags(options, { newTab: "--new-tab", button: "--button", within: "--within" }), ...positionFlag(options)], options),
-      dblclick: (selector, options) => runAct(["dblclick", selStr(selector, "page.dblclick()"), ...flags(options, { within: "--within" }), ...positionFlag(options)], options),
-      focus: (selector, options) => runAct(["focus", selStr(selector, "page.focus()")], options),
-      fill: (selector, value, options) => runAct(["fill", selStr(selector, "page.fill()"), String(value)], options),
-      type: (selector, value, options) => runAct(["type", selStr(selector, "page.type()"), String(value)], options),
+      click: (selector, options) => runAct(["click", selStr(selector, "page.click()"), ...actFlags(options, { newTab: "--new-tab", button: "--button", within: "--within" }, "page.click()", ["position"]), ...positionFlag(options)], options),
+      dblclick: (selector, options) => runAct(["dblclick", selStr(selector, "page.dblclick()"), ...actFlags(options, { within: "--within" }, "page.dblclick()", ["position"]), ...positionFlag(options)], options),
+      focus: (selector, options) => runAct(["focus", selStr(selector, "page.focus()"), ...actFlags(options, { within: "--within" }, "page.focus()")], options),
+      fill: (selector, value, options) => runAct(["fill", selStr(selector, "page.fill()"), String(value), ...actFlags(options, { within: "--within" }, "page.fill()")], options),
+      type: (selector, value, options) => runAct(["type", selStr(selector, "page.type()"), String(value), ...actFlags(options, { within: "--within", delay: "--delay" }, "page.type()")], options),
       press: (...given) => {
         const [args, options] = trailing(given);
         const cleanArgs = args.slice(-2).map((item, i, all) => (all.length === 2 && i === 0 ? selStr(item, "page.press()") : String(item)));
@@ -780,51 +793,16 @@
         if (items.length > 0 && plainObject(items[items.length - 1]) && !("label" in items[items.length - 1]) && !("value" in items[items.length - 1]) && !("index" in items[items.length - 1])) {
           options = items.pop();
         }
-        const flatItems = items.flat();
-        const indexSlots = [];
-        for (let pos = 0; pos < flatItems.length; pos++) {
-          const item = flatItems[pos];
-          if (plainObject(item) && item.index !== undefined && item.index !== null) {
-            const idx = Number(item.index);
-            if (!Number.isInteger(idx) || idx < 0) throw new RangeError(`selectOption({ index }) requires a non-negative integer, got ${item.index}`);
-            indexSlots.push([pos, idx]);
-          }
-        }
-        const resolvedIndices = new Map();
-        if (indexSlots.length === 1) {
-          const [pos, idx] = indexSlots[0];
-          const picked = await pApi.$eval(sel, (el, i) => {
-            if (!el || !el.options || i < 0 || i >= el.options.length) return null;
-            const opt = el.options[i];
-            return opt.value !== "" ? opt.value : opt.textContent.trim();
-          }, idx);
-          if (picked === null || picked === undefined) throw new RangeError(`Option index ${idx} out of range for ${sel}`);
-          resolvedIndices.set(pos, String(picked));
-        } else if (indexSlots.length > 1) {
-          const wanted = indexSlots.map(([, idx]) => idx);
-          const picked = await pApi.$eval(sel, (el, indices) => {
-            if (!el || !el.options) return indices.map(() => null);
-            return indices.map((i) => {
-              if (i < 0 || i >= el.options.length) return null;
-              const opt = el.options[i];
-              return opt.value !== "" ? opt.value : opt.textContent.trim();
-            });
-          }, wanted);
-          for (let j = 0; j < indexSlots.length; j++) {
-            const [pos, idx] = indexSlots[j];
-            const val = Array.isArray(picked) ? picked[j] : null;
-            if (val === null || val === undefined) throw new RangeError(`Option index ${idx} out of range for ${sel}`);
-            resolvedIndices.set(pos, String(val));
-          }
-        }
         const values = [];
-        for (let pos = 0; pos < flatItems.length; pos++) {
-          if (resolvedIndices.has(pos)) {
-            values.push(resolvedIndices.get(pos));
-            continue;
-          }
-          const item = flatItems[pos];
+        const indexes = [];
+        for (const item of items.flat()) {
           if (plainObject(item)) {
+            if (item.index !== undefined && item.index !== null) {
+              const idx = Number(item.index);
+              if (!Number.isInteger(idx) || idx < 0) throw new RangeError(`selectOption({ index }) requires a non-negative integer, got ${item.index}`);
+              indexes.push(idx);
+              continue;
+            }
             if (item.label !== undefined && item.label !== null) {
               values.push(String(item.label));
               continue;
@@ -836,14 +814,16 @@
           }
           values.push(String(item));
         }
-        return runAct(["select", sel, ...values], options);
+        if (indexes.length > 0 && values.length > 0) throw new TypeError("page.select() takes option values or { index } entries, not both");
+        if (indexes.length > 0) values.push("--index", indexes.join(","));
+        return runAct(["select", sel, ...values, ...actFlags(options, { within: "--within" }, "page.select()")], options);
       },
       selectOption: (selector, ...given) => pApi.select(selector, ...given),
-      check: (selector, options) => runAct(["check", selStr(selector, "page.check()")], options),
-      uncheck: (selector, options) => runAct(["uncheck", selStr(selector, "page.uncheck()")], options),
-      hover: (selector, options) => runAct(["hover", selStr(selector, "page.hover()"), ...flags(options, { within: "--within" }), ...positionFlag(options)], options),
+      check: (selector, options) => runAct(["check", selStr(selector, "page.check()"), ...actFlags(options, { within: "--within" }, "page.check()")], options),
+      uncheck: (selector, options) => runAct(["uncheck", selStr(selector, "page.uncheck()"), ...actFlags(options, { within: "--within" }, "page.uncheck()")], options),
+      hover: (selector, options) => runAct(["hover", selStr(selector, "page.hover()"), ...actFlags(options, { within: "--within" }, "page.hover()", ["position"]), ...positionFlag(options)], options),
       drag: (source, dst, options) => runAct(["drag", selectorOf(source, "page.drag()"), selectorOf(dst, "page.drag()"), ...flags(options, { before: "--before", after: "--after", synthetic: "--synthetic" })], options),
-      editCell: (selector, value, options) => runAct(["edit-cell", selectorOf(selector, "page.editCell()"), String(value), ...flags(options, { commit: "--commit", within: "--within" })], options),
+      editCell: (selector, value, options) => runAct(["edit-cell", selectorOf(selector, "page.editCell()"), String(value), ...actFlags(options, { commit: "--commit", within: "--within" }, "page.editCell()")], options),
       fillOtp: (code, options) => {
         options = plainObject(options) ? options : {};
         const profile = totpHandles.has(code) ? totpHandles.get(code) : plainObject(code) && typeof code.profile === "string" ? code.profile : null;
@@ -892,7 +872,7 @@
       url: urlValue,
       title: () => pBrowse("get", "title").then(data("title")),
       snapshot: (options) => pBrowse("snapshot", ...(typeof options === "string" || Array.isArray(options) ? words(options)
-        : flags(options, { interactive: "-i", compact: "-c", depth: "-d", selector: "-s", urls: "-u", diff: "--diff", all: "--all", cached: "--cached" }))).then(text),
+        : flags(options, { interactive: "-i", compact: "-c", depth: "-d", selector: "-s", urls: "-u", diff: "--diff", all: "--all", cached: "--cached", fold: "--fold" }))).then(text),
       links: (pattern) => pBrowse("read", "--links", pattern == null ? "" : String(pattern), "--list").then(data("links"),
         (error) => { if (error.code === "no_links") return []; throw error; }),
       wait: pWait,
@@ -1481,10 +1461,14 @@
   const page = makePageApi(null, null, closeTab);
   const openTab = async (url, options) => {
     const opts = plainObject(options) ? options : {};
+    const resolved = url !== undefined && url !== null && url !== "" ? await absolute(url) : null;
     const argv = ["tab", "new"];
-    if (url !== undefined && url !== null && url !== "") argv.push(await absolute(url));
+    if (resolved !== null && !resolved.startsWith("-")) argv.push(resolved);
     if (opts.label) argv.push("--label", String(opts.label));
     if (opts.background === true) argv.push("--background");
+    if (opts.lean === true) argv.push("--lean");
+    if (opts.instantMotion === true) argv.push("--instant-motion");
+    if (resolved !== null && resolved.startsWith("-")) argv.push("--", resolved);
     const req = { argv, parallelTab: true };
     if (opts.activate === true) req.activate = true;
     if (opts.keepBackground === true) req.keepBackground = true;
@@ -1672,6 +1656,7 @@
       selector: given.selector,
       urls: given.urls,
       all: given.all,
+      fold: given.fold,
     };
     const tree = await targetPage.snapshot(snapArg);
     const boundId = pageTargetIds.get(targetPage);

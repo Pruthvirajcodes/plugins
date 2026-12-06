@@ -47,7 +47,9 @@ descriptor as stdout and stderr, and inherits no other descriptor. The client al
 into `ws` or `port` first (`daemonEnvironment` in `spawn.ts`). The config is written to stdin as one JSON object
 and stdin is closed; the client waits for the write before it polls. Nothing goes in argv or the environment. The
 client then polls for the socket for up to 15 s; if the child exits and the lock isn't held, it fails at once with
-`the ardia browse daemon exited before it listened: <the log's last 2,000 bytes>`.
+`the ardia browse daemon exited before it listened (<how>; <lock>): <the log's last 2,000 bytes>`, where `<how>` is
+the child's exit status or the signal that killed it (status 0 is the daemon finding the session lock held) and
+`<lock>` says whether the session's lock file exists.
 
 `ardia daemon` refuses to run (exit 2) with any argument, with a terminal on stdin, or with a config it can't parse.
 

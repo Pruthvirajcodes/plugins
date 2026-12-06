@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Region</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 24px; }
+  .combo { position: relative; width: 240px; }
+  .combo button { width: 100%; padding: 8px; text-align: left; }
+  .list { display: none; position: absolute; left: 0; right: 0; top: 40px; list-style: none; margin: 0; padding: 4px 0; background: #fff; box-shadow: 0 4px 16px rgba(0,0,0,.2); }
+  .list.open { display: block; }
+  .list li { padding: 8px 12px; cursor: pointer; }
+  .list li:hover { background: #eef; }
+  .list .recent { height: 36px; padding: 0 12px; color: #666; cursor: default; }
+</style>
+</head>
+<body>
+<label id="region-label">Region</label>
+<div class="combo">
+  <button id="region" type="button" role="combobox" aria-labelledby="region-label" aria-haspopup="listbox" aria-expanded="false" aria-controls="region-list">Choose a region</button>
+  <ul id="region-list" class="list" role="listbox" aria-labelledby="region-label">
+    <li role="option" id="region-us">US</li>
+    <li role="option" id="region-eu">EU</li>
+    <li role="option" id="region-apac">APAC</li>
+  </ul>
+</div>
+<p id="picked"></p>
+<script>
+(() => {
+  const button = document.getElementById("region");
+  const list = document.getElementById("region-list");
+  const picked = document.getElementById("picked");
+  window.clicks = [];
+  button.addEventListener("click", () => {
+    const open = !list.classList.contains("open");
+    list.classList.toggle("open", open);
+    button.setAttribute("aria-expanded", String(open));
+  });
+  list.addEventListener("click", (event) => {
+    const option = event.target.closest("[role=option]");
+    if (!option) return;
+    window.clicks.push(option.textContent);
+    picked.textContent = option.textContent;
+    button.textContent = option.textContent;
+    list.classList.remove("open");
+    button.setAttribute("aria-expanded", "false");
+  });
+})();
+</script>
+</body>
+</html>

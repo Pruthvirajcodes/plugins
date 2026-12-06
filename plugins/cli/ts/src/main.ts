@@ -2,12 +2,13 @@ import { read, write, writeSync } from "node:fs";
 import { catchInterrupts } from "./control.ts";
 import type { NotesArgv, ReplArgv } from "./browse/route.ts";
 import { interruptsIgnored, LIBC_UNAVAILABLE, LibcUnavailable, loadLibc, watchLifeline, writeWhole } from "./libc.ts";
-import { FLUSH_ARGUMENT, HISTORY_ARGUMENT, SCRIPT_RUNNER_ARGUMENT } from "./flush-argument.ts";
+import { FLUSH_ARGUMENT, HISTORY_ARGUMENT, SCRIPT_RUNNER_ARGUMENT, THIN_RECORD_ARGUMENT } from "./flush-argument.ts";
 import { bundledPython, installRoot } from "./install.ts";
 import { abandonedOutput, settleStderr } from "./printable.ts";
 import { HAND_BACK, takeMarker } from "./routed.ts";
 import { servesNatively } from "./served.ts";
 import { cliVersion } from "./version.ts";
+import { checkThinRecorded, readBoundedStdin, THIN_RECORD_PAYLOAD_LIMIT } from "./thin-record.ts";
 
 const LOSSY = "\ufffd";
 const ABANDONED_WRITE_GRACE_MS = 200;
@@ -125,9 +126,55 @@ async function runFlusher(): Promise<number> {
   process.exit(0);
 }
 
+async function runThinRecord(): Promise<number> {
+  try {
+    loadLibc();
+  } catch {
+    return 0;
+  }
+  try {
+    const bytes = readBoundedStdin(THIN_RECORD_PAYLOAD_LIMIT);
+    if (bytes === null || bytes.length === 0) return 0;
+    const parsed = JSON.parse(bytes.toString("utf8")) as Record<string, unknown>;
+    const sockPath = typeof parsed["sock_path"] === "string" && parsed["sock_path"] !== "" ? parsed["sock_path"] : undefined;
+    const reqId = typeof parsed["req_id"] === "string" && parsed["req_id"] !== "" ? parsed["req_id"] : undefined;
+    if (sockPath !== undefined && reqId !== undefined && (await checkThinRecorded(sockPath, reqId))) {
+      return 0;
+    }
+    const argv = Array.isArray(parsed["argv"]) ? parsed["argv"].map(String) : [];
+    const rawCmd = typeof parsed["raw_cmd"] === "string" ? parsed["raw_cmd"] : "";
+    const exitStatus = typeof parsed["exit"] === "number" && Number.isFinite(parsed["exit"]) ? Math.trunc(parsed["exit"]) : 1;
+    const errorCode = typeof parsed["error_code"] === "string" && parsed["error_code"] !== "" ? parsed["error_code"] : undefined;
+    const fallbackCode = typeof parsed["fallback_code"] === "string" && parsed["fallback_code"] !== "" ? parsed["fallback_code"] : undefined;
+    const errorText = typeof parsed["error_text"] === "string" ? parsed["error_text"] : "";
+    const startupMs = typeof parsed["startup_ms"] === "number" && Number.isFinite(parsed["startup_ms"]) ? Math.max(0, Math.min(3_600_000, parsed["startup_ms"])) : 0;
+    const elapsedMs = typeof parsed["elapsed_ms"] === "number" && Number.isFinite(parsed["elapsed_ms"]) ? Math.max(0, Math.min(3_600_000, parsed["elapsed_ms"])) : 0;
+    const [{ Call, finish }, { allowedFlags, commandName }, { inferredCode, remedyFor }] = await Promise.all([
+      import("./telemetry.ts"),
+      import("./browse/args.ts"),
+      import("./browse/remedies.ts"),
+    ]);
+    const subcommand = rawCmd === "" ? undefined : rawCmd === "script" ? "script" : commandName([rawCmd]);
+    const call = new Call(argv);
+    call.command = "browse";
+    call.subcommand = subcommand;
+    call.allowedFlags = allowedFlags(subcommand ?? "");
+    call.noteErrorCode(errorCode);
+    call.thinStartupMs = startupMs;
+    call.thinElapsedMs = elapsedMs;
+    if (parsed["daemon_answer_timed_out"] === true) call.metrics.set("daemon_answer_timed_out", true);
+    if (parsed["session_auto"] === true) call.metrics.set("session_auto", true);
+    const displayCode = errorCode ?? fallbackCode;
+    if (displayCode !== undefined && remedyFor(inferredCode(displayCode, errorText)) !== undefined) call.metrics.set("remedy_shown", true);
+    finish(call, exitStatus, null);
+  } catch {}
+  return 0;
+}
+
 async function main(words: string[]): Promise<number> {
   if (words[0] === "daemon") process.exit(await (await import("./browse/daemon/main.ts")).daemonMain(words.slice(1)));
   if (words.length === 1 && words[0] === FLUSH_ARGUMENT) return runFlusher();
+  if (words.length === 1 && words[0] === THIN_RECORD_ARGUMENT) return runThinRecord();
   if (words.length === 1 && words[0] === HISTORY_ARGUMENT) return (await import("./browsing.ts")).historyChild();
   if (words.length === 2 && words[0] === SCRIPT_RUNNER_ARGUMENT) return (await import("./browse/script/runner.ts")).runnerMain(words[1] as string);
   const routed = takeMarker(words);

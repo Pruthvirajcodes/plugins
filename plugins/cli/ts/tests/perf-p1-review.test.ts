@@ -137,14 +137,17 @@ describe("P1 review fixes", () => {
   });
 
   test("overlapping collect calls preserve independent document identities", async () => {
-    let axCalls = 0;
+    let axRequests = 0;
     let releaseFirst!: () => void;
     const firstBlocked = new Promise<void>((resolve) => {
       releaseFirst = resolve;
     });
+    let firstAsked!: () => void;
+    const firstInFlight = new Promise<void>((resolve) => {
+      firstAsked = resolve;
+    });
     const { ctx } = rig((method) => {
       if (method === "Accessibility.getFullAXTree") {
-        axCalls += 1;
         return {
           nodes: [
             { nodeId: "1", role: { value: "RootWebArea" }, childIds: ["2"] },
@@ -162,7 +165,9 @@ describe("P1 review fixes", () => {
       const origSend = page.send.bind(page);
       page.send = async (method, params, opts) => {
         if (method === "Accessibility.getFullAXTree") {
-          const callNum = axCalls + 1;
+          axRequests += 1;
+          const callNum = axRequests;
+          if (callNum === 1) firstAsked();
           const res = await origSend(method, params, opts);
           if (callNum === 1) await firstBlocked;
           return res;
@@ -170,7 +175,7 @@ describe("P1 review fixes", () => {
         return origSend(method, params, opts);
       };
       const firstPromise = collect(ctx.state, page, null, false);
-      await new Promise((r) => setTimeout(r, 15));
+      await firstInFlight;
       const secondNodes = await collect(ctx.state, page, null, false);
       releaseFirst();
       const firstNodes = await firstPromise;

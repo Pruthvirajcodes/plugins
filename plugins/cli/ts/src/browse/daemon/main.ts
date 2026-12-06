@@ -4,7 +4,7 @@ import { isatty } from "node:tty";
 import { LIBC_UNAVAILABLE, LibcUnavailable, loadLibc, nonBlocking } from "../../libc.ts";
 import { reportException } from "../../telemetry.ts";
 import { registerUrlSecrets } from "../endpoint.ts";
-import { PathError } from "../paths.ts";
+import { closeFd, PathError } from "../paths.ts";
 import { seedTokens } from "../tokens.ts";
 import { BadConfig, CONFIG_LIMIT, type DaemonConfig, parseConfig } from "./config.ts";
 import { log } from "./log.ts";
@@ -88,13 +88,32 @@ export async function daemonMain(argv: string[]): Promise<number> {
   log.configure(config.debug);
   process.on("unhandledRejection", (error) => log.exception("a background task failed", error));
   const where = { dataRoot: config.dataRoot, testEndpoint: Boolean(config.ws || config.port) };
+  let readyFd: number | null = null;
+  if (config.readyFd === 3) {
+    try {
+      const stat = fs.fstatSync(3);
+      if (stat.isFIFO() || stat.isSocket()) readyFd = 3;
+    } catch {}
+  }
+  const finishReady = (notify: boolean) => {
+    const fd = readyFd;
+    if (fd === null) return;
+    readyFd = null;
+    if (notify) {
+      try {
+        fs.writeSync(fd, "R");
+      } catch {}
+    }
+    closeFd(fd);
+  };
   const lease = takeLease();
   process.once("exit", () => dropLease(lease));
   try {
     const { Daemon } = await import("./server.ts");
     const daemon = new Daemon(config);
-    return await daemon.run();
+    return await daemon.run(() => finishReady(true));
   } catch (error) {
+    finishReady(false);
     if (error instanceof PathError) {
       log.raw(`ardia browse daemon: ${error.message}\n`);
       return 2;
@@ -103,6 +122,7 @@ export async function daemonMain(argv: string[]): Promise<number> {
     log.exception("the browse daemon failed", error);
     return 1;
   } finally {
+    finishReady(false);
     dropLease(lease);
   }
 }

@@ -1,8 +1,13 @@
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
-import { type Value } from "../../json.ts";
+import { Float, type Value } from "../../json.ts";
 import { armWatchdog, disarmWatchdog, peerUid, removeDirAt, renameExclusiveAt } from "../../libc.ts";
+import { ancestry, fromChain } from "../../caller.ts";
+import { codeJsonAnswer, decorateFailure } from "../answer-codes.ts";
+import { allowedFlags, commandName } from "../args.ts";
+import { cleanMetrics, outputChars } from "../answer.ts";
+import { AUTO_LOCK, AUTO_REGISTRY, EVICT_TOKEN, readRegistry, reservationHolds, withRegistry, writeRegistry } from "../session.ts";
 import { codeOf, uid } from "../../paths.ts";
 import { formatG, roundHalfEven } from "../../pylib/format.ts";
 import { PyException } from "../../pylib/str.ts";
@@ -18,13 +23,12 @@ import { release as releaseClaims } from "./claims.ts";
 import { type DaemonConfig } from "./config.ts";
 import { type Grant, TabScheduler } from "./scheduler.ts";
 import { laneOf, SESSION_LANE } from "./lanes.ts";
-import { EVICT_TOKEN, reservationHolds, withRegistry } from "../session.ts";
 import { bindCommandLock } from "../capture/store.ts";
 import { closeCaptures } from "../capture/close.ts";
 import { type Caller, parseCaller } from "./announce.ts";
 import { log } from "./log.ts";
 import { canonical } from "./names.ts";
-import { type Answer, encodeAnswer, joinedBatch, MAX_REQUEST, MAX_RESPONSE, type Options, pyValue, render, Result, timedOut } from "./render.ts";
+import { type Answer, encodeAnswer, joinedBatch, MAX_REQUEST, MAX_RESPONSE, type Options, pyValue, render, replyBytes, replyFloorBytes, Result, timedOut } from "./render.ts";
 import { redact } from "../../redact.ts";
 import { stripLoneSurrogates } from "../untrusted.ts";
 import { parseText } from "../../json.ts";
@@ -34,8 +38,8 @@ import { resetSpares, scheduleWarmSpare, stopSpares } from "../script/host.ts";
 import { State } from "../state/state.ts";
 import { appCall, appTabMap, resetControlPool } from "../state/apptabs.ts";
 import { heldAppTabs, recentlyUsed, shouldScan, TabHolds } from "./holds.ts";
-import { reportException } from "../../telemetry.ts";
-import { buildStamp, cliVersion } from "../../version.ts";
+import { Call, finishThin, reportException } from "../../telemetry.ts";
+import { buildStamp, cliVersion, isDevBuild } from "../../version.ts";
 
 let commandsReady: Promise<void> | null = null;
 function ensureCommands(): Promise<void> {
@@ -89,7 +93,8 @@ export class Daemon {
   readonly dirFd: number;
   readonly key: string;
   readonly sock: string;
-  readonly lockFd: number | null;
+  lockFd: number | null;
+  private readonly lockFile: { dev: bigint; ino: bigint } | null;
   readonly state: State;
   readonly lock = new TabScheduler();
   pending = 0;
@@ -108,6 +113,7 @@ export class Daemon {
   cleanupTimeout = CLEANUP_TIMEOUT;
   closeTimeout = CLEANUP_TIMEOUT;
   socketDrainTimeout = SOCKET_DRAIN_TIMEOUT;
+  replyLimit = MAX_RESPONSE;
   responseLimits: ResponseLimits = {
     connection: CONNECTION_RESPONSE_BUDGET,
     daemon: DAEMON_RESPONSE_BUDGET,
@@ -131,6 +137,13 @@ export class Daemon {
   private readonly stopped: Promise<void>;
   private server: net.Server | null = null;
   private readonly persistentSockets = new Set<{ stopAccepting: () => void; drain: () => Promise<void>; destroy: () => void }>();
+  private readonly callerCache = new Map<string, Caller | null>();
+  readonly producing = { read: 0, other: 0 };
+  private readonly recordedThinIds = new Map<string, number>();
+  private readonly outstandingThinIds = new Set<string>();
+  private readonly cancelledThinIds = new Set<string>();
+  private lastAutoTouchSec = -1;
+  private lastAutoTouchStat = "";
 
   constructor(readonly config: DaemonConfig) {
     this.dirFd = browseDir(config.dataRoot);
@@ -141,6 +154,11 @@ export class Daemon {
     } catch (error) {
       closeFd(this.dirFd);
       throw error;
+    }
+    if (this.lockFd === null) this.lockFile = null;
+    else {
+      const held = fs.fstatSync(this.lockFd, { bigint: true });
+      this.lockFile = { dev: held.dev, ino: held.ino };
     }
     this.state = new State(
       { session: config.session, key: config.key, owner: config.owner, browseFd: this.dirFd, noAutoDialog: config.noAutoDialog, pinTab: config.pinTab, dataDir: config.dataDir, dataRoot: config.dataRoot },
@@ -271,7 +289,7 @@ export class Daemon {
     this.exit(SHUTDOWN_EXIT);
   }
 
-  async run(): Promise<number> {
+  async run(onReady?: () => void): Promise<number> {
     if (this.lockFd === null) return 0;
     this.enterFolder();
     if (socketIsOurs(this.sock, this.dirFd)) unlinkQuietly(this.sock, this.dirFd);
@@ -294,6 +312,7 @@ export class Daemon {
     let watch: ReturnType<typeof setInterval> | null = null;
     try {
       if (!this.stopping) resetSpares();
+      onReady?.();
       if (!this.stopping) {
         void ensureCommands().catch((error: unknown) => log.exception("command preload failed", error));
         scheduleWarmSpare();
@@ -324,8 +343,21 @@ export class Daemon {
       log.warning("the shutdown watchdog fired while cleanup finished; waiting for it to exit");
       await new Promise(() => {});
     }
-    closeFd(this.lockFd);
+    this.releaseLock();
     return 0;
+  }
+
+  releaseLock(): void {
+    const fd = this.lockFd;
+    if (fd === null) return;
+    this.lockFd = null;
+    let still: fs.BigIntStats;
+    try {
+      still = fs.fstatSync(fd, { bigint: true });
+    } catch {
+      return;
+    }
+    if (this.lockFile !== null && still.dev === this.lockFile.dev && still.ino === this.lockFile.ino) closeFd(fd);
   }
 
   beginStop(): void {
@@ -400,8 +432,7 @@ export class Daemon {
     await this.state.disconnect();
   }
 
-  async idleTick(): Promise<void> {
-    const now = monotonic();
+  async idleTick(now: number = monotonic()): Promise<void> {
     if (this.state.lost || this.state.restarted) {
       if (this.pending === 0 || now - this.last > EXIT_GRACE) this.stopNow();
       return;
@@ -470,7 +501,164 @@ export class Daemon {
 
 
 
-  private async encodeRequest(request: Request, stop: AbortController, reqId: number | null): Promise<Buffer> {
+  private resolveThinCaller(ppid: number): Caller | null {
+    if (!Number.isSafeInteger(ppid) || ppid <= 1) return null;
+    let cacheKey: string | null = null;
+    if (process.platform === "linux") {
+      try {
+        const stat = fs.readFileSync(`/proc/${ppid}/stat`, "utf8");
+        const close = stat.lastIndexOf(")");
+        if (close >= 0) {
+          const fields = stat.slice(close + 2).split(" ");
+          const parentPpid = fields[1];
+          const started = fields[19];
+          if (started && parentPpid) cacheKey = `${ppid}:${started}:${parentPpid}`;
+        }
+      } catch {}
+    }
+    if (cacheKey !== null && this.callerCache.has(cacheKey)) return this.callerCache.get(cacheKey) ?? null;
+    let resolved: Caller | null = null;
+    try {
+      const found = fromChain(ancestry(ppid));
+      resolved = parseCaller(found.app === undefined ? { name: found.name } : { name: found.name, app: found.app });
+    } catch {}
+    if (cacheKey !== null) {
+      if (this.callerCache.size >= 16) {
+        const oldest = this.callerCache.keys().next().value;
+        if (oldest !== undefined) this.callerCache.delete(oldest);
+      }
+      this.callerCache.set(cacheKey, resolved);
+    }
+    return resolved;
+  }
+
+  private autoRegistryStat(): string {
+    try {
+      const st = fs.lstatSync(path.join(this.config.dataRoot, "Browse", AUTO_REGISTRY));
+      return `${st.ino}:${st.mtimeMs}:${st.size}`;
+    } catch {
+      return "";
+    }
+  }
+
+  private noteBounded(set: Set<string>, id: string): void {
+    set.add(id);
+    if (set.size > 256) {
+      const oldest = set.values().next().value;
+      if (oldest !== undefined) set.delete(oldest);
+    }
+  }
+
+  private noteRecordedThinId(id: string): void {
+    const now = Date.now();
+    this.recordedThinIds.set(id, now + 60_000);
+    if (this.recordedThinIds.size > 256) {
+      for (const [key, expires] of this.recordedThinIds) {
+        if (this.recordedThinIds.size <= 256) break;
+        if (!this.outstandingThinIds.has(key) && expires <= now) this.recordedThinIds.delete(key);
+      }
+      if (this.recordedThinIds.size > 1024) {
+        for (const key of this.recordedThinIds.keys()) {
+          if (this.recordedThinIds.size <= 512) break;
+          if (!this.outstandingThinIds.has(key)) this.recordedThinIds.delete(key);
+        }
+      }
+    }
+  }
+
+  private async touchAutoSession(signal: AbortSignal): Promise<boolean> {
+    const nowSec = Math.trunc(Date.now() / 1000);
+    const statNow = this.autoRegistryStat();
+    if (nowSec === this.lastAutoTouchSec && statNow !== "" && statNow === this.lastAutoTouchStat) return true;
+    let lock: number | null = null;
+    const deadline = Date.now() + 200;
+    for (;;) {
+      try {
+        lock = takeLock(AUTO_LOCK, this.dirFd);
+      } catch {
+        return false;
+      }
+      if (lock !== null) break;
+      if (signal.aborted || Date.now() >= deadline) return false;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        }, 10);
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+    }
+    try {
+      const registry = readRegistry(this.dirFd);
+      if (Object.hasOwn(registry.evicted, this.key)) return false;
+      if (registry.reserved && Object.hasOwn(registry.reserved, this.key)) delete registry.reserved[this.key];
+      registry.sessions[this.key] = nowSec;
+      writeRegistry(this.dirFd, registry);
+      this.lastAutoTouchSec = nowSec;
+      this.lastAutoTouchStat = this.autoRegistryStat();
+      return true;
+    } catch {
+      return false;
+    } finally {
+      closeFd(lock);
+    }
+  }
+
+  private enterDaemonProducer(readLane: boolean): boolean {
+    if ((readLane ? this.producing.read : this.producing.other) >= DAEMON_PRODUCERS_PER_LANE) return false;
+    if (readLane) this.producing.read += 1;
+    else this.producing.other += 1;
+    return true;
+  }
+
+  private leaveDaemonProducer(readLane: boolean): void {
+    if (readLane) this.producing.read -= 1;
+    else this.producing.other -= 1;
+    this.responses.wake();
+  }
+
+  private isReadLane(request: Request): boolean {
+    const argv = Array.isArray(request["argv"]) ? (request["argv"] as unknown[]) : [];
+    const name = argv.length > 0 ? canonical(String(argv[0])) : "";
+    if (name === "" || name === "close") return false;
+    return laneOf(name, argv.slice(1).map(String), this.state).kind === "read";
+  }
+
+  private async encodeRequest(
+    request: Request,
+    stop: AbortController,
+    reqId: number | null,
+    socketClosed?: () => boolean,
+    admit?: (bytes: number) => Promise<void>,
+  ): Promise<Buffer> {
+    if (request["thin_auto"] === true && !(await this.touchAutoSession(stop.signal))) {
+      const fields: [string, Value][] = [["busy_elsewhere", true], ["daemon", `ts/${cliVersion()}`]];
+      if (reqId !== null) fields.push(["req_id", BigInt(reqId)]);
+      return encodeAnswer(0, "", "", fields, MAX_RESPONSE, "", Boolean(record(request["options"])["json"]));
+    }
+    const isThin = request["thin_client"] === true;
+    const thinReqId = typeof request["thin_req_id"] === "string" && request["thin_req_id"] !== "" ? request["thin_req_id"] : null;
+    let thinCall: Call | null = null;
+    if (isThin && !isDevBuild()) {
+      const thinArgv = Array.isArray(request["thin_argv"]) ? request["thin_argv"].map(String) : [];
+      thinCall = new Call(thinArgv);
+      thinCall.command = "browse";
+      const thinStartMs = typeof request["thin_start_ms"] === "number" && Number.isFinite(request["thin_start_ms"]) ? request["thin_start_ms"] : null;
+      const thinDaemonMs =
+        request["thin_daemon_spawned"] === true && typeof request["thin_daemon_start_ms"] === "number" && Number.isFinite(request["thin_daemon_start_ms"])
+          ? Math.max(0, Math.min(3_600_000, request["thin_daemon_start_ms"]))
+          : null;
+      const rawStartupMs = thinStartMs !== null ? Math.max(0, Math.min(3_600_000, Date.now() - thinStartMs)) : 0;
+      thinCall.thinStartupMs = thinDaemonMs !== null ? Math.max(0, rawStartupMs - thinDaemonMs) : rawStartupMs;
+      if (request["thin_daemon_spawned"] === true) {
+        thinCall.metrics.set("daemon_spawned", true);
+        if (thinDaemonMs !== null) thinCall.metrics.set("daemon_start_ms", new Float(thinDaemonMs));
+      }
+    }
     let metrics: Metrics | undefined;
     const execute = withSignal(stop.signal, () =>
       begin(request as never, (current) => {
@@ -478,34 +666,84 @@ export class Daemon {
         return this.execute(request);
       }),
     );
-    const [code, out, err, body] = await execute;
+    let [code, out, err, body] = await execute;
     const fields: [string, Value][] = [];
-    if (body) fields.push(["body", Buffer.from(body).toString("base64")], ["body_bytes", BigInt(body.length)]);
     const extra = answerFields(metrics);
+    const requestOptions = record(request["options"]);
+    const asJson = Boolean(requestOptions["json"]);
+    const rawCmd = Array.isArray(request["argv"]) && request["argv"].length > 0 ? String(request["argv"][0]) : "";
+    const argv0 = rawCmd !== "" ? canonical(rawCmd) : "";
+    if (isThin && !request["busy_elsewhere"]) {
+      let showedRemedy = false;
+      if (code !== 0) {
+        const shaped = new Map<string, Value>([["exit", BigInt(code)], ["out", out], ["err", err]]);
+        if (extra.code) shaped.set("code", extra.code);
+        if (asJson) codeJsonAnswer(shaped, rawCmd);
+        showedRemedy = decorateFailure(shaped, rawCmd);
+        const nextOut = shaped.get("out");
+        const nextErr = shaped.get("err");
+        if (typeof nextOut === "string") out = nextOut;
+        if (typeof nextErr === "string") err = nextErr;
+      }
+      const cancelledByThin = thinReqId !== null && this.cancelledThinIds.has(thinReqId);
+      if (thinCall !== null && !cancelledByThin && !stop.signal.aborted && !(socketClosed?.() ?? false)) {
+        const sub = rawCmd === "script" ? "script" : commandName([rawCmd]);
+        thinCall.subcommand = sub;
+        thinCall.allowedFlags = allowedFlags(sub);
+        thinCall.noteErrorCode(extra.code);
+        const metricMap = extra.metrics ? new Map<string, Value>([...extra.metrics].map(([k, v]): [string, Value] => [k, typeof v === "number" ? BigInt(v) : v])) : undefined;
+        for (const [k, v] of cleanMetrics(metricMap)) thinCall.metrics.set(k, v);
+        if (showedRemedy) thinCall.metrics.set("remedy_shown", true);
+        if (request["thin_auto"] === true) thinCall.metrics.set("session_auto", true);
+        thinCall.metrics.set("output_chars", outputChars(new Map<string, Value>([["out", out], ["err", err]])));
+        const thinHome = typeof request["thin_home"] === "string" && request["thin_home"] !== "" ? request["thin_home"] : undefined;
+        const thinXdg = typeof request["thin_xdg_data_home"] === "string" && request["thin_xdg_data_home"] !== "" ? request["thin_xdg_data_home"] : undefined;
+        const thinDataRoot = typeof request["thin_data_root"] === "string" && request["thin_data_root"] !== "" ? request["thin_data_root"] : this.config.dataRoot;
+        const thinInstalled = typeof request["thin_installed_root"] === "string" && request["thin_installed_root"] !== "" ? request["thin_installed_root"] : undefined;
+        const thinTestEp = request["thin_test_endpoint"] === true;
+        if (thinReqId !== null) this.noteRecordedThinId(thinReqId);
+        if (finishThin(thinCall, code, {
+          recordTelemetry: request["thin_telemetry"] === true,
+          promptAllowed: request["thin_prompt"] === true,
+          dataRoot: thinDataRoot,
+          installedRoot: thinInstalled,
+          testEndpoint: thinTestEp,
+          home: thinHome,
+          xdgDataHome: thinXdg,
+        })) {
+          fields.push(["star_prompt", true]);
+        }
+      }
+    }
     if (extra.metrics) fields.push(["metrics", new Map([...extra.metrics].map(([key, value]): [string, Value] => [key, typeof value === "number" ? BigInt(value) : value]))]);
     if (extra.code) fields.push(["code", extra.code]);
     if (extra.failed_step_command) fields.push(["failed_step_command", extra.failed_step_command]);
     if (request["busy_elsewhere"]) fields.push(["busy_elsewhere", true]);
     if (metrics?.display && metrics.display.length > 0) fields.push(["display", pyValue(metrics.display)]);
-    const requestOptions = record(request["options"]);
     if (requestOptions["include_active_tab"]) {
       const activeTab = activeTabField(this.state);
       if (activeTab !== undefined) fields.push(["active_tab", activeTab]);
     }
     if (reqId !== null) fields.push(["req_id", BigInt(reqId)]);
     fields.push(["daemon", `ts/${cliVersion()}`]);
-    const argv0 = Array.isArray(request["argv"]) && request["argv"].length > 0 ? canonical(String(request["argv"][0])) : "";
-    return encodeAnswer(code, out, err, fields, MAX_RESPONSE, argv0, Boolean(requestOptions["json"]));
+    const bodyLength = body ? body.length : null;
+    const floor = replyFloorBytes(out, err, fields, bodyLength);
+    if (floor > this.replyLimit) return encodeAnswer(code, out, err, fields, this.replyLimit, argv0, asJson, floor);
+    if (admit !== undefined) await admit(Math.min(replyBytes(code, out, err, fields, bodyLength), this.replyLimit));
+    if (body) fields.unshift(["body", Buffer.from(body).toString("base64")], ["body_bytes", BigInt(body.length)]);
+    return encodeAnswer(code, out, err, fields, this.replyLimit, argv0, asJson);
   }
 
   private async handlePersistent(socket: net.Socket, first: Request, initialTail: Buffer): Promise<void> {
     const inFlight = new Map<number, AbortController>();
     const allStops = new Set<AbortController>();
     const tasks = new Set<Promise<void>>();
-    let writeChain = Promise.resolve();
+    const pendingWrites = new PendingWrites();
+    const allWritten = () => pendingWrites.settled();
     let buffer = initialTail;
     let closed = false;
     let readPaused = false;
+    let inputEnded = false;
     let accepting = !this.stopping;
     let partialTimer: ReturnType<typeof setTimeout> | null = null;
     let resolveDone: () => void = () => {};
@@ -526,10 +764,11 @@ export class Daemon {
       for (const stop of allStops) stop.abort(new Cancelled());
       resolveDone();
     };
+    const inputDone = () => !accepting || (inputEnded && buffer.indexOf(0x0a) < 0);
     const maybeEndDrained = () => {
-      if (!accepting && !closed && tasks.size === 0) {
-        void writeChain.finally(() => {
-          if (!closed && tasks.size === 0) {
+      if (inputDone() && !closed && tasks.size === 0) {
+        void allWritten().then(() => {
+          if (!closed && tasks.size === 0 && inputDone()) {
             finish();
             socket.end();
           }
@@ -543,7 +782,7 @@ export class Daemon {
       },
       drain: async () => {
         await Promise.allSettled(tasks);
-        await writeChain;
+        await allWritten();
       },
       destroy: () => {
         finish();
@@ -565,20 +804,35 @@ export class Daemon {
       },
       () => finish(),
     );
-    const writeSerialized = (encoded: Buffer): Promise<void> => {
-      const writing = closed ? Promise.resolve() : outbound.write(encoded);
-      writeChain = writing.catch(() => undefined);
+    const writeSerialized = (encoded: Buffer, admitted?: Admitted): Promise<void> => {
+      const writing = closed ? Promise.resolve() : outbound.write(encoded, admitted);
+      pendingWrites.track(writing);
       return writing;
+    };
+    const producers = { read: 0, other: 0 };
+    const enterProducer = (readLane: boolean): boolean => {
+      if (outbound.pressured || (readLane ? producers.read : producers.other) >= PRODUCERS_PER_LANE) return false;
+      if (!this.enterDaemonProducer(readLane)) return false;
+      if (readLane) producers.read += 1;
+      else producers.other += 1;
+      return true;
     };
     const errorReply = (reqId: number | null, text: string, code: string): Buffer => {
       const fields: [string, Value][] = [["code", code], ["daemon", `ts/${cliVersion()}`]];
       if (reqId !== null) fields.push(["req_id", BigInt(reqId)]);
       return encodeAnswer(1, "", `✗ ${text}\n`, fields, MAX_RESPONSE);
     };
+    const cancelledIds = new Set<number>();
+    const cancelledReply = (reqId: number): Buffer =>
+      encodeAnswer(130, "", "cancelled\n", [["code", "interrupted"], ["daemon", `ts/${cliVersion()}`], ["req_id", BigInt(reqId)]], MAX_RESPONSE);
     const dispatchOne = (req: Request) => {
       if (closed) return;
       if (typeof req["cancel"] === "number" && Number.isSafeInteger(req["cancel"])) {
-        inFlight.get(req["cancel"])?.abort(new Cancelled());
+        const target = inFlight.get(req["cancel"]);
+        if (target !== undefined && !target.signal.aborted) {
+          cancelledIds.add(req["cancel"]);
+          target.abort(new Cancelled());
+        }
         return;
       }
       const rawId = req["req_id"];
@@ -604,21 +858,46 @@ export class Daemon {
       allStops.add(stop);
       this.pending += 1;
       this.last = monotonic();
+      const reservation: Admitted = { bytes: 0, release: () => {} };
       const job = (async () => {
         try {
           let encoded: Buffer;
           try {
-            encoded = await this.encodeRequest(req, stop, reqId);
+            const readLane = this.isReadLane(req);
+            await this.responses.until(() => enterProducer(readLane), stop.signal, outbound);
+            try {
+              if (stop.signal.aborted) throw new Cancelled();
+              encoded = await this.encodeRequest(req, stop, reqId, () => closed, async (bytes) => {
+                reservation.release = await this.responses.reserve(outbound, bytes, stop.signal);
+                reservation.bytes = bytes;
+              });
+            } finally {
+              if (readLane) producers.read -= 1;
+              else producers.other -= 1;
+              this.leaveDaemonProducer(readLane);
+            }
           } catch (error) {
-            if (error instanceof Gone || error instanceof Cancelled) return;
+            if (error instanceof Gone) return;
+            if (error instanceof Cancelled) {
+              if (!closed && cancelledIds.has(reqId)) await writeSerialized(cancelledReply(reqId));
+              return;
+            }
             log.exception("request failed", error);
             encoded = errorReply(reqId, error instanceof Error ? error.message : String(error), "internal_error");
           }
-          if (closed || stop.signal.aborted) return;
-          await writeSerialized(encoded);
+          if (closed) return;
+          if (stop.signal.aborted) {
+            if (cancelledIds.has(reqId)) await writeSerialized(cancelledReply(reqId));
+            return;
+          }
+          const writing = writeSerialized(encoded, reservation);
+          reservation.release();
+          await writing;
         } catch (error) {
           if (!(error instanceof Gone) && !(error instanceof Cancelled)) log.exception("request failed", error);
         } finally {
+          reservation.release();
+          cancelledIds.delete(reqId);
           if (inFlight.get(reqId) === stop) inFlight.delete(reqId);
           allStops.delete(stop);
           this.pending -= 1;
@@ -638,6 +917,12 @@ export class Daemon {
       while (!closed && !readPaused) {
         const nl = buffer.indexOf(0x0a);
         if (nl < 0) {
+          if (inputEnded) {
+            buffer = Buffer.alloc(0);
+            clearPartialTimer();
+            maybeEndDrained();
+            return;
+          }
           if (buffer.length >= MAX_REQUEST) {
             finish();
             socket.destroy();
@@ -680,16 +965,24 @@ export class Daemon {
       }
       drainBuffer();
     });
-    socket.on("end", finish);
+    const endInput = () => {
+      if (closed || inputEnded) return;
+      inputEnded = true;
+      clearPartialTimer();
+      if (!readPaused) drainBuffer();
+      maybeEndDrained();
+    };
+    socket.on("end", endInput);
     socket.on("close", finish);
     socket.on("error", finish);
     socket.resume();
     dispatchOne(first);
     drainBuffer();
-    if (socket.destroyed || socket.readableEnded) finish();
+    if (socket.destroyed) finish();
+    else if (socket.readableEnded) endInput();
     await done;
     await Promise.allSettled(tasks);
-    await writeChain;
+    await allWritten();
     this.persistentSockets.delete(entry);
     outbound.close();
     socket.destroy();
@@ -711,8 +1004,21 @@ export class Daemon {
     try {
       const reading = readFirstLine(socket);
       const { line, tail } = await reading.first;
+      if (line.length === 0) return;
       const request = parseRequest(line);
       if (request === null) return;
+      if (typeof request["thin_check_recorded"] === "string") {
+        const id = request["thin_check_recorded"];
+        const recorded = this.recordedThinIds.has(id);
+        if (!recorded) this.noteBounded(this.cancelledThinIds, id);
+        const outbound = this.responses.open(socket);
+        try {
+          await outbound.write(Buffer.from(`${JSON.stringify({ recorded })}\n`, "utf8"));
+        } finally {
+          outbound.close();
+        }
+        return;
+      }
       if (request["keep_alive"] === true) {
         handedOff = true;
         this.pending -= 1;
@@ -724,22 +1030,43 @@ export class Daemon {
       }
       if (tail.length > 0) return;
       socket.resume();
-      const stop = new AbortController();
-      const execute = this.encodeRequest(request, stop, null);
-      const task = { done: execute.catch(() => undefined), stop, startedAt: monotonic() };
-      this.active.add(task);
-      task.done.finally(() => this.active.delete(task));
-      const outcome = await Promise.race([execute.then((encoded) => ({ encoded }), (error: unknown) => ({ error })), reading.gone.then(() => ({ gone: true }))]);
-      if ("gone" in outcome) {
-        stop.abort(new Cancelled());
-        await task.done;
-        return;
+      const thinReqId = typeof request["thin_req_id"] === "string" && request["thin_req_id"] !== "" ? request["thin_req_id"] : null;
+      if (thinReqId !== null) {
+        this.outstandingThinIds.add(thinReqId);
+        socket.once("close", () => this.outstandingThinIds.delete(thinReqId));
       }
-      if ("error" in outcome) throw outcome.error;
+      const stop = new AbortController();
       const outbound = this.responses.open(socket);
+      const reservation: Admitted = { bytes: 0, release: () => {} };
       try {
-        await outbound.write(outcome.encoded);
+        const execute = (async () => {
+          const readLane = this.isReadLane(request);
+          await this.responses.until(() => this.enterDaemonProducer(readLane), stop.signal, outbound);
+          try {
+            if (stop.signal.aborted) throw new Cancelled();
+            return await this.encodeRequest(request, stop, null, () => socket.destroyed || socket.writableEnded, async (bytes) => {
+              reservation.release = await this.responses.reserve(outbound, bytes, stop.signal);
+              reservation.bytes = bytes;
+            });
+          } finally {
+            this.leaveDaemonProducer(readLane);
+          }
+        })();
+        const task = { done: execute.catch(() => undefined), stop, startedAt: monotonic() };
+        this.active.add(task);
+        task.done.finally(() => this.active.delete(task));
+        const outcome = await Promise.race([execute.then((encoded) => ({ encoded }), (error: unknown) => ({ error })), reading.gone.then(() => ({ gone: true }))]);
+        if ("gone" in outcome) {
+          stop.abort(new Cancelled());
+          await task.done;
+          return;
+        }
+        if ("error" in outcome) throw outcome.error;
+        const writing = outbound.write(outcome.encoded, reservation);
+        reservation.release();
+        await writing;
       } finally {
+        reservation.release();
         outbound.close();
       }
     } catch (error) {
@@ -759,16 +1086,16 @@ export class Daemon {
     const name = argv.length > 0 ? canonical(String(argv[0])) : "";
     const cwd = typeof request["cwd"] === "string" && request["cwd"] ? request["cwd"] : (process.env["HOME"] ?? "/");
     const ctx = new Ctx(this.state, options, cwd, record(request["env"]), typeof request["stdin"] === "string" ? request["stdin"] : null, name);
-    const caller = parseCaller(request["caller"]);
     if (options["no_auto_dialog"]) this.state.autoDialog = false;
     if (options["pin_tab"] !== undefined && options["pin_tab"] !== null) this.state.pinTab = Boolean(options["pin_tab"]);
     if (this.stopping) return this.refuseClosing(options, name);
-    if (name === "close") return this.close(ctx, caller);
     const words = argv.slice(1).map(String);
-    if (request["beside_if_busy"] && (this.lock.exclusive || this.lock.holds(SESSION_LANE))) {
+    if (name !== "close" && request["beside_if_busy"] && (this.lock.exclusive || this.lock.holds(SESSION_LANE))) {
       request["busy_elsewhere"] = true;
       return render(options, null, this.busyError(false), name);
     }
+    const caller = parseCaller(request["caller"]) ?? (typeof request["thin_ppid"] === "number" ? this.resolveThinCaller(request["thin_ppid"]) : null);
+    if (name === "close") return this.close(ctx, caller);
     const lane = laneOf(name, words, this.state);
     if (lane.kind === "read") return this.executeRead(ctx, name, words, options);
     let patience = queueWait(name, words, QUEUE_WAIT, name === "read" && Boolean(request["patient_queue"]));
@@ -1161,6 +1488,8 @@ export function readRequest(socket: net.Socket): { line: Promise<Buffer>; gone: 
 }
 
 export const CONNECTION_RESPONSE_BUDGET = MAX_RESPONSE + 4 * 1024 * 1024;
+export const PRODUCERS_PER_LANE = 4;
+export const DAEMON_PRODUCERS_PER_LANE = 2 * PRODUCERS_PER_LANE;
 export const DAEMON_RESPONSE_BUDGET = 2 * MAX_RESPONSE;
 export const RESPONSE_HIGH_WATER = 4 * 1024 * 1024;
 export const RESPONSE_LOW_WATER = 1024 * 1024;
@@ -1175,11 +1504,15 @@ export const REAL_TIMERS: Timers = {
   clear: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
 };
 
-type Queued = { data: Buffer; offset: number; resolve: () => void; reject: (error: unknown) => void };
+type Queued = { data: Buffer; offset: number; admitted: boolean; resolve: () => void; reject: (error: unknown) => void };
+
+export type Admitted = { bytes: number; release: () => void };
 
 export class ResponseBudget {
   total = 0;
+  reserved = 0;
   readonly outbounds = new Set<Outbound>();
+  private readonly waiters = new Set<() => void>();
 
   constructor(
     readonly limits: () => ResponseLimits,
@@ -1192,22 +1525,99 @@ export class ResponseBudget {
     return outbound;
   }
 
-  enforce(): void {
+  wake(): void {
+    for (const waiter of [...this.waiters]) waiter();
+  }
+
+  async until(ready: () => boolean, signal: AbortSignal, outbound: Outbound): Promise<void> {
+    for (;;) {
+      if (signal.aborted) throw new Cancelled();
+      if (outbound.dead) throw new Gone();
+      if (ready()) return;
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          this.waiters.delete(done);
+          signal.removeEventListener("abort", done);
+          resolve();
+        };
+        this.waiters.add(done);
+        signal.addEventListener("abort", done, { once: true });
+      });
+    }
+  }
+
+  fits(outbound: Outbound, bytes: number): boolean {
+    const limits = this.limits();
+    return outbound.queued + outbound.reserved + bytes <= limits.connection && this.total + this.reserved + bytes <= limits.daemon;
+  }
+
+  async reserve(outbound: Outbound, bytes: number, signal: AbortSignal): Promise<() => void> {
+    const limits = this.limits();
+    const wanted = Math.max(0, Math.min(bytes, limits.connection, limits.daemon));
+    await this.until(
+      () => {
+        if (!this.fits(outbound, wanted)) return false;
+        outbound.reserved += wanted;
+        this.reserved += wanted;
+        return true;
+      },
+      signal,
+      outbound,
+    );
+    let held = true;
+    return () => {
+      if (!held) return;
+      held = false;
+      outbound.reserved -= wanted;
+      this.reserved -= wanted;
+      this.wake();
+    };
+  }
+
+  makeRoom(writer: Outbound, bytes: number): boolean {
     const limit = this.limits().daemon;
-    while (this.total > limit) {
+    while (this.total + this.reserved + bytes > limit) {
       let largest: Outbound | null = null;
-      for (const outbound of this.outbounds) if (largest === null || outbound.queued > largest.queued) largest = outbound;
-      if (largest === null || largest.queued === 0) return;
+      for (const outbound of this.outbounds) {
+        if (outbound === writer || outbound.holdsAdmitted() || outbound.queued <= 0) continue;
+        if (largest === null || outbound.queued > largest.queued) largest = outbound;
+      }
+      if (largest === null) return false;
       largest.drop();
     }
+    return true;
+  }
+}
+
+export class PendingWrites {
+  private readonly pending = new Set<Promise<void>>();
+
+  get size(): number {
+    return this.pending.size;
+  }
+
+  track(writing: Promise<void>): void {
+    const settled = writing.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.pending.add(settled);
+    void settled.then(() => this.pending.delete(settled));
+  }
+
+  async settled(): Promise<void> {
+    while (this.pending.size > 0) await Promise.allSettled([...this.pending]);
   }
 }
 
 export class Outbound {
   queued = 0;
+  admittedQueued = 0;
+  reserved = 0;
   dead = false;
   pressured = false;
   private readonly waiting: Queued[] = [];
+  private readonly lifetime = new AbortController().signal;
   private writing = false;
   private deadline: unknown = null;
 
@@ -1221,20 +1631,53 @@ export class Outbound {
     socket.once("error", () => this.drop());
   }
 
-  write(data: Buffer): Promise<void> {
+  holdsAdmitted(): boolean {
+    return this.admittedQueued > 0 || this.reserved > 0;
+  }
+
+  write(data: Buffer, admitted?: Admitted): Promise<void> {
+    if (this.dead || this.socket.destroyed) return Promise.reject(new Gone());
+    const covered = admitted !== undefined && admitted.bytes >= data.length;
+    admitted?.release();
+    if (!covered && !this.roomFor(data.length)) {
+      const limits = this.budget.limits();
+      if (!this.holdsAdmitted() || data.length > Math.min(limits.connection, limits.daemon)) {
+        this.drop();
+        return Promise.reject(new Gone());
+      }
+      let written: Promise<void> | null = null;
+      return this.budget
+        .until(
+          () => {
+            if (!this.roomFor(data.length)) return false;
+            written = this.enqueue(data, false);
+            return true;
+          },
+          this.lifetime,
+          this,
+        )
+        .then(() => written ?? Promise.reject(new Gone()));
+    }
+    return this.enqueue(data, covered);
+  }
+
+  private roomFor(bytes: number): boolean {
+    return this.queued + this.reserved + bytes <= this.budget.limits().connection && this.budget.makeRoom(this, bytes);
+  }
+
+  private enqueue(data: Buffer, covered: boolean): Promise<void> {
     if (this.dead || this.socket.destroyed) return Promise.reject(new Gone());
     const limits = this.budget.limits();
     this.queued += data.length;
+    if (covered) this.admittedQueued += data.length;
     this.budget.total += data.length;
     const written = new Promise<void>((resolve, reject) => {
-      this.waiting.push({ data, offset: 0, resolve, reject });
+      this.waiting.push({ data, offset: 0, admitted: covered, resolve, reject });
     });
     if (this.queued > limits.connection) {
       this.drop();
       return written;
     }
-    this.budget.enforce();
-    if (this.dead) return written;
     if (!this.pressured && this.queued > limits.highWater) {
       this.pressured = true;
       this.onPressure(true);
@@ -1249,11 +1692,13 @@ export class Outbound {
     this.dead = true;
     this.budget.total -= this.queued;
     this.queued = 0;
+    this.admittedQueued = 0;
     this.budget.outbounds.delete(this);
     this.disarm();
     for (const item of this.waiting.splice(0)) item.reject(new Gone());
     this.socket.destroy();
     this.onDrop();
+    this.budget.wake();
   }
 
   private arm(): void {
@@ -1271,14 +1716,16 @@ export class Outbound {
     this.deadline = null;
   }
 
-  private release(bytes: number): void {
+  private release(bytes: number, admitted: boolean): void {
     if (this.dead) return;
     this.queued -= bytes;
+    if (admitted) this.admittedQueued -= bytes;
     this.budget.total -= bytes;
     if (this.pressured && this.queued <= this.budget.limits().lowWater) {
       this.pressured = false;
       this.onPressure(false);
     }
+    this.budget.wake();
   }
 
   private pump(): void {
@@ -1304,7 +1751,7 @@ export class Outbound {
       if (this.waiting.length > 0) this.arm();
       else this.disarm();
       if (finished) {
-        this.release(head.data.length);
+        this.release(head.data.length, head.admitted);
         head.resolve();
       }
       this.pump();
@@ -1316,7 +1763,9 @@ export class Outbound {
     if (!this.dead) {
       this.budget.total -= this.queued;
       this.queued = 0;
+      this.admittedQueued = 0;
     }
     this.budget.outbounds.delete(this);
+    this.budget.wake();
   }
 }

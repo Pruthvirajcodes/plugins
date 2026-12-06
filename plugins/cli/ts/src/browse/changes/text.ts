@@ -146,7 +146,11 @@ export function renderReportLines(report: Report, beforeKnown = true): ReportLin
   if (report.notes) plain(report.notes);
   if (report.document === "new" && beforeKnown) {
     const where = text && added.length < visibleAdded.length ? "; the ones marked [@e…] in its text below aren't repeated here" : "";
-    plain(`new document, ${visibleAdded.length} interactive nodes (its snapshot -i, so no need to take one${where}):`);
+    if (chromeCount > 0) {
+      plain(`new document, ${report.added.length} interactive nodes${where}:`);
+    } else {
+      plain(`new document, ${visibleAdded.length} interactive nodes (its snapshot -i, so no need to take one${where}):`);
+    }
   }
   if (chromeCount > 0) {
     plain(`+ ${chromeCount} unchanged site header/footer refs (\`snapshot -i\` lists all)`);

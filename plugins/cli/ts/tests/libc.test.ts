@@ -9,7 +9,7 @@ import { test } from "bun:test";
 import { BUILT_LIBC } from "./libc-loaded.ts";
 import { lockHolder } from "./peers.ts";
 import { offsetOf, systemPipe, systemStrerror } from "./system-libc.ts";
-import { dlopenReason, errnoError, flock, interruptsIgnored, LibcUnavailable, listAt, loadLibc, mkdirAt, nonBlocking, openAt, peerUid, sizeAt as rawSizeAt, strerror, unlinkAt, watchLifeline } from "../src/libc.ts";
+import { dlopenReason, errnoError, flock, interruptsIgnored, LibcUnavailable, listAt, loadLibc, mkdirAt, nonBlocking, openAt, peerUid, sizeAt as rawSizeAt, strerror, unlinkAt, watchLifeline, writeSome } from "../src/libc.ts";
 import { close, closeDir, listDir, openPrivate, openPrivateFile, PathError, readPrivate, renameIn, sizeAt, takeLock, unlinkQuietly, writePrivate } from "../src/privatefs.ts";
 
 const CLI = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -257,12 +257,15 @@ try { writeWhole(1, Buffer.alloc(1 << 20, 121)); process.exit(3); } catch (error
   const { read, write } = systemPipe();
   try {
     nonBlocking(write);
+    let filled = 0;
     for (const size of [65536, 1]) {
+      const chunk = Buffer.alloc(size, 120);
       for (;;) {
+        assert.ok(filled < 64 * 1024 * 1024, "the pipe took 64 MiB without filling up");
         try {
-          fs.writeSync(write, Buffer.alloc(size, 120));
+          filled += writeSome(write, chunk);
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === "EAGAIN") break;
+          if (Math.abs((error as NodeJS.ErrnoException).errno ?? 0) === os.constants.errno.EAGAIN) break;
           throw error;
         }
       }

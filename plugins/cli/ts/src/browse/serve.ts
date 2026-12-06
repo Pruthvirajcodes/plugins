@@ -2,19 +2,20 @@ import { closeSync, writeSync } from "node:fs";
 import { dumps, Float, type JsonObject, object, type Value } from "../json.ts";
 import { truthy as pyTruthy } from "../py.ts";
 import { codePoints, joinCodePoints } from "../pystr.ts";
+import { interrupted, interruptSubscription } from "../control.ts";
 import { routedCaller } from "../routed.ts";
 import { type Call, shareable } from "../telemetry.ts";
 import { noGet } from "./answer.ts";
 import { type Found, parseDuration, Usage } from "./args.ts";
 import { answerDeadline } from "./deadline.ts";
 import { BrowseError, builtinCrash, PythonCrash, unreachable } from "./errors.ts";
-import { Absent, CONNECT_WAIT_MS, connect, exchange, type Link, Stalled } from "./exchange.ts";
+import { Absent, CONNECT_WAIT_MS, connect, exchange, Interrupted, type Link, Stalled } from "./exchange.ts";
 import { encodeError } from "./output.ts";
 import { loadAnswer } from "./pyjson.ts";
 import type { Secrets } from "../redact.ts";
 import { agentEnv, endpointChoice, endpointKey, envSession, namespaceName, optionsFrom, rootOf, sessionKey, sessionName, sessionOwner, splitUrl, urlsWithSecrets } from "./request.ts";
 import { closeDir } from "../privatefs.ts";
-import { AUTO_SESSION_CAP, checkSocket, deriveAutoSession, EVICT_TOKEN, withoutSession, NoDaemon, openBrowseDir, osFailure, type Reservation, reservationHolds, resetNotice, settleEviction, useAutoSession, withRegistry } from "./session.ts";
+import { AUTO_SESSION_CAP, checkSocket, deriveAutoSession, EVICT_TOKEN, withoutClaim, withoutSession, NoDaemon, openBrowseDir, osFailure, type Reservation, reservationHolds, resetNotice, settleEviction, type Token, issueToken, useAutoSession, withRegistry } from "./session.ts";
 import { lockHeld } from "./paths.ts";
 import { truthy as argTruthy } from "./args.ts";
 import { awaitDaemon, type DaemonChoice, DaemonDidNotStart, spawnDaemon } from "./daemon/spawn.ts";
@@ -88,16 +89,17 @@ async function openIfLive(root: string, key: string): Promise<Link | null> {
   }
 }
 
-type Start = { root: string; key: string; config: JsonObject; python: string | null; call: Call };
+type Start = { root: string; key: string; config: JsonObject; python: string | null; call: Call; signal?: AbortSignal | null };
 
 async function ensureSession(start: Start): Promise<Link> {
   const live = await openIfLive(start.root, start.key);
   if (live !== null) return live;
+  if (start.signal?.aborted) throw unreachable("the ardia browse daemon start was cancelled");
   const choice: DaemonChoice = { kind: "ts", program: process.execPath };
   const dir = openBrowseDir(start.root);
   try {
     const started = performance.now();
-    const link = await awaitDaemon(dir.fd, start.key, spawnDaemon(dir.fd, start.key, start.config, choice), () => openIfLive(start.root, start.key));
+    const link = await awaitDaemon(dir.fd, start.key, spawnDaemon(dir.fd, start.key, start.config, choice), () => openIfLive(start.root, start.key), undefined, start.signal ?? null);
     start.call.metrics.set("daemon_spawned", true);
     start.call.metrics.set("daemon_start_ms", new Float(performance.now() - started));
     return link;
@@ -273,23 +275,66 @@ export async function claimAutoSession(root: string, namespace: string, keySourc
   return (await autoSession(root, namespace, keySource, timeout, call, id, signal)) as Auto;
 }
 
+const CLAIM_POLL_MS = 25;
+
+function claimWait(signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const subscribe = interruptSubscription();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const stop = (error: unknown) => {
+      if (timer !== undefined) clearTimeout(timer);
+      subscribe(undefined);
+      signal?.removeEventListener("abort", onAbort);
+      reject(error);
+    };
+    const onAbort = () => stop(new BrowseError("cancelled", 130, "interrupted"));
+    const onInterrupt = () => stop(new Interrupted());
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    if (interrupted()) {
+      onInterrupt();
+      return;
+    }
+    subscribe(onInterrupt);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    timer = setTimeout(() => {
+      subscribe(undefined);
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, CLAIM_POLL_MS);
+  });
+}
+
+function quietly(step: () => void): void {
+  try {
+    step();
+  } catch {}
+}
+
 async function autoSession(root: string, namespace: string, keySource: string, timeout: Value, call: Call, given: string | null = null, signal?: AbortSignal): Promise<Auto | null> {
   if (signal?.aborted) throw new BrowseError("cancelled", 130, "interrupted");
   const id = given ?? deriveAutoSession(process.cwd());
   if (id === null) return null;
   const daemonKey = sessionKey(namespace, keySource, id);
   const now = () => Math.trunc(Date.now() / 1000);
-  const dir = openBrowseDir(root);
-  const live = (key: string) => lockHeld(`${key}.lock`, dir.fd);
-  let used: { reset: boolean; evict: Reservation[]; overCap: boolean } | null;
-  try {
-    used = registryIn(root, (registry) => {
-      const next = useAutoSession(registry, daemonKey, now(), live);
-      return { registry: next.registry, value: { reset: next.reset, evict: next.evict, overCap: next.overCap } };
-    });
-  } finally {
-    closeDir(dir);
+  let used: { reset: boolean; evict: Reservation[]; overCap: boolean; pending: boolean; claim: Token | null } | null;
+  for (;;) {
+    const dir = openBrowseDir(root);
+    const live = (key: string) => lockHeld(`${key}.lock`, dir.fd);
+    try {
+      used = registryIn(root, (registry) => {
+        const next = useAutoSession(registry, daemonKey, now(), live, AUTO_SESSION_CAP, () => issueToken(dir.fd, now()));
+        return { registry: next.pending ? null : next.registry, value: { reset: next.reset, evict: next.evict, overCap: next.overCap, pending: next.pending, claim: next.claim } };
+      });
+    } finally {
+      closeDir(dir);
+    }
+    if (!used?.pending) break;
+    await claimWait(signal);
   }
+  const claim = used?.claim ?? null;
   if (used?.overCap) {
     throw new BrowseError(
       `All ${AUTO_SESSION_CAP} automatic sessions are open and none can be closed right now (they're starting or busy); wait a moment, close one with \`ardia browse close\`, or name a session with --session`,
@@ -297,31 +342,44 @@ async function autoSession(root: string, namespace: string, keySource: string, t
       "session_limit",
     );
   }
-  let refused = false;
   const victims = used?.evict ?? [];
-  for (let index = 0; index < victims.length; index += 1) {
-    const victim = victims[index] as Reservation;
-    if (signal?.aborted) {
-      for (const rest of victims.slice(index)) registryIn(root, (registry) => ({ registry: settleEviction(registry, rest, false, now()), value: null }));
-      registryIn(root, (registry) => ({ registry: withoutSession(registry, daemonKey), value: null }));
-      throw new BrowseError("cancelled", 130, "interrupted");
+  const unsettled = new Map(victims.map((victim): [Reservation, boolean] => [victim, false]));
+  const settle = (victim: Reservation, closed: boolean): void => {
+    if (registryIn(root, (registry) => ({ registry: settleEviction(registry, victim, closed, now()), value: true })) === true) unsettled.delete(victim);
+  };
+  let admitted = false;
+  try {
+    let refused = false;
+    for (const victim of victims) {
+      if (signal?.aborted) throw new BrowseError("cancelled", 130, "interrupted");
+      const stillReserved = registryIn(root, (registry) => ({ registry: null, value: reservationHolds(registry, victim.id, victim.token, now()) }));
+      const closed = stillReserved === true && !signal?.aborted && (await evictSession(root, victim, timeout, call, signal));
+      if (!closed) refused = true;
+      unsettled.set(victim, closed);
+      settle(victim, closed);
     }
-    const stillReserved = registryIn(root, (registry) => ({ registry: null, value: reservationHolds(registry, victim.id, victim.token, now()) }));
-    const closed = stillReserved === true && !signal?.aborted && (await evictSession(root, victim, timeout, call, signal));
-    if (!closed) refused = true;
-    registryIn(root, (registry) => ({ registry: settleEviction(registry, victim, closed, now()), value: null }));
-  }
-  if (signal?.aborted) {
-    registryIn(root, (registry) => ({ registry: withoutSession(registry, daemonKey), value: null }));
-    throw new BrowseError("cancelled", 130, "interrupted");
-  }
-  if (refused) {
-    registryIn(root, (registry) => ({ registry: withoutSession(registry, daemonKey), value: null }));
-    throw new BrowseError(
-      `All ${AUTO_SESSION_CAP} automatic sessions are open and the least recently used one is still busy, so no new session was started; try again, or name a session with --session`,
-      1,
-      "session_busy",
-    );
+    if (signal?.aborted) throw new BrowseError("cancelled", 130, "interrupted");
+    if (refused) {
+      throw new BrowseError(
+        `All ${AUTO_SESSION_CAP} automatic sessions are open and the least recently used one is still busy, so no new session was started; try again, or name a session with --session`,
+        1,
+        "session_busy",
+      );
+    }
+    if (claim !== null) {
+      const kept = registryIn(root, (registry) => (registry.claims?.[daemonKey] === claim ? { registry: withoutClaim(registry, daemonKey, claim), value: true } : { registry: null, value: false }));
+      if (kept !== true) {
+        throw new BrowseError(
+          `Another command took over automatic session ${id} while this one was making room for it, so no new session was started; try again, or name a session with --session`,
+          1,
+          "session_busy",
+        );
+      }
+    }
+    admitted = true;
+  } finally {
+    for (const [victim, closed] of [...unsettled]) quietly(() => settle(victim, closed));
+    if (!admitted && claim !== null) quietly(() => registryIn(root, (registry) => ({ registry: withoutSession(registry, daemonKey, claim), value: null })));
   }
   call.metrics.set("session_auto", true);
   const reset = used?.reset ?? false;
@@ -418,4 +476,116 @@ export async function roundTrip(found: Found, rest: string[], secrets: Secrets, 
   let answer = await ask(socket, payload, rest, timeout, call, false, line);
   if (pyTruthy(answer.get("busy_elsewhere"))) answer = await readBeside(payload, rest, { root, namespace, keySource, session, timeout, config, python }, call);
   return withNotice(answer);
+}
+
+export type PersistentSession = {
+  connect: (signal?: AbortSignal | null) => Promise<Link>;
+  options: Record<string, unknown>;
+  session: () => string;
+  isAuto: () => boolean;
+};
+
+export async function openPersistentSession(found: Found, secrets: Secrets, call: Call, python: string | null): Promise<PersistentSession> {
+  const { entries: options, timeout } = optionsFrom(found);
+  const initialSession = sessionName(found);
+  const namespace = namespaceName(found);
+  const endpoint = endpointChoice(found);
+  for (const secret of urlsWithSecrets(endpoint.ws)) secrets.add(secret);
+  const root = rootOf(endpoint);
+  const keySource = endpointKey(endpoint, root);
+  const useAuto = autoSessionsOn(found);
+  checkIdle(found);
+  const idle = found.value("idle_timeout") || process.env.AGENT_BROWSER_IDLE_TIMEOUT_MS;
+  const idleMs = idle ? parseDuration(idle) : null;
+  const forPlugin = process.env.ARDIA_BROWSE_FOR_PLUGIN === "1";
+  const debug = Boolean(found.flag("debug"));
+  const noAutoDialog = options.get("no_auto_dialog") ?? false;
+  const pinTab = options.get("pin_tab") ?? null;
+  const plainOptions: Record<string, unknown> = {};
+  for (const [k, v] of options) plainOptions[k] = typeof v === "bigint" ? Number(v) : v;
+  type Target = { session: string; isAuto: boolean; key: string; config: Map<string, Value> };
+  type Resolution = { promise: Promise<Target>; waiters: number; stop: AbortController };
+  let resolved: Target | null = null;
+  let resolving: Resolution | null = null;
+  const cancelled = () => new BrowseError("cancelled", 130, "interrupted");
+  const startResolution = (): Resolution => {
+    const stop = new AbortController();
+    const resolution: Resolution = {
+      waiters: 0,
+      stop,
+      promise: (async () => {
+        const auto = useAuto ? await autoSession(root, namespace, keySource, timeout, call, null, stop.signal) : null;
+        const session = auto !== null ? auto.session : initialSession;
+        const key = sessionKey(namespace, keySource, session, forPlugin);
+        const config = object([
+          ["session", session],
+          ["namespace", namespace],
+          ["key", key],
+          ["data_root", root],
+          ["ws", endpoint.ws ?? null],
+          ["port", endpoint.port ?? null],
+          ["data_dir", endpoint.dataDir ?? null],
+          ["endpoint_label", endpointLabel(endpoint.ws, endpoint.port)],
+          ["idle_timeout_ms", idleMs !== null && "ms" in idleMs ? idleMs.ms : null],
+          ["debug", debug],
+          ["no_auto_dialog", noAutoDialog],
+          ["pin_tab", pinTab],
+          ["for_plugin", forPlugin],
+          ["owner", sessionOwner(namespace, keySource, session, forPlugin)],
+        ]);
+        resolved = { session, isAuto: auto !== null, key, config };
+        return resolved;
+      })().finally(() => {
+        if (resolving === resolution) resolving = null;
+      }),
+    };
+    resolution.promise.catch(() => {});
+    return resolution;
+  };
+  const settledOrCancelled = (resolution: Resolution, signal: AbortSignal | null): Promise<void> =>
+    new Promise<void>((resolve, reject) => {
+      const onAbort = () => reject(cancelled());
+      signal?.addEventListener("abort", onAbort, { once: true });
+      resolution.promise.then(
+        () => resolve(),
+        () => resolve(),
+      );
+      void resolution.promise.catch(() => undefined).then(() => signal?.removeEventListener("abort", onAbort));
+    });
+  const resolveTarget = async (signal: AbortSignal | null): Promise<Target> => {
+    if (!useAuto && resolved !== null) return resolved;
+    for (;;) {
+      if (signal?.aborted) throw cancelled();
+      if (resolving === null) resolving = startResolution();
+      if (!resolving.stop.signal.aborted) break;
+      const abandoned = resolving;
+      await settledOrCancelled(abandoned, signal);
+      if (resolving === abandoned) resolving = null;
+    }
+    const resolution = resolving;
+    resolution.waiters += 1;
+    let detach = () => {};
+    try {
+      if (signal === null) return await resolution.promise;
+      return await new Promise<Target>((resolve, reject) => {
+        const onAbort = () => reject(cancelled());
+        signal.addEventListener("abort", onAbort, { once: true });
+        detach = () => signal.removeEventListener("abort", onAbort);
+        resolution.promise.then(resolve, reject);
+      });
+    } finally {
+      detach();
+      resolution.waiters -= 1;
+      if (resolution.waiters === 0 && signal?.aborted && !resolution.stop.signal.aborted) resolution.stop.abort();
+    }
+  };
+  return {
+    connect: async (signal?: AbortSignal | null) => {
+      const target = await resolveTarget(signal ?? null);
+      return ensureSession({ root, key: target.key, config: target.config, python, call, signal: signal ?? null });
+    },
+    options: plainOptions,
+    session: () => resolved?.session ?? initialSession,
+    isAuto: () => resolved?.isAuto ?? useAuto,
+  };
 }

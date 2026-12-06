@@ -34,7 +34,10 @@ export type Ref = {
   context: readonly unknown[];
   scope?: string;
   epoch?: number;
+  ancestors?: readonly number[];
 };
+
+const SEEN_DOCUMENTS_KEPT = 16;
 
 export type Vocabulary = { epoch: number; loader: string };
 
@@ -52,6 +55,16 @@ export interface Snapshots {
 }
 
 type RefKey = [string | null, string, string, string, number];
+
+export type RefJournal = {
+  target: string;
+  issuedFrom: number;
+  issued: number;
+  keys: string[];
+  ordinals: string[];
+  tabs: Map<string, { before: number | undefined; after: number }>;
+  refs: Map<string, Ref | undefined>;
+};
 
 const REF_ID = /^(?:f[0-9]+)?e[0-9]+$/u;
 
@@ -100,12 +113,39 @@ export abstract class Refs {
   issuedRefs = 0;
   readonly refKeys = new Map<string, [RefKey, string]>();
   readonly navigatedRefs = new Map<string, Ref>();
+  private readonly nodesSeen = new Map<string, Map<number, number>>();
   currentRefs: string[] = [];
   generation = 0;
   lastSnapshot: string | null = null;
   readonly openReplaced: OpenReplaced[] = [];
   readonly frameOrdinals = new Map<string, number>();
   readonly framesPerTab = new Map<string, number>();
+  private readonly journals = new Map<string, RefJournal>();
+
+  beginRefJournal(page: Page): RefJournal | null {
+    if (this.journals.has(page.targetId)) return null;
+    const journal: RefJournal = { target: page.targetId, issuedFrom: this.issuedRefs, issued: 0, keys: [], ordinals: [], tabs: new Map(), refs: new Map() };
+    this.journals.set(page.targetId, journal);
+    return journal;
+  }
+
+  endRefJournal(journal: RefJournal | null, keep: boolean): void {
+    if (journal === null || this.journals.get(journal.target) !== journal) return;
+    this.journals.delete(journal.target);
+    if (keep) return;
+    for (const key of journal.keys) this.refKeys.delete(key);
+    for (const [id, before] of journal.refs) {
+      if (before === undefined) this.refs.delete(id);
+      else this.refs.set(id, before);
+    }
+    for (const key of journal.ordinals) this.frameOrdinals.delete(key);
+    for (const [tab, { before, after }] of journal.tabs) {
+      if (this.framesPerTab.get(tab) !== after) continue;
+      if (before === undefined) this.framesPerTab.delete(tab);
+      else this.framesPerTab.set(tab, before);
+    }
+    if (this.issuedRefs === journal.issuedFrom + journal.issued) this.issuedRefs = journal.issuedFrom;
+  }
 
   documentsOf(page: Page): Set<string> {
     return new Set([...page.frames].filter(([, frame]) => frame.loader).map(([frameId, frame]) => documentKey(frameId, frame.loader as string)));
@@ -186,9 +226,16 @@ export abstract class Refs {
     let ordinal = this.frameOrdinals.get(key);
     if (ordinal === undefined) {
       const tab = JSON.stringify([this.instance, page.targetId]);
-      ordinal = (this.framesPerTab.get(tab) ?? 0) + 1;
+      const before = this.framesPerTab.get(tab);
+      ordinal = (before ?? 0) + 1;
       this.framesPerTab.set(tab, ordinal);
       this.frameOrdinals.set(key, ordinal);
+      const journal = this.journals.get(page.targetId);
+      if (journal !== undefined) {
+        journal.ordinals.push(key);
+        const saved = journal.tabs.get(tab);
+        journal.tabs.set(tab, { before: saved !== undefined ? saved.before : before, after: ordinal });
+      }
     }
     return `f${ordinal}`;
   }
@@ -200,6 +247,11 @@ export abstract class Refs {
     if (entry === undefined) {
       entry = [key, this.nextRef(this.framePrefix(page, frame))];
       this.refKeys.set(text, entry);
+      const journal = this.journals.get(page.targetId);
+      if (journal !== undefined) {
+        journal.keys.push(text);
+        journal.issued += 1;
+      }
     }
     return entry[1];
   }
@@ -220,6 +272,8 @@ export abstract class Refs {
     const nextName = name === undefined ? (found?.name ?? "") : name;
     const verified = found !== undefined && found.role === nextRole && found.name === nextName && found.loader === (page.loader(element.frame) || "");
     const known = verified ? found : undefined;
+    const journal = this.journals.get(page.targetId);
+    if (journal !== undefined && !journal.refs.has(id)) journal.refs.set(id, found);
     this.refs.set(id, {
       id,
       instance: this.instance,
@@ -233,6 +287,7 @@ export abstract class Refs {
       unique: Boolean(known?.unique),
       context: known?.context ?? [],
       ...(known?.scope !== undefined ? { scope: known.scope } : {}),
+      ...(known?.ancestors !== undefined ? { ancestors: known.ancestors } : {}),
       ...(found?.epoch !== undefined ? { epoch: found.epoch } : {}),
     });
     return id;
@@ -307,6 +362,7 @@ export abstract class Refs {
     const snapshots = Refs.snapshots;
     if (!ref.role || !ref.name || snapshots === null) return none;
     let nodes: unknown;
+    const knownBefore = this.seenBy(page, ref);
     try {
       nodes = await snapshots.collect(this, page);
       this.setRefs(snapshots.refsOf(this, page, nodes), null, page);
@@ -319,8 +375,47 @@ export abstract class Refs {
     const same = walked.filter((node) => (node.ref || node.boxless) && node.role === ref.role && node.name === ref.name).map((node) => node.ref ?? null);
     const sameRole = walked.filter((node) => node.ref && node.role === ref.role && node.name).map((node) => node.ref as string);
     const unique = same.length === 1 && same[0] ? (this.refs.get(same[0]) ?? null) : null;
-    const followable = unique !== null && sameScope(ref, unique) && (page.loader(ref.frame) || "") === ref.loader ? unique : null;
+    const followable = unique !== null && knownBefore !== null && sameScope(ref, unique) && (page.loader(ref.frame) || "") === ref.loader && (await this.sameContainer(page, ref, unique, knownBefore)) ? unique : null;
     return { unique, followable, same: same.filter((id): id is string => id !== null), sameRole };
+  }
+
+  noteSeen(page: Page, frame: string, backends: Iterable<number>): void {
+    const key = JSON.stringify([page.targetId, frame, page.loader(frame) || ""]);
+    const seen = this.nodesSeen.get(key) ?? new Map<number, number>();
+    this.nodesSeen.delete(key);
+    this.nodesSeen.set(key, seen);
+    for (const backend of backends) if (!seen.has(backend)) seen.set(backend, this.generation);
+    while (this.nodesSeen.size > SEEN_DOCUMENTS_KEPT) this.nodesSeen.delete(this.nodesSeen.keys().next().value as string);
+  }
+
+  private seenBy(page: Page, old: Ref): ReadonlySet<number> | null {
+    const seen = this.nodesSeen.get(JSON.stringify([old.target, old.frame, page.loader(old.frame) || ""]));
+    const oldSeenAt = seen?.get(old.backend);
+    if (seen === undefined || oldSeenAt === undefined || oldSeenAt >= old.generation) return null;
+    return new Set([...seen].filter(([, at]) => at < old.generation).map(([backend]) => backend));
+  }
+
+  async sameContainer(page: Page, old: Ref, fresh: Ref, existedBefore: ReadonlySet<number>): Promise<boolean> {
+    if (fresh.backend !== old.backend && existedBefore.has(fresh.backend)) return false;
+    const oldAncestors = old.ancestors ?? [];
+    const freshAncestors = fresh.ancestors ?? [];
+    for (const [depth, backend] of oldAncestors.entries()) {
+      if (!(await this.stillConnected(page, old.frame, backend))) continue;
+      const at = freshAncestors.indexOf(backend);
+      if (at < 0) return false;
+      return depth === 0 || !freshAncestors.slice(0, at).some((between) => existedBefore.has(between));
+    }
+    return false;
+  }
+
+  private async stillConnected(page: Page, frame: string, backend: number): Promise<boolean> {
+    try {
+      const element = await page.resolveBackend(backend, frame, `container ${backend}`);
+      return element !== null && Boolean(await page.call("(el) => el.isConnected", [element], { frame }));
+    } catch (error) {
+      if (error instanceof ConnectionLost || !(error instanceof BrowseError)) throw error;
+      return false;
+    }
   }
 
   refsJson(): Record<string, { name: string; role: string }> {

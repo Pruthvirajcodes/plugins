@@ -17,8 +17,11 @@ test("r3 6 SIGTERM while a plain serve waits for the lock starts nothing", async
   const release = await holdLock(b);
   displayTiming.lockTimeoutMs = 4000;
   try {
+    const listening = process.listenerCount("SIGTERM");
     const pending = run(b, ["serve"]);
-    await Bun.sleep(400);
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline && process.listenerCount("SIGTERM") <= listening) await Bun.sleep(10);
+    assert.ok(process.listenerCount("SIGTERM") > listening, "serve never started listening for SIGTERM");
     emitSignal("SIGTERM");
     assert.equal(await pending, 143);
     assert.equal(b.io.errorCode, "interrupted");
@@ -87,6 +90,7 @@ test("r4 492 SIGTERM while a plain serve waits for a stop that then fails is int
   const deadline = Date.now() + 5000;
   while (Date.now() < deadline && !b.log("driver").some((line) => line.startsWith("stop "))) await Bun.sleep(20);
   emitSignal("SIGTERM");
+  fs.writeFileSync(path.join(b.cli, "cua-driver", "stop.release"), "");
   assert.equal(await pending, 143);
   assert.equal(b.io.errorCode, "interrupted");
   assert.equal(serves(b), 0);

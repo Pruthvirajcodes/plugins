@@ -1,6 +1,6 @@
 import { joinedWords } from "../../pylib/str.ts";
 import type { Page } from "../state/page.ts";
-import type { Line } from "./take.ts";
+import { type Line, lineRefs } from "./take.ts";
 
 export const CONTENT_ROLES = new Set([
   "StaticText", "heading", "img", "image", "paragraph", "alert", "status", "cell", "gridcell", "listitem", "row", "dialog", "alertdialog", "note", "log",
@@ -56,6 +56,6 @@ export function lastSeen(state: object, page: Page): Seen | null {
 }
 
 export function rememberSeen(state: object, page: Page, lines: readonly Line[], command: number, content: readonly Line[] = lines): void {
-  const refs = new Set(lines.flatMap((line) => (line.ref ? [line.ref] : [])));
+  const refs = new Set(lines.flatMap((line) => lineRefs(line)));
   seenOf(state).set(page.targetId, { loader: page.loader(page.mainFrame) || "", refs, keys: counted(content), command });
 }

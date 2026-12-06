@@ -52,6 +52,18 @@ function u16be(bytes: Uint8Array, at: number): number {
   return ((bytes[at] as number) << 8) | (bytes[at + 1] as number);
 }
 
+function u16le(bytes: Uint8Array, at: number): number {
+  return (bytes[at] as number) | ((bytes[at + 1] as number) << 8);
+}
+
+function u24le(bytes: Uint8Array, at: number): number {
+  return (bytes[at] as number) | ((bytes[at + 1] as number) << 8) | ((bytes[at + 2] as number) << 16);
+}
+
+function u32le(bytes: Uint8Array, at: number): number {
+  return ((bytes[at] as number) | ((bytes[at + 1] as number) << 8) | ((bytes[at + 2] as number) << 16) | ((bytes[at + 3] as number) << 24)) >>> 0;
+}
+
 function u32be(bytes: Uint8Array, at: number): number {
   return (((bytes[at] as number) << 24) >>> 0) + ((bytes[at + 1] as number) << 16) + ((bytes[at + 2] as number) << 8) + (bytes[at + 3] as number);
 }
@@ -59,10 +71,45 @@ function u32be(bytes: Uint8Array, at: number): number {
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 const JPEG_FRAME_MARKERS = new Set([0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf]);
 
+function webpSize(bytes: Uint8Array): Size | null {
+  if (bytes.length < 25) return null;
+  if (bytes[0] !== 0x52 || bytes[1] !== 0x49 || bytes[2] !== 0x46 || bytes[3] !== 0x46) return null;
+  if (bytes[8] !== 0x57 || bytes[9] !== 0x45 || bytes[10] !== 0x42 || bytes[11] !== 0x50) return null;
+  const riffSize = u32le(bytes, 4);
+  const end = Math.min(bytes.length, 8 + riffSize);
+  if (end < 25) return null;
+  const chunkSize = u32le(bytes, 16);
+  if (20 + chunkSize > end) return null;
+  const b12 = bytes[12];
+  const b13 = bytes[13];
+  const b14 = bytes[14];
+  const b15 = bytes[15];
+  if (b12 !== 0x56 || b13 !== 0x50 || b14 !== 0x38) return null;
+  if (b15 === 0x20) {
+    if (chunkSize < 10 || end < 30 || ((bytes[20] as number) & 1) !== 0) return null;
+    if (bytes[23] !== 0x9d || bytes[24] !== 0x01 || bytes[25] !== 0x2a) return null;
+    const width = u16le(bytes, 26) & 0x3fff;
+    const height = u16le(bytes, 28) & 0x3fff;
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+  if (b15 === 0x4c) {
+    if (chunkSize < 5 || bytes[20] !== 0x2f) return null;
+    const bits = u32le(bytes, 21);
+    return { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1 };
+  }
+  if (b15 === 0x58) {
+    if (chunkSize < 10 || end < 30) return null;
+    return { width: u24le(bytes, 24) + 1, height: u24le(bytes, 27) + 1 };
+  }
+  return null;
+}
+
 export function imageSize(bytes: Uint8Array): Size | null {
   if (bytes.length >= 24 && PNG_SIGNATURE.every((value, index) => bytes[index] === value)) {
     return { width: u32be(bytes, 16), height: u32be(bytes, 20) };
   }
+  const webp = webpSize(bytes);
+  if (webp !== null) return webp;
   if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return null;
   let at = 2;
   while (at + 9 < bytes.length) {

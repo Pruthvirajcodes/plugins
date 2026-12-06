@@ -170,14 +170,22 @@ function runSpan(nodes: readonly Node[]): string {
   return nodes.length > 1 ? `${spanLabel(nodes[0] as Node)} … ${spanLabel(nodes.at(-1) as Node)}` : spanLabel(nodes[0] as Node);
 }
 
-export type Listed = { text: string; ref: string | null; key: string; level?: number; node?: Node | null };
+export type Listed = { text: string; ref: string | null; key: string; level?: number; node?: Node | null; near?: string | null; note?: string | null };
 
 export function interactiveLines(rows: readonly Row[], urls: boolean, near: ReadonlyMap<Node, string> = new Map()): string[] {
   return interactiveListed(rows, urls, near).map((entry) => entry.text);
 }
 
 function listedNode(node: Node, level: number, urls: boolean, near: string | undefined, note?: string): Listed {
-  return { text: line(node, level, urls, near, note), ref: node.ref ?? null, key: line({ ...node, ref: null }, 0, urls, near).slice(2), level, node };
+  return {
+    text: line(node, level, urls, near, note),
+    ref: node.ref ?? null,
+    key: line({ ...node, ref: null }, 0, urls, near).slice(2),
+    level,
+    node,
+    near: near ?? null,
+    note: note ?? null,
+  };
 }
 
 function listedSummary(text: string, level: number): Listed {
@@ -232,7 +240,7 @@ export function renderListed(nodes: readonly Node[], depth: number | null, urls:
 }
 
 export type RenderOptions = { interactive?: boolean; compact?: boolean; depth?: number | null; urls?: boolean };
-export type Rendered = { text: string; node: Node; level: number };
+export type Rendered = { text: string; node: Node; level: number; note?: string | null };
 
 export function renderRows(nodes: readonly Node[], options: RenderOptions = {}, notes: ReadonlyMap<Node, string> = new Map()): Rendered[] {
   const { compact = false, depth = null, urls = false } = options;
@@ -256,7 +264,8 @@ export function renderRows(nodes: readonly Node[], options: RenderOptions = {}, 
     if (compact && !keepCompact(node)) return;
     if (node.role === "StaticText" && !pyStripped(node.name)) return;
     if (depth !== null && level > depth) return;
-    rows.push({ text: line(node, level, urls, null, notes.get(node)), node, level });
+    const note = notes.get(node) ?? null;
+    rows.push({ text: line(node, level, urls, null, note), node, level, note });
     for (const child of node.children) emit(child, level + 1, node.name);
   };
   for (const node of nodes) emit(node, 0, "");

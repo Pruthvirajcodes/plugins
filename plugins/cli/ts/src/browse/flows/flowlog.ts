@@ -30,7 +30,7 @@ export const KEPT_HEADERS = ["accept"];
 const CREDENTIAL_HEADER = /^(authorization|proxy-authorization|cookie)$|token|csrf|xsrf|api-?key|secret|session|signature|^x-auth/iu;
 const NO_HUMANIZE: Flags = { "--no-humanize": "bool" };
 const COMMAND_FLAGS: Readonly<Record<string, Flags>> = {
-  open: { "--enable": "multi", "--init-script": "multi", "--capture-console": "bool", "--headers": "value", "--label": "value", "--show": "bool" },
+  open: { "--enable": "multi", "--init-script": "multi", "--capture-console": "bool", "--headers": "value", "--label": "value", "--show": "bool", "--lean": "bool", "--instant-motion": "bool" },
   click: { "--new-tab": "bool", "--button": "value", "--position": "value", "--touch": "bool", "--within": "value", "--no-humanize": "bool", "--selector": "value" },
   dblclick: { "--position": "value", "--within": "value", "--no-humanize": "bool" },
   hover: { "--position": "value", "--within": "value", "--no-humanize": "bool" },

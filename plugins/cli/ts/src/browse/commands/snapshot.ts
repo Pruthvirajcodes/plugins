@@ -12,7 +12,7 @@ import { count, flag } from "../metrics.ts";
 import { type BudgetRow, fitHeaders, fitWithNotice, isBare, parentsOf, roomAfter } from "../snapshot/budget.ts";
 import { lastSeen, newIndexes, rememberSeen, type Seen } from "../snapshot/fresh.ts";
 import { ancestorPath, fitFound, foundText, foundWithin, search, shownLines } from "../snapshot/search.ts";
-import { diffAgainst, DIFF_SCOPE, forgetShown, lastShown, type Place, placeOf, rememberShown, samePlace, scopeOf, type ShownSnapshot, type SnapshotDiff } from "../snapshot/since.ts";
+import { diffAgainst, DIFF_SCOPES, forgetShown, lastShown, type Place, placeOf, rememberShown, samePlace, scopeOf, type ShownSnapshot, type SnapshotDiff } from "../snapshot/since.ts";
 import { candidates, commit, contentLines, type Line, refsLeftOut, type Shot, shoot, verifyIdentity } from "../snapshot/take.ts";
 import { type Node, walk } from "../snapshot/tree.ts";
 import { containerKey } from "../changes/report.ts";
@@ -45,6 +45,7 @@ const FLAGS = {
   "--with-screenshot": "value",
   "--tools": "bool",
   "--cached": "bool",
+  "--fold": "bool",
 } as const;
 const ALIASES = { "-i": "--interactive", "-c": "--compact", "-d": "--depth", "-s": "--selector", "-u": "--urls", "-C": "--cursor" };
 
@@ -59,7 +60,7 @@ function limitOf(ctx: Ctx): number {
 }
 
 function budgetRows(lines: readonly Line[]): BudgetRow[] {
-  return lines.map((line) => ({ text: line.text, level: line.level, tier: line.tier, ref: line.ref, bare: isBare(line.node, line.ref) }));
+  return lines.map((line) => ({ text: line.text, level: line.level, tier: line.tier, ref: line.ref, refs: line.refs, bare: line.bare ?? isBare(line.node, line.ref), counts: line.counts }));
 }
 
 function modalHeader(shot: Shot): string | null {
@@ -133,7 +134,7 @@ async function planOf(ctx: Ctx, page: Page, options: Record<string, unknown>, se
     scope,
     seen,
     place,
-    shown: seen && scope === DIFF_SCOPE && !options["diff_new"] && !fullListing && !uncapped && !ctx.options["json"] ? lastShown(ctx.state, place) : null,
+    shown: seen && DIFF_SCOPES.has(scope) && !options["diff_new"] && !fullListing && !uncapped && !ctx.options["json"] ? lastShown(ctx.state, place) : null,
     before: options["diff"] ? previous(ctx.state, page) : null,
     seenBefore: options["diff_new"] ? lastSeen(ctx.state, page) : null,
     limit: limitOf(ctx),
@@ -231,7 +232,22 @@ async function shotOf(ctx: Ctx, page: Page, plan: Plan): Promise<Shot> {
     tidy: plan.shaping,
     lean: plan.lean,
     cached: Boolean(options["cached"]) && plan.shaping,
+    fold: Boolean(options["fold"]),
   });
+}
+
+function foldSignatureOf(lines: readonly Line[]): string {
+  let group = 0;
+  return lines
+    .flatMap((line) => {
+      if (line.bare && line.node === null) {
+        group += 1;
+        return [`H:${group}:${line.level}:${line.text}`];
+      }
+      if (line.source) return [`G:${group}:${(line.refs ?? (line.ref ? [line.ref] : [])).join(",")}`];
+      return [];
+    })
+    .join("\n");
 }
 
 async function fitAttempt(ctx: Ctx, page: Page, plan: Plan, shot: Shot, reserve: number, pairedForm: PairedForm | null, verify = true): Promise<Attempt> {
@@ -248,9 +264,11 @@ async function fitAttempt(ctx: Ctx, page: Page, plan: Plan, shot: Shot, reserve:
   const headers = fitHeaders(wanted, limit > 0 ? Math.max(limit - reserve, 0) : null);
   const room = roomAfter(headers, limit, reserve);
   const steady = samePlace(plan.place, placeOf(ctx.state, page));
-  let since = !options["diff_new"] && plan.shown !== null && steady && plan.shown.scope === plan.scope && shot.listed !== null && header === null ? diffAgainst(plan.shown, shot.listed, fullText || "(empty page)", ctx.state.commandsRun, page.url) : null;
+  const foldSignature = options["fold"] ? foldSignatureOf(shot.lines) : undefined;
+  const foldMatches = (plan.shown?.foldSignature ?? "") === (foldSignature ?? "");
+  let since = !options["diff_new"] && plan.shown !== null && steady && plan.shown.scope === plan.scope && foldMatches && shot.listed !== null && header === null ? diffAgainst(plan.shown, shot.listed, fullText || "(empty page)", ctx.state.commandsRun, page.url) : null;
   if (since !== null && limit > 0 && pyLen(since.text) > room) since = null;
-  if (plan.shown !== null) flag(since === null ? "snapshot_diff_full" : "snapshot_diff", true);
+  if (plan.shown !== null && plan.shown.scope === plan.scope) flag(since === null ? "snapshot_diff_full" : "snapshot_diff", true);
   const extra: Record<string, unknown> = {};
   let body: string;
   let kept = shot.lines.map(() => true);
@@ -300,8 +318,12 @@ type Built = { body: string; data: Record<string, unknown>; refs: Ref[] };
 
 async function finish(ctx: Ctx, page: Page, plan: Plan, attempt: Attempt): Promise<Built> {
   const { shot, kept, excluded, extra } = attempt;
-  const keptText = shot.lines.filter((_, index) => kept[index]).map((line) => line.text).join("\n");
-  const { refs, epoch } = await commit(ctx.state, page, shot, keptText, excluded, false, Boolean(plan.options["diff"]) && attempt.trimmed);
+  const keptLines = shot.lines.filter((_, index) => kept[index]);
+  const keptText = keptLines.map((line) => line.text).join("\n");
+  const baselineText = plan.options["fold"]
+    ? keptLines.flatMap((line) => (line.source ? line.source : line.bare && line.node === null ? [] : [line])).map((line) => line.text).join("\n")
+    : keptText;
+  const { refs, epoch } = await commit(ctx.state, page, shot, baselineText, excluded, false, Boolean(plan.options["diff"]) && attempt.trimmed);
   if (shot.info?.modal) flag("snapshot_modal_scoped", true);
   if (extra["fit"] !== undefined) {
     flag("snapshot_budget_trimmed", true);
@@ -317,12 +339,21 @@ async function finish(ctx: Ctx, page: Page, plan: Plan, attempt: Attempt): Promi
   const steady = samePlace(plan.place, settled);
   const visible = !ctx.options["json"] && !ctx.options["out_only"];
   const title = (ctx.state.views.get(page.targetId) as View | undefined)?.title ?? "";
-  if (visible && plan.seen && steady && !attempt.trimmed && modalHeader(shot) === null) {
-    rememberShown(ctx.state, { ...settled, scope: plan.scope, command: ctx.state.commandsRun, url: page.url, title, listed: (shot.listed ?? []).map(({ text, ref, key }) => ({ text, ref, key })) });
+  if (visible && plan.seen && steady && !attempt.trimmed && modalHeader(shot) === null && (!plan.options["fold"] || shot.listed !== null)) {
+    const foldSignature = plan.options["fold"] ? foldSignatureOf(shot.lines) : undefined;
+    rememberShown(ctx.state, {
+      ...settled,
+      scope: plan.scope,
+      command: ctx.state.commandsRun,
+      url: page.url,
+      title,
+      listed: (shot.listed ?? []).map(({ text, ref, key }) => ({ text, ref, key })),
+      ...(foldSignature !== undefined ? { foldSignature } : {}),
+    });
   } else if (visible && plan.seen && !attempt.trimmed) forgetShown(ctx.state, page.targetId);
   if (shot.whole && plan.seen) {
     const shownLines = shot.lines.filter((_, index) => kept[index]);
-    rememberSeen(ctx.state, page, shownLines, ctx.state.commandsRun, shot.listed === null ? shownLines : contentLines({ ...shot, lines: shownLines }));
+    rememberSeen(ctx.state, page, shownLines, ctx.state.commandsRun, contentLines({ ...shot, lines: shownLines }));
   }
   return { body: [...attempt.headers, attempt.body].filter((part) => part).join("\n"), data, refs };
 }
@@ -409,6 +440,7 @@ export async function cmdSnapshot(ctx: Ctx, argv: string[]): Promise<Result> {
   if (options["diff"] && (selector || depth !== null)) throw new Usage("snapshot --diff compares the whole page, so it takes no -s or -d");
   if (options["diff_new"] && (selector || depth !== null)) throw new Usage("snapshot --diff-new compares the whole page, so it takes no -s or -d");
   if (options["diff_new"] && options["diff"]) throw new Usage("pick one of --diff (what changed) and --diff-new (only what appeared)");
+  if (options["fold"] && (options["diff"] || options["diff_new"])) throw new Usage("snapshot --fold compacts the full snapshot, so it doesn't go with --diff or --diff-new");
   const target = options["with_screenshot"] as string | undefined;
   if (target !== undefined && (!target || target === "--")) throw new Usage("--with-screenshot needs a path for the PNG");
   const page = await ctx.state.page();

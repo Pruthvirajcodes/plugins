@@ -13,6 +13,7 @@ import { canonical, register } from "./index.ts";
 import { enableCredentials } from "../capture/network.ts";
 import { need, parse } from "./parse.ts";
 import { noteManagedThrottle } from "../changes/throttle.ts";
+import { LEAN_UNSUPPORTED, setInstantMotion, setLeanMode } from "./setup.ts";
 
 export const OFFSCREEN_TIMEOUT = 10.0;
 export const NEEDS_HIDDEN_TAB =
@@ -178,13 +179,40 @@ export async function cmdSet(ctx: Ctx, argv: string[]): Promise<Result> {
       return new Result({ headers: names.sort() });
     }
     if (setting === "media") {
-      const features: Record<string, string>[] = [];
+      const userFeatures: Record<string, string>[] = [];
       const scheme = args.slice(1).find((value) => ["dark", "light", "no-preference"].includes(value));
-      if (scheme) features.push({ name: "prefers-color-scheme", value: scheme });
-      if (args.slice(1).includes("reduced-motion")) features.push({ name: "prefers-reduced-motion", value: "reduce" });
-      await overridden(page, "Emulation.setEmulatedMedia", { features });
+      if (scheme) userFeatures.push({ name: "prefers-color-scheme", value: scheme });
+      if (args.slice(1).includes("reduced-motion")) userFeatures.push({ name: "prefers-reduced-motion", value: "reduce" });
+      const effective = page.overrides.has("Animation.setPlaybackRate")
+        ? [...userFeatures.filter((item) => item["name"] !== "prefers-reduced-motion"), { name: "prefers-reduced-motion", value: "reduce" }]
+        : userFeatures;
+      await overridden(page, "Emulation.setEmulatedMedia", { features: effective });
+      page.userMediaFeatures = userFeatures;
       ctx.state.leases.add("emulation");
-      return new Result({ features });
+      return new Result({ features: effective });
+    }
+    if (setting === "lean") {
+      if (args.length > 2) throw new Usage("set lean on|off");
+      const raw = (args[1] ?? "on").toLowerCase();
+      if (!["on", "off", "true", "false", "1", "0"].includes(raw)) throw new Usage("set lean on|off");
+      const enabled = raw === "on" || raw === "true" || raw === "1";
+      const { mode, active } = await setLeanMode(ctx.state, page, enabled, true);
+      if (enabled && mode === "unsupported") throw new BrowseError(`Lean mode isn't on: ${LEAN_UNSUPPORTED}; update Ardia for its engine filter`, null, "lean_unsupported");
+      const text = enabled ? "✓ Lean mode on (images, fonts and media blocked)" : active ? "✓ This session's lean lease released (another session still keeps lean mode on)" : "✓ Lean mode off";
+      const payload: Record<string, unknown> = { lean: active, mode };
+      if (!enabled && active) payload["heldByOtherSession"] = true;
+      return new Result(payload, text);
+    }
+    if (setting === "motion") {
+      if (args.length > 2) throw new Usage("set motion instant|normal");
+      const raw = (args[1] ?? "instant").toLowerCase();
+      if (raw !== "instant" && raw !== "normal") throw new Usage("set motion instant|normal");
+      const enabled = raw === "instant";
+      const { active } = await setInstantMotion(ctx.state, page, enabled);
+      if (!enabled && active) {
+        return new Result({ motion: "instant", heldByOtherSession: true }, "✓ This session's instant motion released (another session still keeps it on)");
+      }
+      return new Result({ motion: enabled ? "instant" : "normal" }, enabled ? "✓ Instant motion on (animations collapsed)" : "✓ Motion restored to normal");
     }
     if (setting === "permission" || setting === "permissions") return await setPermission(ctx, page, args);
   } catch (error) {

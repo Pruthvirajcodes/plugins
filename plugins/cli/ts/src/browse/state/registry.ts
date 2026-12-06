@@ -19,6 +19,8 @@ export const SESSION_TABS = "session-tabs.json";
 export const SESSION_TABS_VERSION = 2n;
 export const MAX_SESSION_TABS = 64;
 export const MAX_SESSIONS = 32;
+export const MOTION_CLAIMS = "motion-claims.json";
+export const MAX_MOTION_TARGETS = 64;
 
 export type Instance = string | null;
 type Data = JsonObject;
@@ -472,6 +474,34 @@ export class Registry {
       sessions.clear();
       for (const [session, entry] of capped) sessions.set(session, entry);
     });
+  }
+
+  motionClaim(target: string, claim: "hold" | "release" | "peek"): number {
+    if (this.browseFd === null) return 0;
+    const dir = this.browseFd;
+    const lock = openPrivateFile(LOCK, dir);
+    try {
+      lockWithin(lock, "The tab registry");
+      let loaded: Value | undefined;
+      try {
+        loaded = readPrivateJson(MOTION_CLAIMS, dir, FILE_BUDGET);
+      } catch (error) {
+        if (!(error instanceof PathError)) throw error;
+        loaded = undefined;
+      }
+      const targets = new Map<string, Value>();
+      for (const [tab, holders] of map(loaded instanceof Map ? loaded.get("targets") : undefined)) {
+        const live = [...map(holders)].filter(([key]) => this.live(key) && !(tab === target && key === this.key && claim === "release"));
+        if (live.length > 0) targets.set(tab, new Map(live));
+      }
+      const others = [...map(targets.get(target)).keys()].filter((key) => key !== this.key).length;
+      if (claim === "hold") targets.set(target, new Map([...map(targets.get(target)), [this.key, now()]]));
+      const kept = new Map(newest(targets, (holders) => Math.max(0, ...[...map(holders).values()].map(num)), MAX_MOTION_TARGETS));
+      writePrivateJson(MOTION_CLAIMS, dir, new Map<string, Value>([["targets", kept]]));
+      return others;
+    } finally {
+      closeFd(lock);
+    }
   }
 
   private withSessionTabs<T>(use: (sessions: JsonObject) => T): T {

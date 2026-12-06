@@ -149,6 +149,8 @@ function signForTests(folder: string, program: string): void {
   const entitlements = join(folder, "..", `${program}.entitlements`);
   writeFileSync(entitlements, TEST_ENTITLEMENTS);
   execFileSync("/usr/bin/codesign", ["--force", "--sign", "-", "--options", "runtime", join(folder, TS_LIBC)], { stdio: "pipe", timeout: 60_000 });
+  const core = join(folder, "ardia-core");
+  if (existsSync(core)) execFileSync("/usr/bin/codesign", ["--force", "--sign", "-", "--options", "runtime", "--entitlements", entitlements, core], { stdio: "pipe", timeout: 60_000 });
   execFileSync("/usr/bin/codesign", ["--force", "--sign", "-", "--options", "runtime", "--entitlements", entitlements, join(folder, program)], { stdio: "pipe", timeout: 60_000 });
   rmSync(entitlements, { force: true });
 }
@@ -174,11 +176,14 @@ export class Install {
       for (const folder of [this.routes, join(this.root, "bin"), join(this.root, "libexec")]) mkdirSync(folder, { recursive: true });
       const bin = join(this.root, "bin");
       const libexec = join(this.root, "libexec");
+      const core = join(dirname(program), "ardia-core");
       copyFileSync(program, join(bin, "ardia.bin"));
+      if (existsSync(core)) copyFileSync(core, join(bin, "ardia-core"));
       copyFileSync(addon, join(bin, TS_LIBC));
       signForTests(bin, "ardia.bin");
       writeFileSync(join(bin, "ardia"), `#!/bin/sh\nprintf 'ts\\n' >>${shellQuote(this.routes)}/$$\nexec "$(dirname "$0")/ardia.bin" "$@"\n`, { mode: 0o755 });
       copyFileSync(program, join(libexec, "ardia-ts.bin"));
+      if (existsSync(core)) copyFileSync(core, join(libexec, "ardia-core"));
       copyFileSync(addon, join(libexec, TS_LIBC));
       signForTests(libexec, "ardia-ts.bin");
       writeFileSync(join(libexec, "ardia-ts"), `#!/bin/sh\nprintf 'ts\\n' >>${shellQuote(this.routes)}/$PPID\nexec "$(dirname "$0")/ardia-ts.bin" "$@"\n`, { mode: 0o755 });

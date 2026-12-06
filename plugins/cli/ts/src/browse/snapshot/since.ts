@@ -5,11 +5,12 @@ import type { State } from "../state/state.ts";
 import { type Listed, quoted } from "./render.ts";
 
 export const DIFF_SCOPE = "interactive";
+export const DIFF_SCOPES: ReadonlySet<string> = new Set([DIFF_SCOPE, `${DIFF_SCOPE} fold`]);
 export const MAX_CHANGED_SHARE = 0.4;
 export const SHOWN_TITLE = 80;
 
 export type Place = { target: string; instance: string | null; frame: string; loader: string; mainLoader: string; navigations: number };
-export type ShownSnapshot = Place & { scope: string; command: number; url: string; title: string; listed: readonly Listed[] };
+export type ShownSnapshot = Place & { scope: string; command: number; url: string; title: string; listed: readonly Listed[]; foldSignature?: string };
 export type SnapshotChanges = { added: Listed[]; changed: [Listed, Listed][]; removed: Listed[]; unchanged: number };
 export type SnapshotDiff = { text: string; data: Record<string, unknown> };
 
@@ -38,6 +39,7 @@ export function scopeOf(options: Record<string, unknown>, selector: string | nul
   if (options["urls"]) parts.push("urls");
   if (options["cursor"]) parts.push("cursor");
   if (options["diff"]) parts.push("diff");
+  if (options["fold"]) parts.push("fold");
   return parts.join(" ");
 }
 
@@ -150,9 +152,10 @@ export function diffAgainst(before: ShownSnapshot, after: readonly Listed[], ful
   const changes = changesOf(before.listed, after);
   const count = changes.added.length + changes.changed.length + changes.removed.length;
   if (count > MAX_CHANGED_SHARE * total) return null;
+  const label = before.scope === `${DIFF_SCOPE} fold` ? "snapshot -i --fold" : "snapshot -i";
   const since = `since your snapshot ${ago(command - before.command)} of ${shownTitle(before.title)}`;
   const valid = `${count === 0 ? "all " : ""}${changes.unchanged} ref${changes.unchanged === 1 ? "" : "s"} unchanged and still valid`;
-  const lines = [`snapshot -i (${count === 0 ? "no changes" : "changes"} ${since}; ${valid}; \`snapshot -i --full\` lists everything)`];
+  const lines = [`${label} (${count === 0 ? "no changes" : "changes"} ${since}; ${valid}; \`${label} --full\` lists everything)`];
   if (url !== before.url) lines.push(`url: ${maskedUrl(before.url)} → ${maskedUrl(url)}`);
   for (const entry of changes.added) lines.push(`+ ${plain(entry)}`);
   for (const [was, now] of changes.changed) lines.push(`~ ${plain(now)} (was: ${was.key})`);

@@ -10,7 +10,8 @@ import { Cancelled, currentSignal, later, shield, sleep, untilCancelled, withSig
 import { Ctx } from "../commands/ctx.ts";
 import { canonical, dispatch, OWNERS, register, SKIPPED } from "../commands/index.ts";
 import { parse } from "../commands/parse.ts";
-import { BrowseError, ConnectionLost, OutcomeUnknown, Usage } from "../daemon-errors.ts";
+import { BrowseError, ConnectionLost, OutcomeUnknown, StaleRef, Usage } from "../daemon-errors.ts";
+import { ACTION_NOT_FOLLOWED, actionNotFollowed, followsRedrawnRefs, rebound, refuseRedrawnAction } from "../commands/batch.ts";
 import { MUTATING } from "../daemon/names.ts";
 import { safeCode } from "../codes.ts";
 import { Result } from "../daemon/render.ts";
@@ -268,31 +269,63 @@ export function refusedCall(given: unknown): Answer | null {
   return null;
 }
 
-async function answerCall(ctx: Ctx, argv: string[], index: number, light: boolean, full = false, target: string | null = null): Promise<Answer> {
+const SCRIPT_MAX_HEALS = 4;
+
+async function answerCall(ctx: Ctx, argv: string[], index: number, light: boolean, full = false, target: string | null = null, runHeals?: string[]): Promise<Answer> {
   const name = canonical(argv[0] as string);
   const options: Record<string, unknown> = light ? { ...ctx.options, settle_only: true } : { ...ctx.options };
   if (full) options["full"] = true;
-  const sub = new Ctx(ctx.state, options, ctx.cwd, ctx.env, null, name);
-  if (target !== null) sub.boundTarget = target;
   ctx.state.scriptsRunning += 1;
+  let current = argv;
+  const heals: string[] = [];
   let ran: Awaited<ReturnType<typeof runOne>>;
   try {
-    ran = await withTarget(target, () => runOne(sub, argv));
+    for (;;) {
+      const willHeal = (err: StaleRef): boolean =>
+        followsRedrawnRefs(current) && heals.length < SCRIPT_MAX_HEALS && err.successor !== null && err.successor !== err.staleRef && rebound(current, err.staleRef, err.successor) !== null;
+      const sub = new Ctx(ctx.state, { ...options, will_heal_stale_ref: willHeal }, ctx.cwd, ctx.env, null, name);
+      if (target !== null) sub.boundTarget = target;
+      ran = await withTarget(target, () => runOne(sub, current));
+      const err = ran[1];
+      refuseRedrawnAction(current, err);
+      if (!(err instanceof StaleRef) || err.successor === null || err.successor === err.staleRef || heals.length >= SCRIPT_MAX_HEALS) break;
+      const swapped = rebound(current, err.staleRef, err.successor);
+      if (swapped === null) break;
+      const note = `↻ @${err.staleRef}→@${err.successor}`;
+      heals.push(note);
+      runHeals?.push(note);
+      current = swapped;
+      flag("followed_redrawn_ref", true);
+    }
   } finally {
     ctx.state.scriptsRunning -= 1;
   }
   const [result, error] = ran;
   if (error instanceof OutcomeUnknown || error instanceof ConnectionLost) throw error;
-  if (error !== null) return { ok: false, error: error.text, code: error.code ?? null };
+  if (error !== null) {
+    const prefix = heals.length > 0 ? `${heals.join("\n")}\n` : "";
+    const refusal = actionNotFollowed(error) ? `\n→ not followed for you: ${ACTION_NOT_FOLLOWED}` : "";
+    return { ok: false, error: `${prefix}${error.text}${refusal}`, code: error.code ?? null };
+  }
   const done = result as Result;
   const outcomes = Array.isArray(done.batch) ? (done.batch as Record<string, unknown>[]) : [];
   const fatal = outcomes.find((outcome) => FATAL.includes(String(outcome?.["code"])));
   if (fatal !== undefined) throw new OutcomeUnknown(callLabel(index, argv), String(fatal["error"] || "a command inside it was cut off"));
-  if (done.failed && name !== "read") return { ok: false, error: done.text || `${name} failed`, code: "failed" };
+  if (done.failed && name !== "read") {
+    const prefix = heals.length > 0 ? `${heals.join("\n")}\n` : "";
+    return { ok: false, error: `${prefix}${done.text || `${name} failed`}`, code: "failed" };
+  }
   if (name === "screenshot") noteShot(ctx, done.data);
   const trackedId = target ?? ctx.state.current;
   const url = trackedId ? (ctx.state.pages.get(trackedId)?.url ?? null) : null;
-  return { ok: true, text: done.text, data: jsonCopy(done.data), ...(url !== null ? { url } : {}), ...(trackedId ? { ranOn: trackedId } : {}) };
+  const copied = jsonCopy(done.data);
+  const healedList = heals.map((entry) => entry.slice(2));
+  const data =
+    healedList.length > 0 && copied !== null && typeof copied === "object" && !Array.isArray(copied)
+      ? { ...(copied as Record<string, unknown>), healed: healedList }
+      : copied;
+  const text = heals.length > 0 ? `${heals.join("\n")}\n${done.text || "✓ Done"}` : done.text;
+  return { ok: true, text, data, ...(url !== null ? { url } : {}), ...(trackedId ? { ranOn: trackedId } : {}) };
 }
 
 function noteShot(ctx: Ctx, data: unknown): void {
@@ -397,6 +430,7 @@ export class ScriptRun {
   readonly inflight = new Map<number, Tracked>();
   readonly running = new Set<Promise<void>>();
   readonly logs: string[] = [];
+  readonly heals: string[] = [];
   readonly displayed: DisplayImage[] = [];
   logSize = 0;
   logsDropped = 0;
@@ -638,16 +672,24 @@ function confirmedClosed(state: State): Map<string, ClosedTab> {
 }
 
 async function serveParallelOpenTab(run: ScriptRun, words: string[], index: number, activateRequested: boolean, keepBackground: boolean): Promise<Answer> {
-  const [options, args] = parse(words.slice(2), { "--label": "value", "--background": "bool" });
+  const [options, args] = parse(words.slice(2), { "--label": "value", "--background": "bool", "--lean": "bool", "--instant-motion": "bool" });
   const label = (options["label"] as string | undefined) ?? null;
   const url = args[0] ?? null;
   const background = keepBackground || options["background"] === true;
+  const tabOptions: Record<string, unknown> = { ...run.ctx.options };
+  if (options["lean"]) tabOptions["lean"] = true;
+  if (options["instant_motion"]) tabOptions["instant_motion"] = true;
+  const tabCtx = options["lean"] || options["instant_motion"] ? new Ctx(run.ctx.state, tabOptions, run.ctx.cwd, run.ctx.env, run.ctx.stdin, "tab") : run.ctx;
   const runOpen = async (activate: boolean): Promise<Answer> => {
+    const state = run.ctx.state;
+    const prevCurrent = state.current;
+    const prevPinned = state.pinnedTarget;
+    const prevLostTab = state.lostTab;
     let createdId: string | null = null;
     try {
       const [page, title] = await run.runLimit.run(async () => {
         const opened = await newTab(
-          run.ctx,
+          tabCtx,
           url,
           label,
           false,
@@ -656,17 +698,18 @@ async function serveParallelOpenTab(run: ScriptRun, words: string[], index: numb
           (id) => {
             createdId = id;
             run.openedInRun.add(id);
+            state.tabOpening(id);
           },
           activate,
         );
         return [opened, await pageTitle(opened)] as const;
       });
+      state.tabOpened(page.targetId);
       const tabId = run.ctx.state.tabId(page.targetId);
       return { ok: true, text: page.url || "about:blank", data: { tabId, targetId: page.targetId, url: page.url, title, owned: true, openedBySession: true }, url: page.url };
     } catch (error) {
       if (createdId !== null) {
         const targetId = createdId;
-        const state = run.ctx.state;
         await shield(async () => {
           const app = state.appTabs.get(targetId);
           const outcome = await temptabs.closeReserved(state, targetId);
@@ -677,6 +720,12 @@ async function serveParallelOpenTab(run: ScriptRun, words: string[], index: numb
           } else {
             temptabs.mustClose(state, targetId, true);
           }
+          if (activate) {
+            if (state.current === targetId || state.current === null) state.current = prevCurrent;
+            if (state.pinTab && (state.pinnedTarget === targetId || state.pinnedTarget === null)) state.pinnedTarget = prevPinned;
+          }
+          if (state.lostTab?.target === targetId) state.lostTab = prevLostTab;
+          state.tabOpenFailed(targetId);
         });
       }
       return pageFailure(error, index);
@@ -800,12 +849,12 @@ async function serveCall(run: ScriptRun, request: Request): Promise<Answer> {
           if (!exclusive) await run.settle(name, words.slice(1), resolved);
           if (run.moved(target, resolved)) return run.regate(final, index);
           return withTargetHold(run, target, index, async (): Promise<Answer | typeof MOVED> => {
-            let out = await answerCall(run.ctx, words, index, light, full, target);
+            let out = await answerCall(run.ctx, words, index, light, full, target, run.heals);
             if (!out.ok && out.code === "tab_moved" && run.moved(target, resolved)) return run.regate(final, index);
             if (!out.ok && out.code === "no_session_tab" && target === null && name !== "open" && name !== "tab") {
               try {
                 if (await run.adoptedElsewhere(target, resolved)) return run.regate(final, index);
-                if (await run.adoptActiveTab()) out = await answerCall(run.ctx, words, index, light, full, null);
+                if (await run.adoptActiveTab()) out = await answerCall(run.ctx, words, index, light, full, null, run.heals);
               } catch (error) {
                 out = pageFailure(error, index);
               }
@@ -1442,7 +1491,12 @@ export async function run(ctx: Ctx, source: string, seconds: number, mode: Scrip
     const rawMsg = String(message["message"] || "");
     const isMissingApi = message["name"] === "TypeError" && /^page\.[A-Za-z_$][\w$]* isn't part of ardia's script API:/u.test(rawMsg);
     const finalCode = rawCode === "usage" && !isMissingApi ? "script_failed" : rawCode;
-    throw failure(`${errorText(message, source, script?.calls ?? [])}${hint}${ran ? `\n${ran}` : ""}`, [...logs, ...notes], { ...failureData(message, script?.calls ?? []), line, steps }, finalCode);
+    throw failure(
+      `${errorText(message, source, script?.calls ?? [])}${hint}${ran ? `\n${ran}` : ""}`,
+      [...logs, ...notes, ...(script !== null ? script.heals.filter((heal) => !rawMsg.includes(heal)) : [])],
+      { ...failureData(message, script?.calls ?? []), line, steps, ...(script !== null && script.heals.length > 0 ? { healed: script.heals.map((heal) => heal.slice(2)) } : {}) },
+      finalCode,
+    );
   }
   if (script !== null && script.displayed.length > 0) {
     const metrics = active();
@@ -1451,8 +1505,18 @@ export async function run(ctx: Ctx, source: string, seconds: number, mode: Scrip
     notes.push(`[display: ${script.displayed.length} screenshot${script.displayed.length !== 1 ? "s" : ""} attached inline over MCP]`);
   }
   const value = renderValue(message);
+  if (script !== null && script.heals.length > 0) {
+    const body = value ?? "";
+    for (const heal of script.heals) {
+      if (!body.includes(heal)) notes.push(heal);
+    }
+  }
   const parts = [...logs, ...(value !== null ? [value] : []), ...notes];
-  const data: Record<string, unknown> = { value: message["undefined"] ? null : (message["value"] ?? null), logs };
+  const data: Record<string, unknown> = {
+    value: message["undefined"] ? null : (message["value"] ?? null),
+    logs,
+    ...(script !== null && script.heals.length > 0 ? { healed: script.heals.map((heal) => heal.slice(2)) } : {}),
+  };
   if (repl) {
     const spilled = [message["spilled"], logSpill !== null && typeof logSpill === "object" ? (logSpill as Record<string, unknown>)["name"] : undefined].filter((name) => typeof name === "string");
     if (typeof message["spilled"] === "string") flag("script_repl_value_spilled", true);

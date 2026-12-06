@@ -14,7 +14,7 @@ import { StaleRef, Usage } from "../src/browse/daemon-errors.ts";
 import { MAX_TITLE } from "../src/browse/commands/read-urls.ts";
 import { stepsData, stepsText } from "../src/browse/script/script.ts";
 import { compactTree, type Trimmed } from "../src/browse/snapshot/compact.ts";
-import { Node } from "../src/browse/snapshot/tree.ts";
+import { type Lineage, lineages, Node } from "../src/browse/snapshot/tree.ts";
 import { placeEndpointFlags } from "../src/endpoint-flags.ts";
 
 function text(name: string): Node {
@@ -41,7 +41,7 @@ test("a stale ref is rebound only where it is a selector", () => {
   expect(rebound(["fill", "@e14", "@e14"], "e14", "e352")).toEqual(["fill", "@e352", "@e14"]);
   expect(rebound(["type", "@e14", "ref=e14"], "e14", "e352")).toEqual(["type", "@e352", "ref=e14"]);
   expect(rebound(["select", "@e14", "@e14"], "e14", "e352")).toEqual(["select", "@e352", "@e14"]);
-  expect(rebound(["click", "--", "@e14"], "e14", "e352")).toBeNull();
+  expect(rebound(["click", "--", "@e14"], "e14", "e352")).toEqual(["click", "--", "@e352"]);
   expect(rebound(["fill", "-s", "@e14", "--", "@e14"], "e14", "e352")).toEqual(["fill", "-s", "@e352", "--", "@e14"]);
   expect(rebound(["eval", "@e14"], "e14", "e352")).toBeNull();
   expect(rebound(["press", "@e14", "Enter"], "e14", "e352")).toEqual(["press", "@e352", "Enter"]);
@@ -70,7 +70,7 @@ test("a stale ref is rebound only where it is a selector", () => {
 });
 
 function ref(id: string, extra: Partial<Ref> = {}): Ref {
-  return { id, instance: "i", target: "T", frame: "F", loader: "L", generation: 0, backend: 1, role: "button", name: "Delete", unique: true, context: [], scope: "[]", ...extra };
+  return { id, instance: "i", target: "T", frame: "F", loader: "L", generation: 1, backend: 1, role: "button", name: "Delete", unique: true, context: [], scope: "[]", ancestors: [10], ...extra };
 }
 
 class FakeRefs extends Refs {
@@ -82,7 +82,28 @@ class FakeRefs extends Refs {
   }
 }
 
-const FAKE_PAGE = { targetId: "T", loader: () => "L", frameSessions: new Map(), frames: new Map([["F", { loader: "L" }], ["OTHER", { loader: "L" }]]) } as unknown as Page;
+function seenBefore(...known: Ref[]): FakeRefs {
+  const state = new FakeRefs();
+  for (const each of known) state.noteSeen(FAKE_PAGE, each.frame, [each.backend, ...(each.ancestors ?? [])]);
+  state.generation = 1;
+  return state;
+}
+
+const FAKE_PAGE = {
+  targetId: "T",
+  loader: () => "L",
+  frameSessions: new Map(),
+  frames: new Map([["F", { loader: "L" }], ["OTHER", { loader: "L" }]]),
+  resolveBackend: async (backend: number, frame: string, label: string) => new Element(frame, `OBJ${backend}`, backend, label),
+  call: async () => true,
+} as unknown as Page;
+
+function placed(nodes: readonly Node[], up: Lineage | null = null): void {
+  for (const node of nodes) {
+    if (up !== null) lineages.set(node, up);
+    placed(node.children, node.backend === null ? up : { backend: node.backend, up });
+  }
+}
 
 test("addRef keeps verified uniqueness and scope only for the same role and name", () => {
   const state = new FakeRefs();
@@ -117,7 +138,11 @@ test("addRef keeps verified uniqueness and scope only for the same role and name
 class LivePageRefs extends FakeRefs {
   override targetInfos = new Map<string, Record<string, unknown>>([["T", {}]]);
   override async page(): Promise<Page> {
-    return { ...FAKE_PAGE, refreshFrames: async () => {}, resolveBackend: async () => null } as unknown as Page;
+    return {
+      ...FAKE_PAGE,
+      refreshFrames: async () => {},
+      resolveBackend: async (backend: number, frame: string, label: string) => (backend === 30 ? new Element(frame, "MAIN", backend, label) : null),
+    } as unknown as Page;
   }
 }
 
@@ -136,7 +161,9 @@ test("a ref whose name was cleared never follows another button with its old nam
   });
   const kept = new LivePageRefs();
   const keptId = kept.addRef(FAKE_PAGE, new Element("F", "OBJ2", 22, "@y"), "button", "Delete");
-  kept.refs.set(keptId, { ...(kept.refs.get(keptId) as Ref), unique: true, scope: "[]", context: [] });
+  kept.noteSeen(FAKE_PAGE, "F", [22, 30]);
+  kept.generation = 1;
+  kept.refs.set(keptId, { ...(kept.refs.get(keptId) as Ref), unique: true, scope: "[]", context: [], ancestors: [30], generation: 1 });
   await withTree([other], async () => {
     const error = (await kept.resolveRef(keptId).catch((caught: unknown) => caught)) as StaleRef;
     expect(error.successor).toBe("e40");
@@ -145,6 +172,7 @@ test("a ref whose name was cleared never follows another button with its old nam
 
 function withTree(tree: Node[], run: () => Promise<void>): Promise<void> {
   const kept = Refs.snapshots;
+  placed(tree);
   const fake: Snapshots = {
     collect: async () => tree,
     refsOf: (state, page, nodes) => refsOf(state, page, nodes as Node[]),
@@ -168,10 +196,10 @@ function framed(node: Node, frame: string): Node {
 }
 
 test("a redrawn ref is followed only as a unique match in the same frame, dialog and container", async () => {
-  const inDialog = ref("e5", { scope: JSON.stringify(["dialog#F#11:Confirm"]), context: [["dialog", "Confirm"]] });
+  const inDialog = ref("e5", { scope: JSON.stringify(["dialog#F#11:Confirm"]), context: [["dialog", "Confirm"]], ancestors: [11] });
   const background = framed(new Node("main", "", "", new Map(), 10, [control("button", "Delete", "e9")]), "F");
   await withTree([background], async () => {
-    const state = new FakeRefs();
+    const state = seenBefore(inDialog, ref("e5"));
     const fromDialog = await state.redrawnAll(FAKE_PAGE, inDialog);
     expect(fromDialog.unique?.id).toBe("e9");
     expect(fromDialog.followable).toBeNull();
@@ -180,21 +208,21 @@ test("a redrawn ref is followed only as a unique match in the same frame, dialog
   });
   const dialog = framed(new Node("dialog", "Confirm", "", new Map(), 11, [control("button", "Delete", "e10")]), "F");
   await withTree([dialog], async () => {
-    expect((await new FakeRefs().redrawnAll(FAKE_PAGE, inDialog)).followable?.id).toBe("e10");
+    expect((await seenBefore(inDialog).redrawnAll(FAKE_PAGE, inDialog)).followable?.id).toBe("e10");
   });
   const reopened = framed(new Node("dialog", "Confirm", "", new Map(), 99, [control("button", "Delete", "e13")]), "F");
   await withTree([reopened], async () => {
-    const other = await new FakeRefs().redrawnAll(FAKE_PAGE, inDialog);
+    const other = await seenBefore(inDialog).redrawnAll(FAKE_PAGE, inDialog);
     expect(other.unique?.id).toBe("e13");
     expect(other.followable).toBeNull();
   });
   const otherFrame = framed(new Node("main", "", "", new Map(), 12, [control("button", "Delete", "e11")]), "OTHER");
   await withTree([otherFrame], async () => {
-    expect((await new FakeRefs().redrawnAll(FAKE_PAGE, ref("e5"))).followable).toBeNull();
+    expect((await seenBefore(ref("e5")).redrawnAll(FAKE_PAGE, ref("e5"))).followable).toBeNull();
   });
   const otherForm = framed(new Node("form", "Billing", "", new Map(), 13, [control("button", "Delete", "e12")]), "F");
   await withTree([otherForm], async () => {
-    expect((await new FakeRefs().redrawnAll(FAKE_PAGE, ref("e5", { context: [["form", "Shipping"]] }))).followable).toBeNull();
+    expect((await seenBefore(ref("e5")).redrawnAll(FAKE_PAGE, ref("e5", { context: [["form", "Shipping"]] }))).followable).toBeNull();
   });
   expect(sameScope(ref("a"), ref("b"))).toBe(true);
   expect(sameScope(ref("a", { unique: false }), ref("b"))).toBe(false);

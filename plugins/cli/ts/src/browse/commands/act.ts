@@ -9,7 +9,7 @@ import { click, hover, mouseClickAt, type Position, tap, TOUCH_OFF } from "../ac
 import { drag, listAfter, listBefore } from "../act/drag.ts";
 import { uploadFiles } from "../act/upload.ts";
 import { hoverResult, markOverlays, revealedAfter } from "../act/reveal.ts";
-import { choose, comboKind, fieldFacts, fieldFactsWithIdent, type Filled, fill, fillBatchField, plain, type TargetGuard, select, settledSuggestions, SUGGESTION_HINT_WAIT, setChecked, type Item, typeText, uniqueMatch, unwatchSuggestions, watchSuggestions } from "../act/fields.ts";
+import { choose, comboKind, fieldFacts, fieldFactsWithIdent, fill, fillBatchField, type Filled, type Item, plain, select, selectAt, setChecked, settledSuggestions, SUGGESTION_HINT_WAIT, type TargetGuard, typeText, uniqueMatch, unwatchSuggestions, watchSuggestions } from "../act/fields.ts";
 import { asRecord, expectInput, mouseButton, overFrame, textInserted } from "../act/common.ts";
 import { scroll, SCROLL_DEFAULT } from "../act/scroll.ts";
 import { type Readback, readbackNote, secretField } from "../act/readback.ts";
@@ -705,11 +705,34 @@ export async function selectIn(ctx: Ctx, page: Page, element: Element, selector:
   return attach(new Result({ selected: values, picked: picked.map((item) => item.picked) }, text), report);
 }
 
+function optionIndexes(given: unknown): number[] {
+  if (given === undefined) return [];
+  const parts = String(given).split(",").map((part) => part.trim());
+  if (parts.some((part) => !/^\d+$/u.test(part))) throw new Usage(`--index takes 0-based option positions like 2 or 0,3, not ${String(given)}`);
+  return parts.map(Number);
+}
+
+async function requireOptionsAt(page: Page, element: Element, selector: string, indexes: readonly number[]): Promise<void> {
+  const present = (await page.call(
+    "(el, wanted) => el instanceof HTMLSelectElement ? wanted.map((at) => Boolean(el.options[at])) : null",
+    [element, [...indexes]],
+    { frame: element.frame, read: true },
+  )) as boolean[] | null;
+  if (present === null) throw new BrowseError(`--index picks options of a <select>, and ${selector} isn't one; give the option's text instead`, null, "usage");
+  const missing = indexes.filter((_, at) => !present[at]);
+  if (missing.length > 0) throw new BrowseError(`${selector} has no option at index ${missing.join(", ")}`, null, "not_found");
+}
+
 async function cmdSelect(ctx: Ctx, argv: string[]): Promise<Result> {
-  const [options, args] = parse(argv, { "--no-humanize": "bool", ...WITHIN_FLAG });
-  need(args, 2, "select <selector> <value...>");
+  const [options, args] = parse(argv, { "--no-humanize": "bool", "--index": "value", ...WITHIN_FLAG });
+  const indexes = optionIndexes(options["index"]);
+  need(args, indexes.length > 0 ? 1 : 2, "select <selector> <value...> [--index n,...]");
+  if (indexes.length > 0 && args.length > 1) throw new Usage("select takes option values or --index, not both");
   const [page, element] = await resolve(ctx, args[0] as string, false, withinOf(options));
-  return selectIn(ctx, page, element, args[0] as string, args.slice(1), humanizing(ctx, options));
+  if (indexes.length === 0) return selectIn(ctx, page, element, args[0] as string, args.slice(1), humanizing(ctx, options));
+  await requireOptionsAt(page, element, args[0] as string, indexes);
+  const [selected, report] = await observe(ctx, page, () => selectAt(page, element, indexes, args[0] as string));
+  return attach(new Result({ selected, index: indexes }), report);
 }
 
 export function dragText(outcome: Record<string, unknown>): string {

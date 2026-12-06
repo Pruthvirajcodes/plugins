@@ -191,6 +191,8 @@ export const OPEN_FLAGS: Flags = {
   "--enable": "multi",
   "--init-script": "multi",
   "--capture-console": "bool",
+  "--lean": "bool",
+  "--instant-motion": "bool",
   "--headers": "value",
   "--label": "value",
   "--profile": "value",

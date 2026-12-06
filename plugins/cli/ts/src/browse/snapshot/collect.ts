@@ -12,7 +12,7 @@ import type { State } from "../state/state.ts";
 import { SNAPSHOT_FROM, snapshotBackends, snapshotRefused } from "./domsnapshot.ts";
 import { Prober, pruneHidden } from "./probe.ts";
 import { axReader, maskSensitive } from "./mask.ts";
-import { buildTree, clipped, INTERACTIVE, isAxList, MAX_SCOPES, Node, REF_ROLES, walk, walkInContext } from "./tree.ts";
+import { ancestryOf, buildTree, clipped, INTERACTIVE, isAxList, MAX_SCOPES, Node, REF_ROLES, walk, walkInContext } from "./tree.ts";
 
 export const CLICKABLES = `() => {
   if (!globalThis.ardiaBrowseBackends) Object.defineProperty(globalThis, "ardiaBrowseBackends", { value: new WeakMap() });
@@ -384,7 +384,7 @@ type RawAxFrame = { raw: Record<string, unknown>[]; read: { loader: string | nul
 
 async function fetchAxTree(page: Page, frame: string): Promise<RawAxFrame> {
   const session = page.sessionFor(frame);
-  const read = { loader: page.loader(frame), session: page.frameSessions.get(frame) ?? null };
+  const read = { loader: page.loader(frame), session };
   const result = await page.send("Accessibility.getFullAXTree", { frameId: frame }, { timeout: 60, session });
   return { raw: isAxList(result["nodes"]) ? result["nodes"] : [], read };
 }
@@ -604,7 +604,7 @@ export function sameIdentity(page: Page, nodes: Node[]): void {
   const identity = collectedIdentity.get(nodes);
   if (identity === undefined) return;
   for (const [frame, known] of identity) {
-    if (page.loader(frame) !== known.loader || (page.frameSessions.get(frame) ?? null) !== known.session) {
+    if (page.loader(frame) !== known.loader || page.sessionFor(frame) !== known.session) {
       flag("snapshot_document_changed", true);
       throw new BrowseError(SNAPSHOT_MOVED, null, "document_changed");
     }
@@ -644,7 +644,7 @@ async function collectInto(state: State, page: Page, selector: string | null, cu
   const startMutationEpoch = page.mutationEpoch;
   const startSecretVer = secretVersion(state);
   const startLoader = page.loader(frame);
-  const startSession = page.frameSessions.get(frame) ?? null;
+  const startSession = page.sessionFor(frame);
   let beforeDomEpoch: DomEpoch | null = null;
   if (cacheKey !== null && page.frames.size <= 1) {
     beforeDomEpoch = await probeDomEpoch(page, frame);
@@ -656,7 +656,7 @@ async function collectInto(state: State, page: Page, selector: string | null, cu
       cached.loader === startLoader &&
       cached.session === startSession &&
       page.loader(frame) === startLoader &&
-      (page.frameSessions.get(frame) ?? null) === startSession &&
+      page.sessionFor(frame) === startSession &&
       cached.mutationEpoch === startMutationEpoch &&
       cached.secretVer === startSecretVer &&
       performance.now() - cached.at <= SNAPSHOT_CACHE_TTL_MS &&
@@ -851,7 +851,7 @@ async function collectInto(state: State, page: Page, selector: string | null, cu
     oopifFrames === 0 &&
     (prober === null || prober.closedRootsSeen === 0) &&
     page.loader(frame) === startLoader &&
-    (page.frameSessions.get(frame) ?? null) === startSession &&
+    page.sessionFor(frame) === startSession &&
     page.mutationEpoch === startMutationEpoch &&
     secretVersion(state) === startSecretVer
   ) {
@@ -860,7 +860,7 @@ async function collectInto(state: State, page: Page, selector: string | null, cu
       domEpoch !== null &&
       sameDomEpoch(beforeDomEpoch, domEpoch) &&
       page.loader(frame) === startLoader &&
-      (page.frameSessions.get(frame) ?? null) === startSession &&
+      page.sessionFor(frame) === startSession &&
       page.mutationEpoch === startMutationEpoch &&
       secretVersion(state) === startSecretVer
     ) {
@@ -877,7 +877,7 @@ async function collectInto(state: State, page: Page, selector: string | null, cu
         info: info === null ? null : { ...info },
         identity: new Map(identity),
         loader: page.loader(frame),
-        session: page.frameSessions.get(frame) ?? null,
+        session: page.sessionFor(frame),
         mutationEpoch: startMutationEpoch,
         secretVer: startSecretVer,
         domEpoch,
@@ -914,7 +914,18 @@ export function refsOf(state: Refs, page: Page, nodes: readonly Node[], wholePag
   const counts = new Map<string, number>();
   const keyOf = (node: Node) => JSON.stringify([node.role, node.name]);
   for (const node of walk(nodes)) if ((node.ref || node.boxless) && node.backend !== null) counts.set(keyOf(node), (counts.get(keyOf(node)) ?? 0) + 1);
+  const ancestries = new Map(wholePage ? placed.map(([node]) => [node, ancestryOf(node)] as const) : []);
   if (wholePage) {
+    const seen = new Map<string, Set<number>>();
+    const note = (frame: string | null, backends: Iterable<number | null>) => {
+      if (frame === null) return;
+      const here = seen.get(frame) ?? new Set<number>();
+      seen.set(frame, here);
+      for (const backend of backends) if (backend !== null) here.add(backend);
+    };
+    for (const node of walk(nodes)) note(node.frame, [node.backend]);
+    for (const [node] of placed) note(node.frame, ancestries.get(node) ?? []);
+    for (const [frame, backends] of seen) state.noteSeen(page, frame, backends);
     for (const node of walk(nodes)) {
       const known = node.boxless && node.backend !== null ? state.knownRef(page, node.frame as string, node.backend) : null;
       if (known !== null) known.unique = counts.get(keyOf(node)) === 1;
@@ -924,15 +935,18 @@ export function refsOf(state: Refs, page: Page, nodes: readonly Node[], wholePag
     let unique: boolean;
     let context: readonly unknown[];
     let scope: string;
+    let ancestors: readonly number[];
     if (wholePage) {
       unique = counts.get(keyOf(node)) === 1;
       context = here;
       scope = scopes.get(node) ?? "[]";
+      ancestors = ancestries.get(node) ?? [];
     } else {
       const known = state.refs.get(node.ref as string);
       unique = known ? known.unique : false;
       context = known ? known.context : [];
       scope = known?.scope ?? scopes.get(node) ?? "[]";
+      ancestors = known?.ancestors ?? [];
     }
     return {
       id: node.ref as string,
@@ -947,6 +961,7 @@ export function refsOf(state: Refs, page: Page, nodes: readonly Node[], wholePag
       unique,
       context,
       scope,
+      ancestors,
     };
   });
 }

@@ -1,6 +1,6 @@
 import { pyStr, truthy } from "../../pylib/plain.ts";
 import { reprText } from "../../pylib/str.ts";
-import { attrs, interactiveRows, line } from "../snapshot/render.ts";
+import { attrs, line } from "../snapshot/render.ts";
 import { type Node, walk } from "../snapshot/tree.ts";
 import type { DialogSeen, DownloadSeen } from "./dialogs.ts";
 import type { Throttle } from "./throttle.ts";
@@ -55,8 +55,17 @@ export type Report = {
   settleLimit?: number;
 };
 
-export function entry(level: number, node: Node): Row {
-  return {
+const CHROME_LANDMARKS = new Set(["banner", "navigation", "contentinfo"]);
+const rowChrome = new WeakMap<Row, boolean>();
+const rowDestination = new WeakMap<Row, string>();
+
+export function markRowChrome(row: Row, inChrome: boolean): Row {
+  rowChrome.set(row, inChrome);
+  return row;
+}
+
+export function entry(level: number, node: Node, chrome?: boolean): Row {
+  const row: Row = {
     ref: node.ref as string,
     level,
     role: node.role,
@@ -65,10 +74,41 @@ export function entry(level: number, node: Node): Row {
     attrs: attrs(node, false).filter((attr) => !attr.startsWith("ref=")),
     line: line(node, 0, false).slice(2),
   };
+  if (chrome !== undefined) rowChrome.set(row, chrome);
+  if (node.url) rowDestination.set(row, node.url);
+  return row;
 }
 
 export function entriesOf(nodes: readonly Node[]): Row[] {
-  return interactiveRows(nodes).map(([level, node]) => entry(level, node));
+  const rows: Row[] = [];
+  const visit = (node: Node, level: number, inChrome: boolean, inMain: boolean) => {
+    const insideMain = inMain || node.role === "main";
+    const chrome = !insideMain && (inChrome || CHROME_LANDMARKS.has(node.role));
+    let here = level;
+    if (node.ref) {
+      rows.push(entry(here, node, chrome));
+      here += 1;
+    }
+    for (const child of node.children) visit(child, here, chrome, insideMain);
+  };
+  for (const node of nodes) visit(node, 0, false, false);
+  return rows;
+}
+
+export function chromeLinks(nodes: readonly Node[]): Node[] {
+  const links: Node[] = [];
+  const visit = (node: Node, inChrome: boolean) => {
+    if (node.role === "main") return;
+    const chrome = inChrome || CHROME_LANDMARKS.has(node.role);
+    if (chrome && node.ref && node.role === "link" && node.backend !== null) links.push(node);
+    for (const child of node.children) visit(child, chrome);
+  };
+  for (const node of nodes) visit(node, false);
+  return links;
+}
+
+export function foldsArrivalChrome(prior: View | null, url: string, loader: string): prior is View {
+  return prior !== null && prior.loader !== loader && prior.url !== url && sameOrigin(prior.url, url);
 }
 
 export function containerKey(frame: string | null, backend: number): string {
@@ -115,13 +155,34 @@ function sameOrigin(a: string, b: string): boolean {
 
 function sameChromeRow(a: Row, b: Row): boolean {
   return (
+    rowChrome.get(a) === true &&
+    rowChrome.get(b) === true &&
     a.role === b.role &&
     a.name === b.name &&
     a.value === b.value &&
     a.attrs.length === b.attrs.length &&
     a.attrs.every((item, index) => item === b.attrs[index]) &&
+    (a.role !== "link" || rowDestination.has(a)) &&
+    rowDestination.get(a) === rowDestination.get(b) &&
     CHROME_ROLES.has(a.role)
   );
+}
+
+export function foldSameOriginChrome(before: View, added: readonly Row[], afterUrl: string): { chromePrefix: number; chromeSuffix: number } {
+  if (!sameOrigin(before.url, afterUrl) || before.entries.length === 0 || added.length === 0) return { chromePrefix: 0, chromeSuffix: 0 };
+  let prefix = 0;
+  const maxPrefix = Math.min(before.entries.length, added.length);
+  while (prefix < maxPrefix && sameChromeRow(before.entries[prefix] as Row, added[prefix] as Row)) prefix += 1;
+  if (prefix < 3) prefix = 0;
+  let suffix = 0;
+  const maxSuffix = Math.min(before.entries.length - prefix, added.length - prefix);
+  while (
+    suffix < maxSuffix &&
+    sameChromeRow(before.entries[before.entries.length - 1 - suffix] as Row, added[added.length - 1 - suffix] as Row)
+  ) suffix += 1;
+  if (suffix < 2) suffix = 0;
+  if (prefix + suffix >= added.length) return { chromePrefix: 0, chromeSuffix: 0 };
+  return { chromePrefix: prefix, chromeSuffix: suffix };
 }
 
 export function diff(before: View | null, after: View, writes: readonly Write[] | null = null, foldChrome = false): Report {
@@ -131,23 +192,7 @@ export function diff(before: View | null, after: View, writes: readonly Write[] 
   const now = new Map<string, Row>();
   for (const row of after.entries) now.set(row.ref, row);
   const added = after.entries.filter((row) => !old.has(row.ref));
-  let chromePrefix = 0;
-  let chromeSuffix = 0;
-  if (foldChrome && newDocument && before !== null && sameOrigin(before.url, after.url) && before.entries.length > 0 && added.length > 0) {
-    let prefix = 0;
-    const maxPrefix = Math.min(before.entries.length, added.length);
-    while (prefix < maxPrefix && sameChromeRow(before.entries[prefix] as Row, added[prefix] as Row)) prefix += 1;
-    if (prefix < 3) prefix = 0;
-    let suffix = 0;
-    const maxSuffix = Math.min(before.entries.length - prefix, added.length - prefix);
-    while (
-      suffix < maxSuffix &&
-      sameChromeRow(before.entries[before.entries.length - 1 - suffix] as Row, added[added.length - 1 - suffix] as Row)
-    ) suffix += 1;
-    if (suffix < 2) suffix = 0;
-    chromePrefix = prefix;
-    chromeSuffix = suffix;
-  }
+  const { chromePrefix, chromeSuffix } = foldChrome && newDocument && before !== null ? foldSameOriginChrome(before, added, after.url) : { chromePrefix: 0, chromeSuffix: 0 };
   const removed = newDocument ? [] : before.entries.filter((row) => !now.has(row.ref));
   const changed: [Row, Row][] = [];
   for (const row of after.entries) {
@@ -199,27 +244,37 @@ export function keptWhole(row: Row): boolean {
 
 export type Part = { kind: "row"; row: Row } | { kind: "run"; rows: Row[]; items: Row[]; parent: Row | undefined };
 
+function rowSubtreeEnds(rows: readonly Row[]): number[] {
+  const ends = new Array<number>(rows.length).fill(rows.length);
+  const open: number[] = [];
+  for (let index = 0; index < rows.length; index += 1) {
+    const level = (rows[index] as Row).level;
+    while (open.length > 0 && (rows[open.at(-1) as number] as Row).level >= level) ends[open.pop() as number] = index;
+    open.push(index);
+  }
+  return ends;
+}
+
 export function itemRuns(rows: readonly Row[], parents: ReadonlyMap<string, Row> = new Map()): Part[] {
   const out: Part[] = [];
+  const ends = rowSubtreeEnds(rows);
   let index = 0;
   while (index < rows.length) {
     const row = rows[index] as Row;
+    const run = Object.hasOwn(COLLAPSED_ROLES, row.role) ? (COLLAPSED_ROLES[row.role] as number) : null;
+    if (run === null) {
+      out.push({ kind: "row", row });
+      index += 1;
+      continue;
+    }
     const items: Row[] = [row];
-    let end = index + 1;
+    let end = ends[index] as number;
     while (end < rows.length) {
       const other = rows[end] as Row;
-      if (other.level > row.level) {
-        end += 1;
-        continue;
-      }
-      if (other.level === row.level && other.role === row.role) {
-        items.push(other);
-        end += 1;
-        continue;
-      }
-      break;
+      if (other.level !== row.level || other.role !== row.role) break;
+      items.push(other);
+      end = ends[end] as number;
     }
-    const run = Object.hasOwn(COLLAPSED_ROLES, row.role) ? (COLLAPSED_ROLES[row.role] as number) : items.length + 1;
     if (items.length >= run) {
       out.push({ kind: "run", rows: rows.slice(index, end), items, parent: parents.get(row.ref) });
       index = end;

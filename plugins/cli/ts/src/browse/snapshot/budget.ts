@@ -2,7 +2,7 @@ import { pyLen } from "../../pylib/str.ts";
 import { INTERACTIVE, type Node } from "./tree.ts";
 
 export type Tier = 1 | 2 | 3;
-export type BudgetRow = { text: string; level: number; tier: Tier; ref: string | null; bare?: boolean };
+export type BudgetRow = { text: string; level: number; tier: Tier; ref: string | null; refs?: readonly string[] | undefined; bare?: boolean | undefined; counts?: TierCounts | undefined };
 export type TierCounts = [number, number, number];
 export type Fitted = { kept: boolean[]; text: string; trimmed: boolean; shown: TierCounts; total: TierCounts };
 
@@ -33,7 +33,15 @@ export function parentsOf(rows: readonly { level: number }[]): number[] {
 function totals(rows: readonly BudgetRow[], kept?: readonly boolean[]): TierCounts {
   const out: TierCounts = [0, 0, 0];
   rows.forEach((row, index) => {
-    if (kept === undefined || kept[index]) out[row.tier - 1] = (out[row.tier - 1] as number) + 1;
+    if (kept === undefined || kept[index]) {
+      if (row.counts) {
+        out[0] += row.counts[0];
+        out[1] += row.counts[1];
+        out[2] += row.counts[2];
+      } else {
+        out[row.tier - 1] = (out[row.tier - 1] as number) + 1;
+      }
+    }
   });
   return out;
 }
@@ -101,7 +109,11 @@ export function fitWithNotice(rows: readonly BudgetRow[], limit: number, reserve
 export function droppedRefs(rows: readonly BudgetRow[], kept: readonly boolean[]): Set<string> {
   const dropped = new Set<string>();
   rows.forEach((row, index) => {
-    if (!kept[index] && row.ref) dropped.add(row.ref);
+    if (!kept[index]) {
+      if (row.refs) {
+        for (const ref of row.refs) dropped.add(ref);
+      } else if (row.ref) dropped.add(row.ref);
+    }
   });
   return dropped;
 }

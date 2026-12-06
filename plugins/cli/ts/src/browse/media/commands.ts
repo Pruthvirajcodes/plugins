@@ -9,10 +9,10 @@ import type { Ctx } from "../commands/ctx.ts";
 import { register } from "../commands/index.ts";
 import { need, parse, SELECTOR_ALIAS, SELECTOR_FLAG } from "../commands/parse.ts";
 import { resolve } from "../commands/shared.ts";
-import { BrowseError, Gated, Usage } from "../daemon-errors.ts";
+import { BrowseError, CdpError, Gated, Usage } from "../daemon-errors.ts";
 import { Result } from "../daemon/render.ts";
 import { flag } from "../metrics.ts";
-import { pyError, pyFloat, pyIntArg } from "../pyerror.ts";
+import { pyError, pyFloat } from "../pyerror.ts";
 import { type Element, type Page, quiet } from "../state/page.ts";
 import { type Json, record } from "../state/records.ts";
 import { captureOf, rememberShotBytes } from "../capture/store.ts";
@@ -59,9 +59,10 @@ function pyFloatArg(text: string): number {
   return value;
 }
 
-export async function capturePng(page: Page, full = false, clip: Clip | null = null, fmt = "png", quality: number | null = null, fullScale = 1, beyond = true): Promise<Uint8Array> {
+export async function capturePng(page: Page, full = false, clip: Clip | null = null, fmt = "png", quality: number | null = null, fullScale = 1, beyond = true, fast = false): Promise<Uint8Array> {
   const params: Json = { format: fmt, fromSurface: true };
-  if (quality !== null && fmt === "jpeg") params["quality"] = quality;
+  if (quality !== null && (fmt === "jpeg" || fmt === "webp")) params["quality"] = quality;
+  if ((fast && fmt === "png") || (fmt === "webp" && quality !== 100)) params["optimizeForSpeed"] = true;
   if (full) {
     const metrics = await page.send("Page.getLayoutMetrics");
     const size = record(metrics["cssContentSize"] || metrics["contentSize"]);
@@ -71,8 +72,60 @@ export async function capturePng(page: Page, full = false, clip: Clip | null = n
     params["clip"] = clip;
     params["captureBeyondViewport"] = beyond;
   }
-  const result = await page.send("Page.captureScreenshot", params, { timeout: 60 });
-  return Buffer.from(String(result["data"] ?? ""), "base64");
+  let result: Json;
+  try {
+    result = await page.send("Page.captureScreenshot", params, { timeout: 60 });
+  } catch (error) {
+    if (fmt === "webp" && error instanceof CdpError) throw webpRefused(error.message);
+    throw error;
+  }
+  const bytes = Buffer.from(String(result["data"] ?? ""), "base64");
+  const got = imageFormat(bytes);
+  if (got !== fmt) {
+    const what = got === null ? "bytes that aren't an image" : `${got} bytes`;
+    if (fmt === "webp") throw webpRefused(`it sent ${what}`);
+    throw new BrowseError(`The browser sent ${what} for a ${fmt} screenshot, so nothing was saved; take it again`, null, "screenshot_format");
+  }
+  return bytes;
+}
+
+function webpRefused(why: string): BrowseError {
+  return new BrowseError(`This Ardia can't take WebP screenshots (${why}); update Ardia, or save a .png or .jpg`, null, "screenshot_format");
+}
+
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+const JPEG_SIGNATURE = [0xff, 0xd8, 0xff];
+const WEBP_HEADER_BYTES = 12;
+
+function startsWith(bytes: Uint8Array, signature: readonly number[], at = 0): boolean {
+  return bytes.length >= at + signature.length && signature.every((byte, index) => bytes[at + index] === byte);
+}
+
+export function imageFormat(bytes: Uint8Array): "png" | "jpeg" | "webp" | null {
+  if (startsWith(bytes, PNG_SIGNATURE)) return "png";
+  if (startsWith(bytes, JPEG_SIGNATURE)) return "jpeg";
+  const latin = Buffer.from(bytes.subarray(0, WEBP_HEADER_BYTES)).toString("latin1");
+  if (bytes.length >= WEBP_HEADER_BYTES && latin.startsWith("RIFF") && latin.slice(8) === "WEBP") return "webp";
+  return null;
+}
+
+const SUFFIX_FORMATS: Readonly<Record<string, string>> = { ".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg", ".webp": "webp" };
+
+export function screenshotFormat(given: string | null, fallback: string, target: string | null): string {
+  const named = given === null ? null : given.toLowerCase() === "jpg" ? "jpeg" : given.toLowerCase();
+  const suffix = target === null ? null : (SUFFIX_FORMATS[path.extname(target).toLowerCase()] ?? null);
+  if (named !== null && suffix !== null && named !== suffix) throw new Usage(`${target} ends in ${path.extname(target as string)}, but --screenshot-format asks for ${named}; give a matching name or format`);
+  const fmt = named ?? suffix ?? (fallback.toLowerCase() === "jpg" ? "jpeg" : fallback.toLowerCase());
+  if (fmt !== "png" && fmt !== "jpeg" && fmt !== "webp") throw new BrowseError("--screenshot-format takes png, jpeg or webp");
+  return fmt;
+}
+
+export function screenshotQuality(given: unknown): number | null {
+  if (!given) return null;
+  const text = String(given);
+  const value = /^\d+$/u.test(text) ? Number(text) : Number.NaN;
+  if (!Number.isInteger(value) || value < 0 || value > 100) throw new Usage(`--screenshot-quality takes a whole number from 0 to 100, not ${text}`);
+  return value;
 }
 
 export function inImage(box: AnnotationRow["box"], region: readonly [number, number, number, number]): boolean {
@@ -183,7 +236,7 @@ async function rect(page: Page, element: Element): Promise<Json> {
 
 function isPath(arg: string): boolean {
   const lower = arg.toLowerCase();
-  return lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") || (arg.includes("/") && !arg.startsWith("@"));
+  return lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".webp") || (arg.includes("/") && !arg.startsWith("@"));
 }
 
 function viewKey(page: Page, selector: string | null, full: boolean, fmt: string, annotate: boolean, shape: unknown = null): string {
@@ -227,6 +280,12 @@ export function unchanged(before: Uint8Array, after: Uint8Array, fmt: string, pe
   return result.diffPixels !== null && (result.diffPercent ?? 100) <= percent;
 }
 
+function refuseByteThreshold(fmt: string, threshold: unknown): void {
+  if (threshold === undefined || threshold === null || fmt === "png") return;
+  if (thresholdOf(threshold) === 0) return;
+  throw new Usage(`--threshold counts changed PNG pixels; a ${fmt} screenshot compares exact bytes, so drop --threshold (or give --threshold 0) or use --screenshot-format png`);
+}
+
 export async function cmdScreenshot(ctx: Ctx, argv: string[]): Promise<Result> {
   const [options, args] = parse(
     argv,
@@ -252,11 +311,7 @@ export async function cmdScreenshot(ctx: Ctx, argv: string[]): Promise<Result> {
   }
   const full = Boolean(options["full"] || ctx.options["full"]);
   const annotate = Boolean(options["annotate"] || ctx.options["annotate"]);
-  let fmt = String(ctx.options["screenshot_format"] || ctx.env["AGENT_BROWSER_SCREENSHOT_FORMAT"] || "png").toLowerCase();
-  if (fmt === "jpg") fmt = "jpeg";
-  if (fmt !== "png" && fmt !== "jpeg") throw new BrowseError("--screenshot-format takes png or jpeg");
-  const qualityGiven = ctx.options["screenshot_quality"] || ctx.env["AGENT_BROWSER_SCREENSHOT_QUALITY"];
-  const quality = qualityGiven ? pyIntArg(String(qualityGiven)) : null;
+  const quality = screenshotQuality(ctx.options["screenshot_quality"] || ctx.env["AGENT_BROWSER_SCREENSHOT_QUALITY"]);
   let selector: string | null = typeof options["selector"] === "string" ? (options["selector"] as string) : null;
   if (selector === "" || selector === "--") throw new Usage("-s/--selector needs a selector");
   if (selector !== null) {
@@ -271,17 +326,26 @@ export async function cmdScreenshot(ctx: Ctx, argv: string[]): Promise<Result> {
     else if (selector === null) selector = arg;
     else target = arg;
   }
-  if (annotate && fmt !== "png") throw new BrowseError("--annotate draws on a PNG; drop --screenshot-format jpeg");
+  const explicitFmt = ctx.options["screenshot_format"] ? String(ctx.options["screenshot_format"]) : null;
+  const fallbackFmt = String(ctx.env["AGENT_BROWSER_SCREENSHOT_FORMAT"] || "png");
+  const marks = Boolean(options["marks"]);
+  if (explicitFmt !== null && (annotate || marks)) {
+    const requested = screenshotFormat(explicitFmt, fallbackFmt, null);
+    if (annotate && requested !== "png") throw new BrowseError(`--annotate draws on a PNG; drop --screenshot-format ${requested}`);
+    if (marks && requested !== "png") throw new BrowseError(`--marks draws on a PNG; drop --screenshot-format ${requested}`);
+  }
+  const fmt = screenshotFormat(explicitFmt, fallbackFmt, target);
+  refuseByteThreshold(fmt, options["threshold"]);
+  if (annotate && fmt !== "png") throw new BrowseError(`--annotate draws on a PNG; drop --screenshot-format ${fmt}`);
   const scale = parseScale(options["scale"]);
   const region = parseRegion(options["region"]);
-  const marks = Boolean(options["marks"]);
-  if (marks && fmt !== "png") throw new BrowseError("--marks draws on a PNG; drop --screenshot-format jpeg");
+  if (marks && fmt !== "png") throw new BrowseError(`--marks draws on a PNG; drop --screenshot-format ${fmt}`);
   if (marks && annotate) throw new Usage("--marks already draws each ref's badge, so give --marks or --annotate, not both");
   if (region !== null && (full || selector !== null)) throw new Usage("--region crops the viewport, so it doesn't go with --full or a selector");
   if (options["with_snapshot"]) {
     if (scale !== null || region !== null || marks) throw new Usage("screenshot --with-snapshot takes only a path (no --scale, --region or --marks)");
     if (selector !== null || full || annotate || fmt !== "png" || options["if_changed"]) {
-      throw new Usage("screenshot --with-snapshot pairs the whole viewport with its snapshot, so it takes only a path (no selector, --full, --annotate, --if-changed or jpeg)");
+      throw new Usage("screenshot --with-snapshot pairs the whole viewport with its snapshot, so it takes only a path (no selector, --full, --annotate, --if-changed or jpeg/webp)");
     }
     if (mediaPairing.withSnapshot === null) throw new Usage("screenshot --with-snapshot isn't available here");
     return mediaPairing.withSnapshot(ctx, target);
@@ -305,7 +369,7 @@ export async function cmdScreenshot(ctx: Ctx, argv: string[]): Promise<Result> {
   let rows: Annotation[] | null = null;
   let viewport: Viewport = {};
   if (annotate) [rows, viewport] = await annotations(ctx, page, full);
-  let data = await capturePng(page, full, clip, fmt, quality);
+  let data = await capturePng(page, full, clip, fmt, quality, 1, true, annotate);
   if (rows !== null) {
     let offset: [number, number] | null = null;
     if (full) {
@@ -322,7 +386,7 @@ export async function cmdScreenshot(ctx: Ctx, argv: string[]): Promise<Result> {
     flag("screenshot_unchanged", true);
     return new Result({ path: null, unchanged: true }, "= Unchanged since the last screenshot of this view, so nothing was saved");
   }
-  const file = target ? ctx.path(target) : defaultPath(ctx, fmt === "jpeg" ? "jpg" : "png");
+  const file = target ? ctx.path(target) : defaultPath(ctx, fmt === "jpeg" ? "jpg" : fmt === "webp" ? "webp" : "png");
   makeParents(file);
   writeBytes(file, data);
   rememberShotBytes(ctx.state, file, data, fmt);
@@ -354,7 +418,7 @@ type Framed = {
 async function framedScreenshot(ctx: Ctx, want: Framed): Promise<Result> {
   if (want.full && want.selector !== null) throw new Usage("screenshot --full captures the whole page, so it doesn't go with a selector");
   let page = await ctx.state.page();
-  let layout = await layoutOf(page);
+  let layout: Layout;
   let area: Region;
   if (want.selector !== null) {
     let element: Element;
@@ -363,20 +427,23 @@ async function framedScreenshot(ctx: Ctx, want: Framed): Promise<Result> {
     const [nextLayout, box, [ox, oy]] = await Promise.all([layoutOf(page), rect(page, element), frameOffset(page, element.frame)]);
     layout = nextLayout;
     area = { x: num(box["x"]) + ox, y: num(box["y"]) + oy, width: Math.max(1, num(box["width"])), height: Math.max(1, num(box["height"])) };
-  } else if (want.full) {
-    area = { x: -layout.scrollX, y: -layout.scrollY, width: layout.content.width, height: layout.content.height };
-  } else area = want.region ?? { x: 0, y: 0, width: layout.viewport.width, height: layout.viewport.height };
+  } else {
+    layout = await layoutOf(page);
+    if (want.full) area = { x: -layout.scrollX, y: -layout.scrollY, width: layout.content.width, height: layout.content.height };
+    else area = want.region ?? { x: 0, y: 0, width: layout.viewport.width, height: layout.viewport.height };
+  }
   const scaleForClip = clipScale(want.scale, layout.dpr);
   let clip: Clip = { x: pyFloat(area.x + layout.scrollX), y: pyFloat(area.y + layout.scrollY), width: area.width, height: area.height, scale: scaleForClip };
   let rows: Annotation[] | null = null;
+  const fast = want.marks || want.annotate;
   const captureShot = (fullClip: Clip | null = null) =>
     want.full
       ? fullClip !== null
-        ? capturePng(page, false, fullClip, want.fmt, want.quality, 1, true)
-        : capturePng(page, true, null, want.fmt, want.quality, scaleForClip)
-      : capturePng(page, false, clip, want.fmt, want.quality, 1, want.region !== null || want.selector !== null);
+        ? capturePng(page, false, fullClip, want.fmt, want.quality, 1, true, fast)
+        : capturePng(page, true, null, want.fmt, want.quality, scaleForClip, true, fast)
+      : capturePng(page, false, clip, want.fmt, want.quality, 1, want.region !== null || want.selector !== null, fast);
   let fullClip: Clip | null = null;
-  if (want.marks || want.annotate) {
+  if (fast) {
     let fullArea: Region | null = null;
     [rows, , fullArea] = await annotations(ctx, page, want.full, want.full ? null : area, want.full ? null : layout);
     if (want.full && fullArea !== null) {
@@ -399,7 +466,7 @@ async function framedScreenshot(ctx: Ctx, want: Framed): Promise<Result> {
     flag("screenshot_unchanged", true);
     return new Result({ path: null, unchanged: true }, "= Unchanged since the last screenshot of this view, so nothing was saved");
   }
-  const file = want.target ? ctx.path(want.target) : defaultPath(ctx, want.fmt === "jpeg" ? "jpg" : "png");
+  const file = want.target ? ctx.path(want.target) : defaultPath(ctx, want.fmt === "jpeg" ? "jpg" : want.fmt === "webp" ? "webp" : "png");
   makeParents(file);
   writeBytes(file, data);
   rememberShotBytes(ctx.state, file, data, want.fmt);
@@ -477,7 +544,7 @@ export async function diffScreenshot(ctx: Ctx, argv: string[]): Promise<Result> 
     const [box, vp] = await Promise.all([rect(page, element), viewportOf(page)]);
     clip = { x: num(box["x"]) + num(vp["scrollX"]), y: num(box["y"]) + num(vp["scrollY"]), width: num(box["width"]), height: num(box["height"]), scale: 1 };
   }
-  const current = await capturePng(page, Boolean(options["full"]), clip);
+  const current = await capturePng(page, Boolean(options["full"]), clip, "png", null, 1, true, true);
   const output = options["output"] ? ctx.path(options["output"] as string) : defaultPath(ctx, "png").replaceAll("screenshot-", "diff-");
   const result = comparison(baseline, current, options["threshold"] ? pyFloatArg(options["threshold"] as string) : 0.1, output);
   return new Result(result, comparisonText(result));

@@ -122,7 +122,7 @@ export function renderPlain(options: Options, result: Result | null, error: Brow
   const scrubbed = redact(stripLoneSurrogates(done.text));
   const plainText = done.pageContent ? neutralize(scrubbed) : scrubbed;
   if (plainText !== scrubbed) flag("boundary_marker_removed", true);
-  let text = done.whole ? plainText : cap(plainText, options, name, done.outputCap);
+  let text = done.whole ? plainText : cap(plainText, options, name, done.outputCap, done.pageContent);
   const capped = text !== plainText ? capNotice(text) : "";
   if (capped) text = text.slice(0, text.length - capped.length).replace(/\n$/u, "");
   const notice = [done.notice, capped].filter((part) => part).join("\n");
@@ -134,6 +134,16 @@ export function renderPlain(options: Options, result: Result | null, error: Brow
 
 export function boundary(text: string): string {
   return wrapUntrusted(text);
+}
+
+export function pageContentArtifact(text: string, options: Options): string {
+  const clean = neutralize(redact(stripLoneSurrogates(text)));
+  if (!options["content_boundaries"]) return clean;
+  return options["compact_boundaries"] ? wrapCompactUntrusted(clean) : boundary(clean);
+}
+
+export function spillPageContent(text: string, options: Options): string | null {
+  return spill(pageContentArtifact(text, options));
 }
 
 function limitOf(options: Options, name: string, fallback: number | null): number {
@@ -163,7 +173,7 @@ function unitOfPoint(text: string, point: number): number {
   return at;
 }
 
-export function cap(text: string, options: Options, name = "", fallback: number | null = null): string {
+export function cap(text: string, options: Options, name = "", fallback: number | null = null, pageContent = false): string {
   if (options["full"]) return text;
   const limit = limitOf(options, name, fallback);
   if (limit <= 0 || text.length <= limit) return text;
@@ -184,7 +194,7 @@ export function cap(text: string, options: Options, name = "", fallback: number 
     }
   }
   const narrower = (name === "snapshot" ? regionNarrower(text) : null) ?? (Object.hasOwn(NARROWER, name) ? NARROWER[name] : NARROW_ANY);
-  const saved = spill(text);
+  const saved = pageContent ? spillPageContent(text, options) : spill(text);
   const where = saved ? ` (full output: ${saved})` : "";
   return (
     text.slice(0, cutAt) +
@@ -277,7 +287,7 @@ export function spill(text: string): string | null {
       }
     }
     if (fd === undefined) return null;
-    writeAllFd(fd, Buffer.from(wellFormed(text), "utf8"));
+    writeAllFd(fd, Buffer.from(wellFormed(inert(text)), "utf8"));
     closeFd(fd);
     fd = undefined;
     const outputs: [number, string][] = [];
@@ -331,6 +341,73 @@ export function joinedBatch(out: string, closed: string, options: Options): stri
   return `${dumps(outcomes, "compact")}\n`;
 }
 
+const NEEDS_ESCAPE = /[\u0000-\u001f"\\\ud800-\udfff]/;
+
+export function jsonStringBytes(text: string): number {
+  if (!NEEDS_ESCAPE.test(text)) return Buffer.byteLength(text, "utf8") + 2;
+  let total = 2;
+  for (let index = 0; index < text.length; index += 1) {
+    const unit = text.charCodeAt(index);
+    if (unit === 0x0a || unit === 0x0d || unit === 0x09 || unit === 0x08 || unit === 0x0c || unit === 0x22 || unit === 0x5c) total += 2;
+    else if (unit < 0x20) total += 6;
+    else if (unit < 0x80) total += 1;
+    else if (unit < 0x800) total += 2;
+    else if (isHigh(unit) && isLow(text.charCodeAt(index + 1))) {
+      total += 4;
+      index += 1;
+    } else if (isHigh(unit) || isLow(unit)) total += 6;
+    else total += 3;
+  }
+  return total;
+}
+
+const FLOOR_ADJUSTED = /[\u0000-\u001f"\\\ud800-\udfff\uffff]/;
+
+export function jsonFloorBytes(text: string): number {
+  if (!FLOOR_ADJUSTED.test(text)) return Buffer.byteLength(text, "utf8");
+  let total = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const unit = text.charCodeAt(index);
+    if (unit === 0x0a || unit === 0x0d || unit === 0x09 || unit === 0x08 || unit === 0x0c || unit === 0x22 || unit === 0x5c) total += 2;
+    else if (unit < 0x20) total += 6;
+    else if (unit < 0x80) total += 1;
+    else if (unit < 0x800) total += 2;
+    else if (isHigh(unit) || isLow(unit)) total += 2;
+    else if (unit === SPLIT && index > 0 && isHigh(text.charCodeAt(index - 1))) total += 0;
+    else total += 3;
+  }
+  return total;
+}
+
+export function jsonValueBytes(value: Value): number {
+  if (value === null || value === true || value === false) return 5;
+  if (typeof value === "bigint") return value.toString().length;
+  if (value instanceof Float) return 32;
+  if (typeof value === "string") return jsonStringBytes(value);
+  if (Array.isArray(value)) {
+    let total = 2;
+    for (const item of value) total += jsonValueBytes(item) + 2;
+    return total;
+  }
+  let total = 2;
+  for (const [key, item] of value as Map<string, Value>) total += jsonStringBytes(key) + jsonValueBytes(item) + 4;
+  return total;
+}
+
+export function replyBytes(code: number, out: string, err: string, fields: readonly [string, Value][], bodyLength: number | null = null): number {
+  let total = 32 + String(code).length + jsonStringBytes(out) + jsonStringBytes(err);
+  for (const [key, value] of fields) total += jsonStringBytes(key) + jsonValueBytes(value) + 4;
+  if (bodyLength !== null) total += Math.ceil(bodyLength / 3) * 4 + String(bodyLength).length + 32;
+  return total;
+}
+
+export function replyFloorBytes(out: string, err: string, fields: readonly [string, Value][], bodyLength: number | null = null): number {
+  let total = jsonFloorBytes(out) + jsonFloorBytes(err);
+  for (const [, value] of fields) if (typeof value === "string") total += jsonFloorBytes(value);
+  if (bodyLength !== null) total += Math.ceil(bodyLength / 3) * 4;
+  return total;
+}
+
 export function encodeAnswer(
   code: number,
   out: string,
@@ -339,20 +416,26 @@ export function encodeAnswer(
   limit = MAX_RESPONSE,
   name = "",
   asJson = false,
+  presized = 0,
 ): Buffer {
-  const answer = new Map<string, Value>([["exit", BigInt(code)], ["out", out], ["err", err], ...fields]);
-  const data = Buffer.from(`${wellFormed(dumps(answer, "spaced"))}\n`, "utf8");
-  if (data.length <= limit) return data;
+  const floor = Math.max(replyFloorBytes(out, err, fields), presized);
+  let size = floor;
+  if (floor <= limit) {
+    const answer = new Map<string, Value>([["exit", BigInt(code)], ["out", out], ["err", err], ...fields]);
+    const data = Buffer.from(`${wellFormed(dumps(answer, "spaced"))}\n`, "utf8");
+    if (data.length <= limit) return data;
+    size = data.length;
+  }
   const error =
     name === "cdp"
       ? new BrowseError(
-          `The result of \`cdp\` is ${groupThousands(String(data.length))} bytes once encoded for the answer, over the ${groupThousands(String(limit))} bytes the ` +
+          `The result of \`cdp\` is ${groupThousands(String(size))} bytes once encoded for the answer, over the ${groupThousands(String(limit))} bytes the ` +
             "daemon sends back, so it wasn't printed; it did run, so check before running it again. Ask for less: " +
             "narrower params (DOM.getDocument --param depth:=1, a smaller Network.getResponseBody), or IO.read in chunks",
           null,
           "result_too_large",
         )
-      : new BrowseError(`The answer was too large (${data.length} bytes, the limit is ${limit}); narrow it (snapshot -s, -d, --max-output)`);
+      : new BrowseError(`The answer was too large (${size} bytes, the limit is ${limit}); narrow it (snapshot -s, -d, --max-output)`);
   const [exit, shownOut, shownErr] = renderPlain({ json: asJson }, null, error);
   const given = fields.find(([key]) => key === "code")?.[1];
   const kept = fields.filter(([key]) => key === "daemon" || key === "failed_step_command" || key === "metrics" || key === "req_id");
