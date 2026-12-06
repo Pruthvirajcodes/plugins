@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { trimSupersededChanges } from "../src/browse/commands/batch.ts";
 import { fieldLine } from "../src/browse/commands/extract.ts";
+import { commandHelp } from "../src/browse/help.ts";
 import { dedupeChrome } from "../src/browse/read/chrome.ts";
 import { linkMatcher } from "../src/browse/read/pages.ts";
 
@@ -28,6 +29,15 @@ test("linkMatcher supports | alternation alongside substring and glob patterns",
   expect(glob("http://x.test/v3/plans")).toBe(true);
   expect(glob("http://x.test/docs/intro")).toBe(true);
   expect(glob("http://x.test/v2/plans")).toBe(false);
+  const hyphenGlob = linkMatcher("/docs/api-v2*|/release-notes/*");
+  expect(hyphenGlob("http://x.test/docs/api-v2/auth")).toBe(true);
+  expect(hyphenGlob("http://x.test/release-notes/2026-12")).toBe(true);
+  expect(hyphenGlob("http://x.test/docs/api-v1/auth")).toBe(false);
+});
+
+test("commandHelp handles hyphenated unknown names without unicode regex errors", () => {
+  expect(commandHelp("nonexistent-sub-cmd")).toContain("ardia browse");
+  expect(commandHelp("read-urls")).toContain("read");
 });
 
 test("trimSupersededChanges drops redundant text and diffs before read, snapshot and form", () => {
