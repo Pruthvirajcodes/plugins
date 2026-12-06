@@ -184,7 +184,6 @@ export async function inlineMapsOf(ctx: Ctx, page: Page, urls: ReadonlySet<strin
   try {
     await page.send("Debugger.enable");
     await page.send("Debugger.setSkipAllPauses", { skip: true }).catch(() => {});
-    await sleep(SCRIPTS_SETTLE);
   } catch {
     return found;
   } finally {
