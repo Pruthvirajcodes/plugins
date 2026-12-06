@@ -189,6 +189,7 @@ export class State extends Refs implements temptabs.TempTabState {
   endpoint: Endpoint | null = null;
   readonly pages = new Map<string, Page>();
   readonly sessions = new Map<string, Page>();
+  private readonly tabSessions = new Map<string, (method: string, params: Json) => void>();
   readonly endedSessions = new Set<string>();
   private readonly attachesInFlight = new Map<Page, Promise<boolean>>();
   readonly tabIds = new Map<string, string>();
@@ -635,7 +636,10 @@ export class State extends Refs implements temptabs.TempTabState {
     const params = record(raw);
     if (typeof sessionId === "string" && sessionId) {
       const page = this.sessions.get(sessionId);
-      if (page === undefined) return;
+      if (page === undefined) {
+        this.tabSessions.get(sessionId)?.(method, params);
+        return;
+      }
       if (page.oopifs.has(sessionId)) {
         page.onChildEvent(sessionId, method, params);
         return;
@@ -852,14 +856,90 @@ export class State extends Refs implements temptabs.TempTabState {
 
   async takeActive(): Promise<string> {
     let targetId = await this.activeTarget();
+    let refreshed = false;
+    if (targetId === UNKNOWN) {
+      const fromTabs = await this.activeTabTarget();
+      if (fromTabs !== UNKNOWN) {
+        targetId = fromTabs;
+        refreshed = true;
+      }
+    }
     if (targetId === UNKNOWN) targetId = await this.shownTarget();
     if (!targetId) throw new BrowseError(NO_PAGE, null, "no_tab");
-    await this.refreshTargets();
+    if (!refreshed) await this.refreshTargets();
     if (!this.targetInfos.has(targetId)) throw new BrowseError(NO_PAGE, null, "no_tab");
     this.current = targetId;
     this.attached = targetId;
     if (this.pinTab) this.pinnedTarget = targetId;
     return targetId;
+  }
+
+  private async tabPageTarget(tabTargetId: string): Promise<string | null | typeof UNKNOWN> {
+    const browser = this.browser as Browser;
+    let attached: Json;
+    try {
+      attached = await browser.send("Target.attachToTarget", { targetId: tabTargetId, flatten: true }, { timeout: PROBE_TIMEOUT });
+    } catch (error) {
+      if (!quiet(error)) throw error;
+      return UNKNOWN;
+    }
+    const tabSession = String(attached["sessionId"] ?? "");
+    if (!tabSession) return UNKNOWN;
+    const pages: string[] = [];
+    this.tabSessions.set(tabSession, (method, params) => {
+      if (method !== "Target.attachedToTarget") return;
+      const info = record(params["targetInfo"]);
+      if (info["type"] === "page" && !info["subtype"] && typeof info["targetId"] === "string" && info["targetId"]) pages.push(info["targetId"]);
+    });
+    try {
+      await browser.send(
+        "Target.setAutoAttach",
+        { autoAttach: true, waitForDebuggerOnStart: false, flatten: true, filter: [{ type: "page" }] },
+        { session: tabSession, timeout: PROBE_TIMEOUT },
+      );
+      return pages[0] ?? null;
+    } catch (error) {
+      if (!quiet(error)) throw error;
+      return UNKNOWN;
+    } finally {
+      this.tabSessions.delete(tabSession);
+      await shield(() => browser.send("Target.detachFromTarget", { sessionId: tabSession }, { timeout: PROBE_TIMEOUT, signal: null }).catch(() => ({})));
+    }
+  }
+
+  async activeTabTarget(): Promise<string | null | typeof UNKNOWN> {
+    const browser = this.browser;
+    if (browser === null) return UNKNOWN;
+    const [, tabRaw] = await Promise.all([
+      this.refreshTargets(),
+      browser.send("Target.getTargets", { filter: [{ type: "tab" }] }, { timeout: PROBE_TIMEOUT }).catch((error: unknown) => {
+        if (quiet(error)) return null;
+        throw error;
+      }),
+    ]);
+    if (tabRaw === null) return UNKNOWN;
+    const rawInfos = tabRaw["targetInfos"];
+    const tabEntries = (Array.isArray(rawInfos) ? rawInfos : []).map(record).filter((info) => {
+      if (info["type"] !== "tab") return false;
+      const data = info["embedderData"];
+      return data !== null && typeof data === "object" && !Array.isArray(data) && typeof (data as Json)["tabActive"] === "boolean";
+    });
+    if (tabEntries.length === 0) return UNKNOWN;
+    const activeTabs = tabEntries.filter((info) => (info["embedderData"] as Json)["tabActive"] === true);
+    if (activeTabs.length === 0) return null;
+    const resolved = await gate(
+      activeTabs.map((info) => () => this.tabPageTarget(String(info["targetId"]))),
+      PROBE_FANOUT,
+    );
+    if (resolved.some((item) => item === UNKNOWN)) return UNKNOWN;
+    const candidates: string[] = [];
+    for (const item of resolved) {
+      if (typeof item !== "string" || candidates.includes(item)) continue;
+      const info = this.targetInfos.get(item);
+      if (info !== undefined && info["url"] !== "about:blank") candidates.push(item);
+    }
+    if (candidates.length === 0) return null;
+    return this.probeCandidates(candidates);
   }
 
   async activeTarget(): Promise<string | null | typeof UNKNOWN> {
@@ -882,6 +962,10 @@ export class State extends Refs implements temptabs.TempTabState {
   async shownTarget(): Promise<string | null> {
     await this.refreshTargets();
     const candidates = [...this.targetInfos].filter(([, info]) => info["url"] !== "about:blank").map(([targetId]) => targetId);
+    return this.probeCandidates(candidates);
+  }
+
+  private async probeCandidates(candidates: string[]): Promise<string | null> {
     const found = new Map<string, Probe>();
     let skipped = candidates;
     for (let attempt = 0; attempt < PROBE_PASSES; attempt += 1) {

@@ -663,9 +663,12 @@ new`, `tab active` or `tab <id>`), every command that needs a page fails with `n
 (`ardia browse open <url>`, or `ardia browse tab active` to work in the user's tab). Before #1738 such a session took
 the active tab for its first command, so an agent's first `snapshot`, click or fill landed in the page the user was
 on. `tab active` picks the page shown in Ardia's last focused window: on the token path `GET /ardia/active?token=…`;
-on `--port`/`--ws` test servers, or when that route fails, the page that's visible and focused, else one that's
-visible (each tab is probed through a flat session and an isolated world, then detached). It errors (`no_tab`) only
-when there's no such page, as on New Tab. Once a session's tab closes it doesn't move on to whatever the user is
+on `--port`/`--ws` test servers, or when that route fails, it asks only each window's active tab (the tab targets
+whose `embedderData.tabActive` is true, each resolved to its page through a flat session that is detached again) and
+takes the one that's visible and focused, else one that's visible (probed through a flat session and an isolated
+world, then detached). Tab targets don't say which window has focus, and more than one window's active tab can
+report focus, so with several windows it is the first such tab in target order. A browser whose tab targets carry
+no `tabActive` (plain Chromium) or that refuses the tab filter has every tab probed that way, as before. It errors (`no_tab`) only when there's no such page, as on New Tab. Once a session's tab closes it doesn't move on to whatever the user is
 looking at: commands fail with `tab_gone` until `tab active`, `tab <id>` or `open`. A tab taken with `tab active` is
 the user's: the session reads it, clicks and types in it, but `open` never navigates it: it opens its own background
 tab, as with no tab, and its answer's first line says so (`→ Opened in a new background tab [t2];
@@ -3372,6 +3375,9 @@ Its page core (slice D3: `browse/state/page.ts`, `state.ts`, `refs.ts`, `apptabs
 - Setup that a cancelled or failed command cut short after the session was published (`keepAwake`, the layout metrics,
   a setup restore) is done again on the tab's next use, `Page.enable` first. Python marks the tab ready and never
   finishes it; after a Ctrl-C during attach, its next `open --show` can time out on that half-made session.
+- `tab active`'s fallback asks only the tabs Ardia marks active when the tab targets say which they are; Python
+  probed every tab, waited 3 s for each one that didn't answer, and could return a background tab that a session kept
+  awake, since that tab reports visible and focused.
 - `tab active`'s fallback probe follows plugins#11: at most 8 probes at a time, a probe the attach cap refuses counts as
   not probed rather than inactive and is tried again in up to three passes (0.25 s, then 0.5 s apart), and tabs still
   unprobed after that end the command with `attaches_unanswered` instead of `no_tab`. Python probed all
