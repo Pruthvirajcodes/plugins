@@ -195,12 +195,9 @@ export function canonicalLink(url: string): string {
 }
 
 export function distinctLinks(raw: readonly string[]): string[] {
-  const out: string[] = [];
-  for (const given of raw) {
-    const url = canonicalLink(given);
-    if (!out.includes(url)) out.push(url);
-  }
-  return out;
+  const seen = new Set<string>();
+  for (const given of raw) seen.add(canonicalLink(given));
+  return [...seen];
 }
 
 export function pickLinks(links: readonly string[], pattern: string, skip: string | null = null): string[] {
@@ -224,17 +221,16 @@ export function noLinksMessage(pattern: string, pageUrl: string, links: readonly
 export function wantedUrls(options: Options, positional: readonly string[], stdin: string | null, base: string | null = null): string[] {
   const urls = positional.filter((url) => url !== "-");
   if (readsStdin(options, positional)) urls.push(...urlLines(stdin));
-  const out: string[] = [];
+  const out = new Set<string>();
   for (const given of urls) {
     let url = given;
     if (relative(url)) {
       if (!base) throw new Usage(`${url} is relative; give a full URL, or read it from a session that has a tab`);
       url = urljoin(base, url);
     }
-    url = normalizeUrl(url);
-    if (!out.includes(url)) out.push(url);
+    out.add(normalizeUrl(url));
   }
-  return out;
+  return [...out];
 }
 
 export function shares(lengths: readonly number[], budget: number): number[] {
@@ -492,14 +488,17 @@ export async function collectLinksFrom(
   await state.connect();
   await temptabs.sweep(state);
   const opened: string[] = [];
-  const links: string[] = [];
-  const picked: string[] = [];
+  const links = new Set<string>();
+  const picked = new Set<string>();
   const sources: string[] = [];
   const failures: ListingFailure[] = [];
   const skipped = new Set(listings.map(sameUrlKey));
   const keep = (found: readonly string[], landed: string) => {
     const here = sameUrlKey(landed);
-    return pickLinks(found, pattern, landed).filter((url) => !skipped.has(sameUrlKey(url)) && sameUrlKey(url) !== here);
+    return pickLinks(found, pattern, landed).filter((url) => {
+      const key = sameUrlKey(url);
+      return !skipped.has(key) && key !== here;
+    });
   };
   try {
     let page: Page | null = null;
@@ -519,7 +518,7 @@ export async function collectLinksFrom(
         page ??= await openReader(ctx, opened, lean, listingDeadline);
         reader = page;
         const navBudget = lean ? Math.max(0.05, listingDeadline - monotonic()) : timeout;
-        found = await readers.linksIn(reader, listing, pattern, navBudget, (now, landed) => keep(now, landed).some((url) => !picked.includes(url)), lean);
+        found = await readers.linksIn(reader, listing, pattern, navBudget, (now, landed) => keep(now, landed).some((url) => !picked.has(url)), lean);
       } catch (error) {
         if (!quiet(error) || error instanceof ConnectionLost || (error instanceof OutcomeUnknown && page !== null && state.targetInfos.has(page.targetId))) throw error;
         failures.push(listingFailure(listing, error as BrowseError));
@@ -531,10 +530,10 @@ export async function collectLinksFrom(
       const provenance = linkSource(reader, reader.mainFrame as string, landed);
       skipped.add(sameUrlKey(landed));
       sources.push(landed);
-      for (const url of found) if (!links.includes(url)) links.push(url);
+      for (const url of found) links.add(url);
       for (const url of keep(found, landed)) {
-        if (!picked.includes(url)) {
-          picked.push(url);
+        if (!picked.has(url)) {
+          picked.add(url);
           originsOut?.set(url, provenance);
         }
       }
@@ -543,7 +542,7 @@ export async function collectLinksFrom(
     await temptabs.release(state, opened);
   }
   flag("read_links_from_url", true);
-  return [sources.join(", ") || listings.join(", "), links, picked, failures];
+  return [sources.join(", ") || listings.join(", "), [...links], [...picked], failures];
 }
 
 const LISTING_ACCEPT = "text/html, application/xhtml+xml;q=0.9, */*;q=0.1";
@@ -589,8 +588,8 @@ export async function collectLinksOverHttp(
   timeout: number,
   originsOut?: Map<string, LinkSource>,
 ): Promise<[string, string[], string[], ListingFailure[]]> {
-  const links: string[] = [];
-  const picked: string[] = [];
+  const links = new Set<string>();
+  const picked = new Set<string>();
   const sources: string[] = [];
   const failures: ListingFailure[] = [];
   const skipped = new Set(listings.map(sameUrlKey));
@@ -606,15 +605,17 @@ export async function collectLinksOverHttp(
     const here = sameUrlKey(got.landed);
     skipped.add(here);
     sources.push(got.landed);
-    for (const url of got.found) if (!links.includes(url)) links.push(url);
+    for (const url of got.found) links.add(url);
     for (const url of pickLinks(got.found, pattern, got.landed)) {
-      if (skipped.has(sameUrlKey(url)) || sameUrlKey(url) === here || picked.includes(url)) continue;
-      picked.push(url);
+      if (picked.has(url)) continue;
+      const key = sameUrlKey(url);
+      if (skipped.has(key) || key === here) continue;
+      picked.add(url);
       originsOut?.set(url, got.source);
     }
   }
   flag("read_links_from_url", true);
-  return [sources.join(", ") || listings.join(", "), links, picked, failures];
+  return [sources.join(", ") || listings.join(", "), [...links], [...picked], failures];
 }
 
 const READER_LEAN_TIMEOUT = 2;
