@@ -171,7 +171,7 @@ export function urlLines(text: string | null): string[] {
 }
 
 function escapeRegex(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\/-]/gu, "\\$&");
+  return text.replace(/[.*+?^${}()|[\]\\/]/gu, "\\$&");
 }
 
 export function linkMatcher(pattern: string): (url: string) => boolean {
