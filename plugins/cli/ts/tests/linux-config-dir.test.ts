@@ -51,7 +51,7 @@ linuxTest("a clean Linux home resolves config, themes, and plugins under ~/.conf
   });
 });
 
-linuxTest("Linux default config folder and gpuiConfigDir respect XDG_CONFIG_HOME and ARDIA_CONFIG_HOME", () => {
+linuxTest("Linux default config folder and gpuiConfigDir follow absolute XDG_CONFIG_HOME and ignore ARDIA_CONFIG_HOME", () => {
   const root = tempHome();
   const xdg = path.join(root, "xdg-cfg");
   const custom = path.join(root, "custom-cfg");
@@ -60,8 +60,16 @@ linuxTest("Linux default config folder and gpuiConfigDir respect XDG_CONFIG_HOME
     assert.equal(gpuiConfigDir(), path.join(xdg, "ardia"));
   });
   withEnv({ HOME: root, XDG_CONFIG_HOME: xdg, ARDIA_CONFIG_HOME: custom }, () => {
-    assert.equal(defaultFolder(), path.join(custom, "ardia"));
-    assert.equal(gpuiConfigDir(), path.join(custom, "ardia"));
+    assert.equal(defaultFolder(), path.join(xdg, "ardia"));
+    assert.equal(gpuiConfigDir(), path.join(xdg, "ardia"));
+  });
+  withEnv({ HOME: root, ARDIA_CONFIG_HOME: custom }, () => {
+    assert.equal(defaultFolder(), path.join(root, ".config", "ardia"));
+    assert.equal(gpuiConfigDir(), path.join(root, ".config", "ardia"));
+  });
+  withEnv({ HOME: root, XDG_CONFIG_HOME: "relative/cfg" }, () => {
+    assert.equal(defaultFolder(), path.join(root, ".config", "ardia"));
+    assert.equal(gpuiConfigDir(), path.join(root, ".config", "ardia"));
   });
 });
 
