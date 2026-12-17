@@ -188,6 +188,25 @@ describe("browse record --fps", () => {
     expect(stopped.text).toContain("frames repeated");
   });
 
+  test("short low-fps recording preserves a received frame when stopped before the first interval", async () => {
+    const dir = stubFfmpeg();
+    const { ctx, state } = rig(visible);
+    await cmdRecord(ctx, ["start", "--fps", "1", "short.webm"]);
+    const page = await state.page();
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+    emit(state, page, "Page.screencastFrame", { data: jpeg.toString("base64"), metadata: {}, sessionId: 1 });
+    await tick(100);
+
+    const stopped = await cmdRecord(ctx, ["stop"]);
+    const data = stopped.data as Record<string, unknown>;
+    expect(data["fps"]).toBe(1);
+    expect(Number(data["frames"])).toBeGreaterThanOrEqual(1);
+    expect(Number(data["uniqueFrames"])).toBeGreaterThanOrEqual(1);
+    expect(data["repeatedFrames"]).toBe(0);
+    expect(data["lagged"]).toBe(false);
+    expect(fs.readFileSync(path.join(dir, "frames")).length).toBeGreaterThanOrEqual(jpeg.length);
+  });
+
   test("CLI tables and help text expose --fps on record", () => {
     expect(COMMAND_FLAGS["record"]).toContain("--fps");
     expect(commandHelp("record")).toContain("--fps");

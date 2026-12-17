@@ -253,6 +253,13 @@ export async function stopRecording(ctx: Ctx): Promise<StoppedRecording | null> 
     releaseClaim(ctx, recording.cast.page.targetId, "record");
     recording.halt.abort();
     await recording.pump;
+    if (recording.stats.writtenFrames === 0 && recording.cast.latest !== null) {
+      try {
+        await write(recording.process, Buffer.from(recording.cast.latest[1], "base64"));
+        recording.stats.writtenFrames += 1;
+        recording.stats.uniqueFrames += 1;
+      } catch {}
+    }
     await recording.cast.stop(ctx.state);
   } finally {
     await closeEncoder(recording.process);
