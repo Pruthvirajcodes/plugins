@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { spawnSync } from "node:child_process";
 import http from "node:http";
 import { libcLoaded, processBasicInfo } from "../../libc.ts";
+import { helperEnv } from "../../proc/group.ts";
 import { Browser, EVENTS } from "../cdp/browser.ts";
 import { Cancelled, currentSignal, shield, sleep, untilCancelled, withSignal } from "../cdp/cancel.ts";
 import { envelopeGone } from "../cdp/raw.ts";
@@ -207,7 +208,7 @@ export function processStart(pid: number): string {
     } catch {}
   }
   try {
-    const found = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 2000, env: { ...process.env, LC_ALL: "C" } });
+    const found = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 2000, env: { ...helperEnv(), LC_ALL: "C" } });
     return found.status === 0 ? found.stdout.trim() : "";
   } catch {
     return "";

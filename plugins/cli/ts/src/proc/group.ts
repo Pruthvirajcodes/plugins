@@ -8,6 +8,16 @@ export type SpawnOptions = { env?: Record<string, string | undefined>; cwd?: str
 export type RunOptions = { input?: Uint8Array; timeout: number; env?: Record<string, string | undefined>; cwd?: string; limit?: number; grace?: number; signal?: AbortSignal };
 
 export const KILL_GRACE = 0.5;
+export const HELPER_ENV: readonly string[] = ["PATH", "HOME", "TMPDIR", "TEMP", "TMP", "USER", "LOGNAME", "LANG", "TZ"];
+
+export function helperEnv(extra: readonly string[] = [], source: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (value === undefined) continue;
+    if (HELPER_ENV.includes(key) || key.startsWith("LC_") || extra.includes(key)) env[key] = value;
+  }
+  return env;
+}
 
 export class SpawnFailed extends Error {
   constructor(

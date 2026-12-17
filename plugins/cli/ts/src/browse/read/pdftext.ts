@@ -1,4 +1,4 @@
-import { type GroupChild, spawnGroup } from "../../proc/group.ts";
+import { type GroupChild, helperEnv, spawnGroup } from "../../proc/group.ts";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -38,7 +38,7 @@ function startsPdf(data: Uint8Array): boolean {
 }
 
 function run(file: string): { done: Promise<[string, number]>; kill: () => Promise<void> } {
-  const started = spawnGroup([tools.osascript, "-l", "JavaScript", "-e", PDFTEXT_JXA, file], { stdout: "pipe" });
+  const started = spawnGroup([tools.osascript, "-l", "JavaScript", "-e", PDFTEXT_JXA, file], { stdout: "pipe", env: helperEnv(["__CF_USER_TEXT_ENCODING"]) });
   let group: GroupChild | null = null;
   let killed = false;
   const cap = limits.textBytes;

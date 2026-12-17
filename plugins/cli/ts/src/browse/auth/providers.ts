@@ -6,12 +6,28 @@ import { BrowseError, Usage } from "../daemon-errors.ts";
 import { pyValue } from "../daemon/render.ts";
 import { browseDir, checkName, closeFd, DIR_NAME, openPrivateDirAt, readPrivateJson, writePrivateJson } from "../paths.ts";
 import { run, RunTimedOut, SpawnFailed } from "./run.ts";
+import { helperEnv } from "../../proc/group.ts";
 import { originOf } from "./origin.ts";
 import { formatG } from "../../util/numbers.ts";
 import { codePoints } from "../../util/codepoints.ts";
 
 export const PROTOCOL = "agent-browser.plugin.v1";
 const TRUSTED_GIT = ["/usr/bin/git", "/usr/local/bin/git", "/opt/homebrew/bin/git"];
+const GIT_REMOTE_ENV = [
+  "XDG_CONFIG_HOME",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+  "no_proxy",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "GIT_SSL_CAINFO",
+  "GIT_SSL_CAPATH",
+];
 export const tools = { git: TRUSTED_GIT.find((candidate) => fs.existsSync(candidate)) ?? "/usr/bin/git" };
 export const REGISTRY = "registry.json";
 export const RUN_TIMEOUT = 60;
@@ -63,10 +79,10 @@ function decode(bytes: Buffer): string {
   return new TextDecoder("utf-8").decode(bytes);
 }
 
-export async function runTool(argv: readonly string[], timeout = 300): Promise<string> {
+export async function runTool(argv: readonly string[], timeout = 300, env?: Record<string, string>): Promise<string> {
   let ran;
   try {
-    ran = await run(argv, { timeout });
+    ran = await run(argv, env === undefined ? { timeout } : { timeout, env });
   } catch (error) {
     if (error instanceof SpawnFailed && error.code === "ENOENT") throw new BrowseError(`${argv[0]} isn't installed`);
     if (error instanceof RunTimedOut) throw new BrowseError(`${argv[0]} took longer than ${formatG(timeout)}s`);
@@ -83,7 +99,7 @@ export async function resolveSpec(ref: string): Promise<[string, string, string]
   const github = GITHUB.exec(ref);
   if (github && !ref.startsWith("@")) {
     const [, owner, repo, branch] = github as unknown as [string, string, string, string | undefined];
-    const out = await runTool([tools.git, "ls-remote", `https://github.com/${owner}/${repo}`, branch || "HEAD"], 60);
+    const out = await runTool([tools.git, "ls-remote", `https://github.com/${owner}/${repo}`, branch || "HEAD"], 60, { ...helperEnv(GIT_REMOTE_ENV), GIT_TERMINAL_PROMPT: "0" });
     const line = out.split(/\r\n|\r|\n/u).find((row) => row.trim()) ?? "";
     const sha = line ? (line.trim().split(/\s+/u)[0] ?? "") : "";
     if (!SHA.test(sha)) throw new BrowseError(`Couldn't resolve ${ref} to a commit`);

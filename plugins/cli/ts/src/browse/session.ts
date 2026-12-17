@@ -9,6 +9,7 @@ import { BrowseError, PythonCrash } from "./errors.ts";
 import { osCrash } from "../crash.ts";
 import { pythonOsError } from "../printable.ts";
 import { flock, libcLoaded, processBasicInfo, socketInfoAt, strerror } from "../libc.ts";
+import { helperEnv } from "../proc/group.ts";
 
 export const DIR_NAME = "Browse";
 const { ELOOP, ENOTDIR, ENOENT } = constants.errno;
@@ -160,7 +161,7 @@ export function processRows(): Map<number, ProcessRow> {
   if (fromProc !== null) return fromProc;
   const fromNative = nativeRows();
   if (fromNative !== null) return fromNative;
-  const done = spawnSync("/bin/ps", ["-A", "-o", "pid=,ppid=,lstart=,comm="], { encoding: "utf8", timeout: 5000, env: { ...process.env, LC_ALL: "C" } });
+  const done = spawnSync("/bin/ps", ["-A", "-o", "pid=,ppid=,lstart=,comm="], { encoding: "utf8", timeout: 5000, env: { ...helperEnv(), LC_ALL: "C" } });
   return done.error === undefined && typeof done.stdout === "string" ? parsePs(done.stdout) : new Map();
 }
 
@@ -185,8 +186,21 @@ export function launcherOf(rows: ReadonlyMap<number, ProcessRow>, start: number)
   return null;
 }
 
+const GIT_WORKTREE_ENV = [
+  "XDG_CONFIG_HOME",
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_CEILING_DIRECTORIES",
+  "GIT_CONFIG_GLOBAL",
+  "GIT_CONFIG_SYSTEM",
+  "GIT_CONFIG_NOSYSTEM",
+  "GIT_TEST_ASSUME_DIFFERENT_OWNER",
+];
+
+export const sessionTools = { git: process.platform === "darwin" ? "/usr/bin/git" : "git" };
+
 export function worktreeRoot(cwd: string): string {
-  const done = spawnSync(process.platform === "darwin" ? "/usr/bin/git" : "git", ["rev-parse", "--show-toplevel"], { cwd, encoding: "utf8", timeout: 10_000 });
+  const done = spawnSync(sessionTools.git, ["rev-parse", "--show-toplevel"], { cwd, encoding: "utf8", timeout: 10_000, env: { ...helperEnv(GIT_WORKTREE_ENV), GIT_TERMINAL_PROMPT: "0" } });
   const found = done.error === undefined && done.status === 0 && typeof done.stdout === "string" ? done.stdout.trim() : "";
   const base = found || cwd;
   try {

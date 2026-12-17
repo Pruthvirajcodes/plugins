@@ -1,4 +1,4 @@
-import { type GroupChild, spawnGroup } from "../../proc/group.ts";
+import { type GroupChild, helperEnv, spawnGroup } from "../../proc/group.ts";
 import { Cancelled, currentSignal, sleep } from "../cdp/cancel.ts";
 import { navigate } from "../commands/core.ts";
 import type { Ctx } from "../commands/ctx.ts";
@@ -50,7 +50,7 @@ export function encoderArgv(ffmpeg: string, target: string): string[] {
 }
 
 export async function spawnEncoder(ffmpeg: string, target: string): Promise<Encoder> {
-  const group = await spawnGroup(encoderArgv(ffmpeg, target), { stdin: "pipe", stdout: "ignore", stderr: "pipe" });
+  const group = await spawnGroup(encoderArgv(ffmpeg, target), { stdin: "pipe", stdout: "ignore", stderr: "pipe", env: helperEnv() });
   const encoder: Encoder = { group, stderr: [], status: null };
   group.child.stdin?.on("error", () => {});
   group.child.stderr?.on("data", (chunk: Buffer) => encoder.stderr.push(chunk));

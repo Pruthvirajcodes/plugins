@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { helperEnv } from "../proc/group.ts";
 import { createHash } from "node:crypto";
 import { closeSync, openSync, readSync, realpathSync, writeSync } from "node:fs";
 import { isatty } from "node:tty";
@@ -49,13 +50,13 @@ function promptPassword(): Promise<string> {
   const tty = openSync("/dev/tty", "r+");
   try {
     writeSync(tty, "Password: ");
-    spawnSync("/bin/stty", ["-echo"], { stdio: [tty, "ignore", "ignore"] });
+    spawnSync("/bin/stty", ["-echo"], { stdio: [tty, "ignore", "ignore"], env: helperEnv() });
     const bytes: number[] = [];
     const one = Buffer.alloc(1);
     try {
       while (readSync(tty, one, 0, 1, null) === 1 && one[0] !== 0x0a) bytes.push(one[0] as number);
     } finally {
-      spawnSync("/bin/stty", ["echo"], { stdio: [tty, "ignore", "ignore"] });
+      spawnSync("/bin/stty", ["echo"], { stdio: [tty, "ignore", "ignore"], env: helperEnv() });
       writeSync(tty, "\n");
     }
     return Promise.resolve(Buffer.from(bytes).toString("utf8").replace(/\r$/u, ""));
