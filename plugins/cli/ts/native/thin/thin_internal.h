@@ -170,6 +170,7 @@ typedef struct {
   bool active;
   int browse_fd;
   int ready_r;
+  int start_lock;
   bool ready_closed;
   bool ready_got_r;
   bool we_spawned;
@@ -318,6 +319,7 @@ int launch_daemon_process(
     bool *timed_out_out,
     pid_t *group_out);
 void release_daemon_group(pid_t group, bool kill_group);
+int try_take_start_lock(int browse_fd, const char *key);
 int spawn_and_connect_daemon(
     const char *core_path,
     const char *data_root,

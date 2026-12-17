@@ -2,11 +2,13 @@
 
 static void stdio_spawn_reset(StdioSpawn *sp) {
   release_daemon_group(sp->group, false);
+  if (sp->start_lock >= 0) close(sp->start_lock);
   if (sp->ready_r >= 0) close(sp->ready_r);
   if (sp->browse_fd >= 0) close(sp->browse_fd);
   sp->active = false;
   sp->browse_fd = -1;
   sp->ready_r = -1;
+  sp->start_lock = -1;
   sp->ready_closed = false;
   sp->ready_got_r = false;
   sp->we_spawned = false;
@@ -42,12 +44,31 @@ bool stdio_spawn_begin(StdioSpawn *sp, const StdioConfig *cfg, int *sock_fd) {
   sp->active = true;
   sp->browse_fd = browse_fd;
   sp->ready_r = -1;
+  sp->start_lock = -1;
   sp->ready_closed = false;
   sp->ready_got_r = false;
   sp->we_spawned = false;
   sp->deadline = deadline;
   sp->start_mono = mono_ms();
   if (!lock_is_held_at(browse_fd, cfg->key_hex)) {
+    int sl = try_take_start_lock(browse_fd, cfg->key_hex);
+    if (sl == -2) return true;
+    if (sl < 0) {
+      stdio_spawn_reset(sp);
+      return false;
+    }
+    sp->start_lock = sl;
+    existing = stdio_connect_step(browse_fd, cfg->key_hex, deadline);
+    if (existing >= 0) {
+      stdio_spawn_reset(sp);
+      *sock_fd = existing;
+      return true;
+    }
+    if (lock_is_held_at(browse_fd, cfg->key_hex)) {
+      close(sp->start_lock);
+      sp->start_lock = -1;
+      return true;
+    }
     bool write_timed_out = false;
     int rfd = launch_daemon_process(
         browse_fd, cfg->core_path, cfg->data_root, cfg->key_hex, cfg->owner_hex, cfg->session, cfg->ns,
@@ -233,11 +254,24 @@ static bool stdio_spawn_step(
     return true;
   }
   if (!sp->we_spawned && !lock_is_held_at(sp->browse_fd, cfg->key_hex)) {
+    int sl = try_take_start_lock(sp->browse_fd, cfg->key_hex);
+    if (sl == -2) return true;
+    if (sl < 0) {
+      stdio_spawn_reset(sp);
+      stdio_fail_all_slots(slots, in_flight, stdout_out, "daemon_gone", "the browse daemon disconnected");
+      return true;
+    }
+    sp->start_lock = sl;
     fd = stdio_connect_step(sp->browse_fd, cfg->key_hex, sp->deadline);
     if (fd >= 0) {
       stdio_spawn_reset(sp);
       *sock_fd = fd;
       return stdio_flush_pending_wires(slots, daemon_out, false, 0.0);
+    }
+    if (lock_is_held_at(sp->browse_fd, cfg->key_hex)) {
+      close(sp->start_lock);
+      sp->start_lock = -1;
+      return true;
     }
     bool write_timed_out = false;
     int rfd = launch_daemon_process(
@@ -311,7 +345,7 @@ int run_stdio_coprocess(int sock_fd, const StdioConfig *cfg) {
   }
   StdioSlot slots[STDIO_MAX_INFLIGHT];
   memset(slots, 0, sizeof(slots));
-  StdioSpawn sp = {.active = false, .browse_fd = -1, .ready_r = -1, .group = -1};
+  StdioSpawn sp = {.active = false, .browse_fd = -1, .ready_r = -1, .start_lock = -1, .group = -1};
   size_t in_flight = 0;
   int64_t next_req_id = 1;
   int64_t next_auto_id = 1;

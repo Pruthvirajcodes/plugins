@@ -313,7 +313,7 @@ void release_daemon_group(pid_t group, bool kill_group) {
   while (waitpid(group, NULL, 0) < 0 && errno == EINTR) {}
 }
 
-static int try_take_start_lock(int browse_fd, const char *key) {
+int try_take_start_lock(int browse_fd, const char *key) {
   char lock_name[80];
   int w = snprintf(lock_name, sizeof(lock_name), ".%s.start.lock", key);
   if (w <= 0 || (size_t)w >= sizeof(lock_name)) return -1;
