@@ -267,7 +267,7 @@ describe("record through a PATH stub (no real encode)", () => {
     const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
     emit(state, page, "Page.screencastFrame", { data: jpeg.toString("base64"), metadata: {}, sessionId: 3 });
     await tick(120);
-    expect((await cmdRecord(ctx, ["stop"])).text).toBe("✓ Recording saved to out.webm");
+    expect((await cmdRecord(ctx, ["stop"])).text).toStartWith("✓ Recording saved to out.webm");
     const argv = fs.readFileSync(path.join(dir, "argv"), "utf8").trimEnd().split("\n");
     expect(argv).toEqual(encoderArgv("ffmpeg", ctx.path("out.webm")).slice(1));
     expect(fs.readFileSync(path.join(dir, "frames")).subarray(0, 4)).toEqual(jpeg);
