@@ -327,6 +327,46 @@ describe("parallel agents get their own sessions", () => {
     expect(deriveAutoSession(cwd, tree, 101, inherited)).toBe(deriveAutoSession(cwd, tree, 102, inherited));
   });
 
+  test("separate SSH and cron connections from the same folder share one worktree session while keeping agents inside SSH isolated", () => {
+    const remote = rows([
+      [669, 1, "sshd: /usr/sbin/sshd -f /Users/u/.mac-link/sshd_config -D -e [listener]", "Mon Nov 24 09:00:00 2026"],
+      [1111, 669, "sshd-session: u [postauth]", "Mon Nov 24 10:00:00 2026"],
+      [1114, 1111, "sshd-session: u@notty", "Mon Nov 24 10:00:01 2026"],
+      [1115, 1114, "zsh", "Mon Nov 24 10:00:02 2026"],
+      [2221, 669, "sshd-session: u [postauth]", "Mon Nov 24 10:05:00 2026"],
+      [2224, 2221, "sshd-session: u@pts/0", "Mon Nov 24 10:05:01 2026"],
+      [2225, 2224, "-bash", "Mon Nov 24 10:05:02 2026"],
+      [3000, 1, "/usr/sbin/sshd", "Mon Nov 24 09:00:00 2026"],
+      [3001, 3000, "sshd: u@pts/1", "Mon Nov 24 10:10:00 2026"],
+      [3002, 3001, "-zsh", "Mon Nov 24 10:10:01 2026"],
+      [4000, 1, "/usr/sbin/cron", "Mon Nov 24 09:00:00 2026"],
+      [4001, 4000, "/USR/SBIN/CRON", "Mon Nov 24 10:15:00 2026"],
+      [4002, 4001, "sh", "Mon Nov 24 10:15:01 2026"],
+      [5000, 1115, "claude", "Mon Nov 24 10:01:00 2026"],
+      [5001, 5000, "zsh", "Mon Nov 24 10:01:01 2026"],
+    ]);
+    const worktreeOnly = autoSessionId(worktreeRoot(cwd));
+    const ssh1 = deriveAutoSession(cwd, remote, 1115, "");
+    const ssh2 = deriveAutoSession(cwd, remote, 2225, "");
+    const sshClassic = deriveAutoSession(cwd, remote, 3002, "");
+    const cronRun = deriveAutoSession(cwd, remote, 4002, "");
+    expect(ssh1).toBe(worktreeOnly);
+    expect(ssh2).toBe(worktreeOnly);
+    expect(sshClassic).toBe(worktreeOnly);
+    expect(cronRun).toBe(worktreeOnly);
+
+    const salted1 = deriveAutoSession(cwd, remote, 1115, agentSalt({ ARDIA_AGENT_ID: "agent-a" }));
+    const salted2 = deriveAutoSession(cwd, remote, 2225, agentSalt({ ARDIA_AGENT_ID: "agent-a" }));
+    const saltedOther = deriveAutoSession(cwd, remote, 2225, agentSalt({ ARDIA_AGENT_ID: "agent-b" }));
+    expect(salted1).toBe(salted2);
+    expect(salted1).not.toBe(worktreeOnly);
+    expect(salted1).not.toBe(saltedOther);
+
+    const agentInSsh = deriveAutoSession(cwd, remote, 5001, "");
+    expect(agentInSsh).not.toBe(worktreeOnly);
+    expect(agentInSsh).not.toBe(deriveAutoSession(cwd, tree, 101, ""));
+  });
+
   test("ardia mcp registers its automatic session, and refreshes it at most once a minute", async () => {
     const saved = [process.env["ARDIA_SESSION"], process.env["AGENT_BROWSER_SESSION"], process.env["ARDIA_BROWSE_AUTO_SESSION"]];
     delete process.env["ARDIA_SESSION"];

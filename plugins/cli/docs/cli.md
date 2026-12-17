@@ -1973,7 +1973,9 @@ no longer need it. The URL stops working when the stream stops.
   origin, so a sandboxed or opaque document at an https URL gets none.
 - **Automatic sessions.** Without `--session` or `AGENT_BROWSER_SESSION`, the session is `a-<10 hex>`, from the first
   ancestor process that isn't a shell or wrapper (its pid, start time and name: the agent or terminal that ran the
-  command), the git worktree root, and an optional caller salt (`ARDIA_AGENT_ID`, falling back to native conversation
+  command; remote-shell and scheduled-job daemons such as `sshd`, `sshd-session`, `dropbear`, `mosh-server`, `cron`,
+  `crond` and `atd` drop the launcher so separate connections or runs from the same folder share one worktree-and-salt
+  session while agents spawned inside them keep their own launcher), the git worktree root, and an optional caller salt (`ARDIA_AGENT_ID`, falling back to native conversation
   or terminal-pane ids such as `CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`, `OPENCODE_SESSION_ID`,
   `ANTIGRAVITY_CONVERSATION_ID`, `PASEO_AGENT_ID`, `TMUX_PANE`, `ZELLIJ_PANE_ID`, `WEZTERM_PANE`, `KITTY_WINDOW_ID`,
   `ITERM_SESSION_ID`, `TERM_SESSION_ID` or `WT_SESSION` so concurrent conversations or terminal tabs sharing one

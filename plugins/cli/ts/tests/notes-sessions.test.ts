@@ -161,6 +161,15 @@ describe("automatic sessions", () => {
     expect(isWrapper("/opt/bin/ardia-ts")).toBe(true);
     expect(isWrapper("node")).toBe(false);
     expect(launcherOf(rows([[2, 1, "zsh"]]), 2)).toBeNull();
+    expect(launcherOf(rows([[10, 1, "/usr/sbin/sshd"], [11, 10, "sshd-session: user@notty"], [12, 11, "-zsh"]]), 12)).toBeNull();
+    expect(launcherOf(rows([[10, 1, "Terminal"], [11, 10, "sshd: /usr/sbin/sshd -D"], [12, 11, "bash"]]), 12)).toBeNull();
+    expect(launcherOf(rows([[10, 1, "/usr/libexec/sshd-keygen-wrapper"], [11, 10, "zsh"]]), 11)).toBeNull();
+    expect(launcherOf(rows([[10, 1, "sshd-keygen-wrap"], [11, 10, "zsh"]]), 11)).toBeNull();
+    expect(launcherOf(rows([[10, 1, "/usr/sbin/dropbear"], [11, 10, "sh"]]), 11)).toBeNull();
+    expect(launcherOf(rows([[10, 1, "/usr/bin/mosh-server"], [11, 10, "zsh"]]), 11)).toBeNull();
+    expect(launcherOf(rows([[10, 1, "crond"], [11, 10, "sh"]]), 11)).toBeNull();
+    expect(launcherOf(rows([[10, 1, "/usr/sbin/atd"], [11, 10, "sh"]]), 11)).toBeNull();
+    expect(launcherOf(rows([[10, 1, "sshd-session: user@pts/0"], [11, 10, "zsh"], [12, 11, "codex"], [13, 12, "bash"]]), 13)?.pid).toBe(12);
   });
 
   test("ids differ by launcher, launcher start time, worktree and salt, and are stable", () => {

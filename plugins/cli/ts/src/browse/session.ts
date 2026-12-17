@@ -101,6 +101,10 @@ const WRAPPERS = new Set([
   "xargs", "time", "sudo", "doas", "login", "script", "caffeinate", "stdbuf", "unbuffer", "direnv", "mise", "asdf", "rtx", "rtk", "chronic", "flock",
   "python", "python3", "uv", "sandbox-exec",
 ]);
+const TRANSIENT_LAUNCHERS = new Set([
+  "sshd", "sshd-session", "sshd-keygen-wrapper", "sshd-keygen-wrap", "sshd-keygen-wra",
+  "dropbear", "mosh-server", "cron", "crond", "atd",
+]);
 
 export type ProcessRow = { pid: number; ppid: number; started: string; name: string };
 
@@ -174,11 +178,27 @@ export function isWrapper(name: string): boolean {
   return WRAPPERS.has(base) || base.startsWith("ardia");
 }
 
+export function isTransientLauncher(name: string): boolean {
+  const trimmed = name.trim();
+  let sep = -1;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (ch === "/") break;
+    if (ch === ":" || ch === " " || ch === "\t") {
+      sep = i;
+      break;
+    }
+  }
+  const token = sep >= 0 ? trimmed.slice(0, sep).replace(/^-/u, "").toLowerCase() : baseName(trimmed).toLowerCase();
+  return TRANSIENT_LAUNCHERS.has(token);
+}
+
 export function launcherOf(rows: ReadonlyMap<number, ProcessRow>, start: number): ProcessRow | null {
   let pid = start;
   for (let step = 0; step < MAX_WALK && pid > 1; step += 1) {
     const row = rows.get(pid);
     if (row === undefined) return null;
+    if (isTransientLauncher(row.name)) return null;
     if (!isWrapper(row.name)) return row;
     pid = row.ppid;
   }

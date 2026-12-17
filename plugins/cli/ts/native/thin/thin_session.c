@@ -21,6 +21,30 @@ static bool is_wrapper_name(const char *name) {
   return false;
 }
 
+static bool is_transient_launcher_name(const char *name) {
+  static const char *const TRANSIENT[] = {
+    "sshd", "sshd-session", "sshd-keygen-wrapper", "sshd-keygen-wrap", "sshd-keygen-wra",
+    "dropbear", "mosh-server", "cron", "crond", "atd",
+  };
+  while (*name == ' ' || *name == '\t' || *name == '\n' || *name == '\r' || *name == '\v' || *name == '\f') name++;
+  const char *scan = name;
+  while (*scan && *scan != '/' && *scan != ':' && *scan != ' ' && *scan != '\t') scan++;
+  const char *start = name;
+  size_t len = 0;
+  if (*scan == ':' || *scan == ' ' || *scan == '\t') {
+    if (start[0] == '-') start++;
+    len = (size_t)(scan - start);
+  } else {
+    start = base_name_strip_dash(name);
+    len = strlen(start);
+    while (len > 0 && (start[len - 1] == ' ' || start[len - 1] == '\t' || start[len - 1] == '\n' || start[len - 1] == '\r' || start[len - 1] == '\v' || start[len - 1] == '\f')) len--;
+  }
+  for (size_t i = 0; i < sizeof(TRANSIENT) / sizeof(TRANSIENT[0]); i++) {
+    if (strlen(TRANSIENT[i]) == len && strncasecmp(start, TRANSIENT[i], len) == 0) return true;
+  }
+  return false;
+}
+
 typedef struct {
   int pid;
   int ppid;
@@ -225,6 +249,7 @@ bool derive_auto_session(const char *cwd, char out[32]) {
   bool found = false;
   for (int step = 0; step < MAX_WALK && pid > 1; step++) {
     if (!read_proc_row(pid, &row)) return false;
+    if (is_transient_launcher_name(row.name)) break;
     if (!is_wrapper_name(row.name)) {
       found = true;
       break;
