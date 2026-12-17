@@ -1,10 +1,44 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, closeSync, constants, copyFileSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, copyFileSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { stopPoint } from "./after-update.ts";
-import { swapAt } from "./libc.ts";
+import { flock, swapAt } from "./libc.ts";
 import { join } from "./paths.ts";
 
 export class SkillError extends Error {}
+export const swapOp = { run: swapAt };
+
+const HELD_PARENTS = new Set<string>();
+
+export function withParentLock<T>(parent: string, work: () => T): T {
+  const fd = openSync(parent, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  let key: string;
+  try {
+    const info = fstatSync(fd, { bigint: true });
+    key = `${info.dev}:${info.ino}`;
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+  if (HELD_PARENTS.has(key)) {
+    closeSync(fd);
+    return work();
+  }
+  try {
+    flock(fd, true, true);
+    HELD_PARENTS.add(key);
+    try {
+      return work();
+    } finally {
+      HELD_PARENTS.delete(key);
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function withDestinationLock<T>(folder: string, dirs: string[], create: boolean, work: () => T): T {
+  return withParentLock(safeParent(folder, dirs, create), work);
+}
 
 const FOLDER_SUFFIXES = (dirs: string[]): string[] => [...new Set(dirs)].flatMap((dir) => [`${dir}/ardia`, `${dir}/cua-driver`]);
 
@@ -102,17 +136,21 @@ function asideOf(parent: string, name: string): string {
 }
 
 export function recoverAside(parent: string, name: string): void {
-  const aside = asideOf(parent, name);
-  const left = lstatOrUndefined(aside);
-  if (left === undefined || left.isSymbolicLink() || !left.isDirectory()) return;
-  if (lstatOrUndefined(join(parent, name)) === undefined) renameSync(aside, join(parent, name));
-  else rmSync(aside, { recursive: true, force: true });
+  const dir = lstatOrUndefined(parent);
+  if (dir === undefined || dir.isSymbolicLink() || !dir.isDirectory()) return;
+  withParentLock(parent, () => {
+    const aside = asideOf(parent, name);
+    const left = lstatOrUndefined(aside);
+    if (left === undefined || left.isSymbolicLink() || !left.isDirectory()) return;
+    if (lstatOrUndefined(join(parent, name)) === undefined) renameSync(aside, join(parent, name));
+    else rmSync(aside, { recursive: true, force: true });
+  });
 }
 
 function swapped(parent: string, stageName: string, name: string): boolean {
   const dir = openSync(parent, constants.O_RDONLY | constants.O_DIRECTORY);
   try {
-    swapAt(dir, stageName, name);
+    swapOp.run(dir, stageName, name);
     return true;
   } catch (error) {
     if (SWAP_UNSUPPORTED.has(String((error as { code?: unknown }).code))) return false;
@@ -124,53 +162,56 @@ function swapped(parent: string, stageName: string, name: string): boolean {
 
 export function commitPack(folder: string, dirs: string[], previous: string[], files: [string, Buffer][], markerName: string, marker: Buffer): void {
   const parent = safeParent(folder, dirs, true);
-  const found = lstatOrUndefined(folder);
-  if (found !== undefined && !found.isDirectory() && !found.isSymbolicLink()) throw new SkillError(`${folder} isn't a folder; move it away first`);
-  const name = folder.slice(folder.lastIndexOf("/") + 1);
-  recoverAside(parent, name);
-  const stage = mkdtempSync(join(parent, `.${name}.stage-`));
-  try {
-    const existing = lstatOrUndefined(folder);
-    if (existing !== undefined && existing.isDirectory() && !existing.isSymbolicLink()) {
-      carry(folder, stage, new Set([...previous, ...files.map(([file]) => file), markerName]));
-    }
-    for (const [file, data] of files) {
-      stopPoint();
-      writeInto(stage, folder, file, data);
-    }
-    stopPoint();
-    writeInto(stage, folder, markerName, marker);
-    chmodSync(stage, existing !== undefined && existing.isDirectory() && !existing.isSymbolicLink() ? existing.mode & 0o7777 : 0o777 & ~process.umask());
-    stopPoint();
-    if (existing === undefined) renameSync(stage, folder);
-    else if (!swapped(parent, stage.slice(stage.lastIndexOf("/") + 1), name)) {
-      const old = asideOf(parent, name);
-      renameSync(folder, old);
-      try {
-        renameSync(stage, folder);
-      } catch (error) {
-        renameSync(old, folder);
-        throw error;
+  withParentLock(parent, () => {
+    const found = lstatOrUndefined(folder);
+    if (found !== undefined && !found.isDirectory() && !found.isSymbolicLink()) throw new SkillError(`${folder} isn't a folder; move it away first`);
+    const name = folder.slice(folder.lastIndexOf("/") + 1);
+    recoverAside(parent, name);
+    const stage = mkdtempSync(join(parent, `.${name}.stage-`));
+    try {
+      const existing = lstatOrUndefined(folder);
+      if (existing !== undefined && existing.isDirectory() && !existing.isSymbolicLink()) {
+        carry(folder, stage, new Set([...previous, ...files.map(([file]) => file), markerName]));
       }
-      rmSync(old, { recursive: true, force: true });
+      for (const [file, data] of files) {
+        stopPoint();
+        writeInto(stage, folder, file, data);
+      }
+      stopPoint();
+      writeInto(stage, folder, markerName, marker);
+      chmodSync(stage, existing !== undefined && existing.isDirectory() && !existing.isSymbolicLink() ? existing.mode & 0o7777 : 0o777 & ~process.umask());
+      stopPoint();
+      if (existing === undefined) renameSync(stage, folder);
+      else if (!swapped(parent, stage.slice(stage.lastIndexOf("/") + 1), name)) {
+        const old = asideOf(parent, name);
+        renameSync(folder, old);
+        try {
+          renameSync(stage, folder);
+        } catch (error) {
+          renameSync(old, folder);
+          throw error;
+        }
+        rmSync(old, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(stage, { recursive: true, force: true });
     }
-  } finally {
-    rmSync(stage, { recursive: true, force: true });
-  }
+  });
 }
 
 export function replaceFile(folder: string, dirs: string[], name: string, data: Buffer): void {
-  safeParent(folder, dirs, false);
-  const info = lstatOrUndefined(folder);
-  if (info === undefined || info.isSymbolicLink() || !info.isDirectory()) throw new SkillError(`${folder} isn't a plain folder; move it away first`);
-  stopPoint();
-  const staging = join(folder, `.ardia-skill-${randomBytes(6).toString("base64url")}`);
-  try {
-    writeFileSync(staging, data, { flag: "wx", mode: 0o644 });
-    chmodSync(staging, 0o644);
-    renameSync(staging, join(folder, name));
-  } catch (error) {
-    rmSync(staging, { force: true });
-    throw error;
-  }
+  withDestinationLock(folder, dirs, false, () => {
+    const info = lstatOrUndefined(folder);
+    if (info === undefined || info.isSymbolicLink() || !info.isDirectory()) throw new SkillError(`${folder} isn't a plain folder; move it away first`);
+    stopPoint();
+    const staging = join(folder, `.ardia-skill-${randomBytes(6).toString("base64url")}`);
+    try {
+      writeFileSync(staging, data, { flag: "wx", mode: 0o644 });
+      chmodSync(staging, 0o644);
+      renameSync(staging, join(folder, name));
+    } catch (error) {
+      rmSync(staging, { force: true });
+      throw error;
+    }
+  });
 }

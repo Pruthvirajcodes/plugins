@@ -4,7 +4,7 @@ import { dumps, type JsonObject, object, parseText, type Value } from "./json.ts
 import { errnoOf, home, join, strerror } from "./paths.ts";
 import { stepBoundary } from "./after-update.ts";
 import { CUA_VERSION, Refused, skillPack } from "./cua-skill.ts";
-import { chainIsSafe, commitPack, recoverAside, replaceFile, safeParent, SkillError } from "./skill-commit.ts";
+import { chainIsSafe, commitPack, recoverAside, replaceFile, safeParent, SkillError, withDestinationLock } from "./skill-commit.ts";
 import { SKILL_FILES, SKILL_HASHES } from "./skill-files.ts";
 import { cliHome } from "./usage.ts";
 import { cliVersion } from "./version.ts";
@@ -300,23 +300,24 @@ function writePack(folder: string, previous: string[], pack: Map<string, Buffer>
 }
 
 function installInto(folder: string, companions: Value | undefined, adopt = false, replace = false): void {
-  safeParent(folder, SKILL_DIRS, true);
-  let previous: string[] = [];
-  let chosen = companions;
-  const owned = present(folder) ? ownedFiles(folder, adopt) : undefined;
-  if (owned !== undefined) {
-    previous = owned;
-    if (chosen === undefined) chosen = readMarker(folder)?.get("companions");
-  } else if (present(folder) && !replace) {
-    throw new SkillError(`${folder} exists and isn't a copy ardia installed; move it away, or replace that folder with --replace`);
-  }
-  const marker: JsonObject = object([
-    ["vendor", "ardia"],
-    ["version", cliVersion()],
-    ["hash", packHash()],
-  ]);
-  if (Array.isArray(chosen)) marker.set("companions", chosen.filter((name) => typeof name === "string" && COMPANIONS.includes(name)));
-  writePack(folder, previous, shipped(), marker);
+  withDestinationLock(folder, SKILL_DIRS, true, () => {
+    let previous: string[] = [];
+    let chosen = companions;
+    const owned = present(folder) ? ownedFiles(folder, adopt) : undefined;
+    if (owned !== undefined) {
+      previous = owned;
+      if (chosen === undefined) chosen = readMarker(folder)?.get("companions");
+    } else if (present(folder) && !replace) {
+      throw new SkillError(`${folder} exists and isn't a copy ardia installed; move it away, or replace that folder with --replace`);
+    }
+    const marker: JsonObject = object([
+      ["vendor", "ardia"],
+      ["version", cliVersion()],
+      ["hash", packHash()],
+    ]);
+    if (Array.isArray(chosen)) marker.set("companions", chosen.filter((name) => typeof name === "string" && COMPANIONS.includes(name)));
+    writePack(folder, previous, shipped(), marker);
+  });
 }
 
 function noteCompanions(folder: string, names: string[]): void {
@@ -331,22 +332,29 @@ function companionFolder(folder: string): string {
 }
 
 async function installCompanion(folder: string): Promise<string> {
-  let previous: string[] = [];
-  safeParent(folder, SKILL_DIRS, true);
-  if (present(folder)) {
+  const precheck = withDestinationLock(folder, SKILL_DIRS, true, () => {
+    if (!present(folder)) return true;
     const owned = isLink(folder) || !isDir(folder) ? undefined : markedFiles(folder, CUA_SKILL);
-    if (owned === undefined) return `kept ${folder}: a ${CUA_SKILL} skill is already there and ardia didn't install it (cua-driver's own installer?)`;
-    previous = owned;
-  }
+    return owned !== undefined;
+  });
+  if (!precheck) return `kept ${folder}: a ${CUA_SKILL} skill is already there and ardia didn't install it (cua-driver's own installer?)`;
   const pack = await skillPack();
-  const marker = object([
-    ["vendor", "ardia"],
-    ["skill", CUA_SKILL],
-    ["upstream", `trycua/cua cua-driver-rs-v${CUA_VERSION}`],
-    ["version", CUA_VERSION],
-  ]);
-  writePack(folder, previous, pack, marker);
-  return `${CUA_SKILL} ${CUA_VERSION}: ${folder}`;
+  return withDestinationLock(folder, SKILL_DIRS, true, () => {
+    let previous: string[] = [];
+    if (present(folder)) {
+      const owned = isLink(folder) || !isDir(folder) ? undefined : markedFiles(folder, CUA_SKILL);
+      if (owned === undefined) return `kept ${folder}: a ${CUA_SKILL} skill is already there and ardia didn't install it (cua-driver's own installer?)`;
+      previous = owned;
+    }
+    const marker = object([
+      ["vendor", "ardia"],
+      ["skill", CUA_SKILL],
+      ["upstream", `trycua/cua cua-driver-rs-v${CUA_VERSION}`],
+      ["version", CUA_VERSION],
+    ]);
+    writePack(folder, previous, pack, marker);
+    return `${CUA_SKILL} ${CUA_VERSION}: ${folder}`;
+  });
 }
 
 async function companionLine(folder: string): Promise<[string, boolean]> {
