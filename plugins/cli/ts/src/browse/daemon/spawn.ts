@@ -2,7 +2,7 @@ import { type ChildProcess, spawn } from "node:child_process";
 import fs from "node:fs";
 import { dumps, type JsonObject } from "../../json.ts";
 import { EndpointError, envEndpoint } from "../endpoint.ts";
-import { closeFd, entryInfo, lockHeld, O_CREAT, O_RDONLY, O_WRONLY, openPrivateFile } from "../paths.ts";
+import { closeFd, entryInfo, lockHeld, O_APPEND, O_CREAT, O_RDONLY, O_WRONLY, openPrivateFile, takeLock } from "../paths.ts";
 import { utf8 } from "../../util/codepoints.ts";
 
 export const START_TIMEOUT_MS = 15_000;
@@ -53,10 +53,10 @@ export type ExitStatus = { code: number | null; signal: NodeJS.Signals | null };
 export function spawnDaemon(dir: number, key: string, config: JsonObject, program: string): Spawned {
   const prepared = daemonEnvironment(config);
   prepared.config.delete("ready_fd");
-  const log = openPrivateFile(`${key}.log`, dir, O_WRONLY | O_CREAT, 0o600, true);
+  const log = openPrivateFile(`${key}.log`, dir, O_WRONLY | O_CREAT | O_APPEND, 0o600, true);
   let child: ChildProcess;
   try {
-    fs.ftruncateSync(log, 0);
+    if (!lockHeld(`${key}.lock`, dir)) fs.ftruncateSync(log, 0);
     child = spawn(program, ["daemon"], { stdio: ["pipe", log, log], detached: true, cwd: "/", env: prepared.env });
   } finally {
     closeFd(log);
@@ -218,6 +218,68 @@ export async function awaitDaemon<T>(dir: number, key: string, spawned: Spawned,
   }
 }
 
-export async function startDaemon<T>(dir: number, key: string, config: JsonObject, program: string, connect: () => Promise<T | null>): Promise<T> {
-  return awaitDaemon(dir, key, spawnDaemon(dir, key, config, program), connect);
+export async function startDaemon<T>(
+  dir: number,
+  key: string,
+  config: JsonObject,
+  program: string,
+  connect: () => Promise<T | null>,
+  timeoutMs = START_TIMEOUT_MS,
+  signal: AbortSignal | null = null,
+  onSpawn?: () => void,
+): Promise<T> {
+  const started = performance.now();
+  const aborted = abortedWait(signal);
+  const checkAborted = () => {
+    if (signal?.aborted) throw new StartAborted("the ardia browse daemon start was cancelled");
+  };
+  const left = () => timeoutMs - (performance.now() - started);
+  let lockFd: number | null = null;
+  try {
+    while (left() > 0) {
+      checkAborted();
+      const live = await connect();
+      if (live !== null) {
+        if (signal?.aborted) {
+          (live as { destroy?: () => void } | null)?.destroy?.();
+          checkAborted();
+        }
+        return live;
+      }
+      lockFd = takeLock(`.${key}.start.lock`, dir);
+      if (lockFd !== null) {
+        const afterLock = await connect();
+        if (afterLock !== null) {
+          if (signal?.aborted) {
+            (afterLock as { destroy?: () => void } | null)?.destroy?.();
+            checkAborted();
+          }
+          return afterLock;
+        }
+        if (!lockHeld(`${key}.lock`, dir)) {
+          const remaining = Math.max(0, left());
+          onSpawn?.();
+          return await awaitDaemon(dir, key, spawnDaemon(dir, key, config, program), connect, remaining, signal);
+        }
+        closeFd(lockFd);
+        lockFd = null;
+      }
+      const remaining = left();
+      if (remaining <= 0) break;
+      const delay = Math.min(pollDelay(performance.now() - started), remaining);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, delay);
+        }),
+        aborted.promise,
+      ]);
+      if (timer !== undefined) clearTimeout(timer);
+    }
+    checkAborted();
+    throw new DaemonDidNotStart("the ardia browse daemon didn't start in 15 s");
+  } finally {
+    aborted.dispose();
+    if (lockFd !== null) closeFd(lockFd);
+  }
 }

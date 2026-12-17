@@ -183,7 +183,7 @@ int launch_daemon_process(
   }
   int log_fd = -1;
   for (int attempt = 0; attempt < 64; attempt++) {
-    log_fd = openat(browse_fd, log_name, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
+    log_fd = openat(browse_fd, log_name, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
     if (log_fd >= 0) break;
     if (errno != ENOENT && errno != EINTR) break;
   }
@@ -200,7 +200,12 @@ int launch_daemon_process(
     return -1;
   }
   int log_fl = fcntl(log_fd, F_GETFL);
-  if (log_fl < 0 || fcntl(log_fd, F_SETFL, log_fl & ~O_NONBLOCK) != 0 || ftruncate(log_fd, 0) != 0) {
+  if (log_fl < 0 || fcntl(log_fd, F_SETFL, log_fl & ~O_NONBLOCK) != 0) {
+    close(log_fd);
+    buf_free(&cfg);
+    return -1;
+  }
+  if (!lock_is_held_at(browse_fd, key) && ftruncate(log_fd, 0) != 0) {
     close(log_fd);
     buf_free(&cfg);
     return -1;
@@ -308,6 +313,34 @@ void release_daemon_group(pid_t group, bool kill_group) {
   while (waitpid(group, NULL, 0) < 0 && errno == EINTR) {}
 }
 
+static int try_take_start_lock(int browse_fd, const char *key) {
+  char lock_name[80];
+  int w = snprintf(lock_name, sizeof(lock_name), ".%s.start.lock", key);
+  if (w <= 0 || (size_t)w >= sizeof(lock_name)) return -1;
+  int fd = -1;
+  for (int attempt = 0; attempt < 64; attempt++) {
+    fd = openat(browse_fd, lock_name, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
+    if (fd >= 0) break;
+    if (errno != ENOENT && errno != EINTR) break;
+  }
+  if (fd < 0) return -1;
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid()) {
+    close(fd);
+    return -1;
+  }
+  if ((st.st_mode & 0077) != 0 && fchmod(fd, 0600) != 0) {
+    close(fd);
+    return -1;
+  }
+  if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    int err = errno;
+    close(fd);
+    return (err == EWOULDBLOCK || err == EAGAIN) ? -2 : -1;
+  }
+  return fd;
+}
+
 int spawn_and_connect_daemon(
     const char *core_path,
     const char *data_root,
@@ -334,6 +367,7 @@ int spawn_and_connect_daemon(
   bool we_spawned = false;
   bool ready_got_r = false;
   pid_t group = -1;
+  int start_lock = -1;
 
   while (!g_interrupted) {
     fd = connect_at_browse(browse_fd, key, deadline);
@@ -346,17 +380,35 @@ int spawn_and_connect_daemon(
     bool ready_closed = false;
     bool spawned_this_round = false;
     if (!we_spawned && !lock_is_held_at(browse_fd, key)) {
-      bool write_timed_out = false;
-      ready_r = launch_daemon_process(
-          browse_fd, core_path, data_root, key, owner, session, ns,
-          port_num, data_dir, debug, no_auto_dialog, has_pin, pin_val,
-          deadline, &write_timed_out, &group);
-      if (ready_r < 0) {
-        if (write_timed_out) timed_out = true;
-        break;
+      start_lock = try_take_start_lock(browse_fd, key);
+      if (start_lock == -2) {
+        int64_t left = deadline - now_ms();
+        if (left <= 0) {
+          timed_out = true;
+          break;
+        }
+        poll(NULL, 0, left > 5 ? 5 : (int)left);
+        continue;
       }
-      we_spawned = true;
-      spawned_this_round = true;
+      if (start_lock < 0) break;
+      fd = connect_at_browse(browse_fd, key, deadline);
+      if (fd >= 0) break;
+      if (!lock_is_held_at(browse_fd, key)) {
+        bool write_timed_out = false;
+        ready_r = launch_daemon_process(
+            browse_fd, core_path, data_root, key, owner, session, ns,
+            port_num, data_dir, debug, no_auto_dialog, has_pin, pin_val,
+            deadline, &write_timed_out, &group);
+        if (ready_r < 0) {
+          if (write_timed_out) timed_out = true;
+          break;
+        }
+        we_spawned = true;
+        spawned_this_round = true;
+      } else {
+        close(start_lock);
+        start_lock = -1;
+      }
     }
     if (ready_r >= 0) {
       while (!g_interrupted) {
@@ -401,8 +453,13 @@ int spawn_and_connect_daemon(
       }
       poll(NULL, 0, 5);
     }
+    if (start_lock >= 0) {
+      close(start_lock);
+      start_lock = -1;
+    }
     if (fd >= 0 || timed_out || g_interrupted || !retry_outer) break;
   }
+  if (start_lock >= 0) close(start_lock);
   close(browse_fd);
   release_daemon_group(group, fd < 0 && !ready_got_r && (timed_out || g_interrupted));
   if (fd >= 0) {

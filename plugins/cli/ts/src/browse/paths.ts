@@ -7,9 +7,9 @@ import { codeOf, errnoOf, uid } from "../paths.ts";
 import { BrowseError } from "./daemon-errors.ts";
 import { plain } from "../util/codepoints.ts";
 
-const { O_RDONLY, O_RDWR, O_WRONLY, O_CREAT, O_TRUNC, O_NOFOLLOW, O_DIRECTORY, S_IFMT, S_IFSOCK } = fs.constants;
+const { O_RDONLY, O_RDWR, O_WRONLY, O_CREAT, O_TRUNC, O_APPEND, O_NOFOLLOW, O_DIRECTORY, S_IFMT, S_IFSOCK } = fs.constants;
 const { ELOOP, ENOTDIR } = constants.errno;
-export { O_RDONLY, O_RDWR, O_WRONLY, O_CREAT, O_TRUNC };
+export { O_RDONLY, O_RDWR, O_WRONLY, O_CREAT, O_TRUNC, O_APPEND };
 
 export const DIR_NAME = "Browse";
 export const MAX_META = 64 * 1024;

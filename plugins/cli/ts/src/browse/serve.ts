@@ -15,7 +15,7 @@ import { closeDir } from "../privatefs.ts";
 import { AUTO_SESSION_CAP, checkSocket, deriveAutoSession, EVICT_TOKEN, withoutClaim, withoutSession, NoDaemon, openBrowseDir, osFailure, type Reservation, reservationHolds, resetNotice, settleEviction, type Token, issueToken, useAutoSession, withRegistry } from "./session.ts";
 import { lockHeld } from "./paths.ts";
 import { truthy as argTruthy } from "./args.ts";
-import { awaitDaemon, DaemonDidNotStart, spawnDaemon } from "./daemon/spawn.ts";
+import { DaemonDidNotStart, startDaemon } from "./daemon/spawn.ts";
 import { decodeLocale, decodeStdin, pythonStdioErrors, readStdin, stdinState } from "./stdio.ts";
 import { liveSessions, readStdinNote, readStdinUrls, runLocal, scriptSource, servesHere } from "./local.ts";
 import { answerOf, checkCdpFlags, checkCdpParams, daemonErrors, expandScriptPath, localAnswer, readCdpStdin, readsNamedUrls } from "./local-answer.ts";
@@ -89,9 +89,14 @@ async function ensureSession(start: Start): Promise<Link> {
   const dir = openBrowseDir(start.root);
   try {
     const started = performance.now();
-    const link = await awaitDaemon(dir.fd, start.key, spawnDaemon(dir.fd, start.key, start.config, process.execPath), () => openIfLive(start.root, start.key), undefined, start.signal ?? null);
-    start.call.metrics.set("daemon_spawned", true);
-    start.call.metrics.set("daemon_start_ms", new Float(performance.now() - started));
+    let spawned = false;
+    const link = await startDaemon(dir.fd, start.key, start.config, process.execPath, () => openIfLive(start.root, start.key), undefined, start.signal ?? null, () => {
+      spawned = true;
+    });
+    if (spawned) {
+      start.call.metrics.set("daemon_spawned", true);
+      start.call.metrics.set("daemon_start_ms", new Float(performance.now() - started));
+    }
     return link;
   } catch (error) {
     if (error instanceof DaemonDidNotStart) throw unreachable(error.message);

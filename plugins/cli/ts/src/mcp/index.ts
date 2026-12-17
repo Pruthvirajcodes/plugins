@@ -9,7 +9,7 @@ import { shareable } from "../telemetry.ts";
 import { cliVersion } from "../version.ts";
 import { Found } from "../browse/args.ts";
 import { answerDeadline } from "../browse/deadline.ts";
-import { awaitDaemon, DaemonDidNotStart, spawnDaemon } from "../browse/daemon/spawn.ts";
+import { DaemonDidNotStart, startDaemon } from "../browse/daemon/spawn.ts";
 import { BrowseError, cancelledAfterSend, gone, mutatingCommand, PythonCrash, stalled, unreachable } from "../browse/errors.ts";
 import { Absent, CONNECT_WAIT_MS, connect, exchange, Link, linkOnFd, MAX_RESPONSE, type OutgoingFrame } from "../browse/exchange.ts";
 import { pluginMode } from "../browse/route.ts";
@@ -478,7 +478,7 @@ export class SessionDaemon implements Daemon {
     if (signal?.aborted) throw new BrowseError("cancelled", 130, "interrupted");
     const dir = openBrowseDir(this.root);
     try {
-      return await awaitDaemon(dir.fd, this.key, spawnDaemon(dir.fd, this.key, this.config, process.execPath), () => this.openIfLive());
+      return await startDaemon(dir.fd, this.key, this.config, process.execPath, () => this.openIfLive());
     } finally {
       closeDir(dir);
     }
