@@ -3,7 +3,11 @@ import { randomBytes } from "node:crypto";
 import { installedDataDir } from "./control.ts";
 import { dumps, type JsonObject, type Value } from "./json.ts";
 import { envSet, expandUser, home, join, LINUX, purePath, realpath } from "./paths.ts";
+<<<<<<< HEAD
 import { gpuiDataDir } from "./socket-folder.ts";
+=======
+import { gpuiConfigDir, gpuiDataDir } from "./socket-folder.ts";
+>>>>>>> f24040c8 (fix(cli): align Linux default config, theme, and plugins folder with GPUI XDG config dir)
 import { PythonError } from "./util/exceptions.ts";
 import { codePoints, hasLoneSurrogate } from "./util/codepoints.ts";
 import { JsonDecodeError, JsonValueError, loadJson, noConstants } from "./util/json-decode.ts";
@@ -87,7 +91,12 @@ export function places(dataDir: string | undefined): Places {
 }
 
 export function defaultFolder(): string {
-  return LINUX ? join(installedDataDir(), "config") : join(purePath(home()), ".config", "ardia");
+  if (!LINUX) return join(purePath(home()), ".config", "ardia");
+  const root = gpuiConfigDir();
+  const legacy = join(root, "config");
+  const hasRootEntries = [CONFIG_FILE, "themes", "plugins"].some((entry) => lexists(join(root, entry)));
+  if (!lexists(gpuiDataDir()) && !hasRootEntries && lexists(legacy)) return legacy;
+  return root;
 }
 
 export function isThemeName(name: Value | undefined): name is string {

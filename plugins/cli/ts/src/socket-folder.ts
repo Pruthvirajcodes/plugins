@@ -41,7 +41,7 @@ export function servesGpuiFolder(socket: string, linux: boolean = LINUX): boolea
 }
 
 export function gpuiConfigDir(): string {
-  return join(home(), ".config", "ardia");
+  return webuiDataDir();
 }
 
 function present(path: string): boolean {
