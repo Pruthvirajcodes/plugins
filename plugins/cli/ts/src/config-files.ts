@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { installedDataDir } from "./control.ts";
 import { dumps, type JsonObject, type Value } from "./json.ts";
 import { envSet, expandUser, home, join, LINUX, purePath, realpath } from "./paths.ts";
+import { gpuiConfigDir, gpuiDataDir } from "./socket-folder.ts";
 import { PythonError } from "./util/exceptions.ts";
 import { codePoints, hasLoneSurrogate } from "./util/codepoints.ts";
 import { JsonDecodeError, JsonValueError, loadJson, noConstants } from "./util/json-decode.ts";
@@ -42,6 +43,7 @@ export class Places {
   constructor(
     readonly folder: string,
     readonly data: string,
+    readonly fallbackData?: string,
   ) {}
 
   get config(): string {
@@ -58,7 +60,16 @@ export class Places {
   }
 
   schemaCandidates(name: string): string[] {
-    return [join(this.folder, name), join(this.data, SCHEMA_FOLDER, name)];
+    const out = [join(this.folder, name), join(this.data, SCHEMA_FOLDER, name)];
+    if (this.fallbackData !== undefined && this.fallbackData !== this.data) out.push(join(this.fallbackData, SCHEMA_FOLDER, name));
+    return out;
+  }
+
+  schemaSource(name: string): string {
+    const primary = join(this.data, SCHEMA_FOLDER, name);
+    if (lexists(primary) || this.fallbackData === undefined || this.fallbackData === this.data) return primary;
+    const secondary = join(this.fallbackData, SCHEMA_FOLDER, name);
+    return lexists(secondary) ? secondary : primary;
   }
 
   show(path: string): string {
@@ -76,11 +87,19 @@ export function explicitDataRoot(dataDir: string | undefined): string | undefine
 export function places(dataDir: string | undefined): Places {
   const explicit = explicitDataRoot(dataDir);
   if (explicit !== undefined) return new Places(join(explicit, "config"), explicit);
-  return new Places(defaultFolder(), installedDataDir());
+  const folder = defaultFolder();
+  const data = installedDataDir();
+  if (LINUX && folder === gpuiConfigDir()) return new Places(folder, gpuiDataDir(), data);
+  return new Places(folder, data);
 }
 
 export function defaultFolder(): string {
-  return LINUX ? join(installedDataDir(), "config") : join(purePath(home()), ".config", "ardia");
+  if (!LINUX) return join(purePath(home()), ".config", "ardia");
+  const root = gpuiConfigDir();
+  const legacy = join(root, "config");
+  const hasRootEntries = [CONFIG_FILE, "themes", "plugins"].some((entry) => lexists(join(root, entry)));
+  if (!lexists(gpuiDataDir()) && !hasRootEntries && lexists(legacy)) return legacy;
+  return root;
 }
 
 export function isThemeName(name: Value | undefined): name is string {

@@ -98,7 +98,7 @@ function configInit(_args: Args, where: Places, io: Io): number {
   create(where.config, files.dump(files.newConfig()), io);
   for (const name of [files.CONFIG_SCHEMA, files.THEME_SCHEMA]) {
     const target = join(where.folder, name);
-    const source = join(where.data, files.SCHEMA_FOLDER, name);
+    const source = where.schemaSource(name);
     if (lexists(target)) {
       io.say(`kept ${target}`);
       continue;
