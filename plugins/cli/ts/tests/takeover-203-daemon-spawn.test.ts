@@ -83,22 +83,30 @@ describe("daemon start tells a failed spawn from a daemon that exited", () => {
       `#!/bin/sh\necho "$$" >> ${JSON.stringify(marker)}\necho "daemon-boot-$$" >&2\nexec ${JSON.stringify(tsChoice())} "$@"\n`,
       { mode: 0o755 },
     );
+    let first: Awaited<ReturnType<typeof connectSession>> = null;
+    let second: Awaited<ReturnType<typeof connectSession>> = null;
     try {
       const cfg = config(found.data, "cold-race");
-      const [first, second] = await Promise.all([
+      [first, second] = await Promise.all([
         startDaemon(dir, key, cfg, wrapper, () => connectSession(found.data, key)),
         startDaemon(dir, key, cfg, wrapper, () => connectSession(found.data, key)),
       ]);
       expect(first).not.toBeNull();
       expect(second).not.toBeNull();
-      first?.destroy();
-      second?.destroy();
       const spawns = fs.readFileSync(marker, "utf8").trim().split("\n").filter(Boolean);
       expect(spawns.length).toBe(1);
       const logText = fs.readFileSync(path.join(found.browse, `${key}.log`), "utf8");
       expect(logText).toContain(`daemon-boot-${spawns[0]}`);
-      await ask(found.data, key, ["close"]);
     } finally {
+      first?.destroy();
+      second?.destroy();
+      if (fs.existsSync(marker)) {
+        for (const line of fs.readFileSync(marker, "utf8").trim().split("\n")) {
+          const pid = Number(line);
+          if (Number.isInteger(pid) && pid > 0) pids.push(pid);
+        }
+      }
+      await ask(found.data, key, ["close"]).catch(() => {});
       closeFd(dir);
     }
   });

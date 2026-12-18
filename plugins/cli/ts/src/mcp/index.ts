@@ -9,7 +9,7 @@ import { shareable } from "../telemetry.ts";
 import { cliVersion } from "../version.ts";
 import { Found } from "../browse/args.ts";
 import { answerDeadline } from "../browse/deadline.ts";
-import { DaemonDidNotStart, startDaemon } from "../browse/daemon/spawn.ts";
+import { DaemonDidNotStart, StartAborted, startDaemon } from "../browse/daemon/spawn.ts";
 import { BrowseError, cancelledAfterSend, gone, mutatingCommand, PythonCrash, stalled, unreachable } from "../browse/errors.ts";
 import { Absent, CONNECT_WAIT_MS, connect, exchange, Link, linkOnFd, MAX_RESPONSE, type OutgoingFrame } from "../browse/exchange.ts";
 import { pluginMode } from "../browse/route.ts";
@@ -474,11 +474,20 @@ export class SessionDaemon implements Daemon {
     if (signal?.aborted) throw new BrowseError("cancelled", 130, "interrupted");
     if (this.socket !== undefined) return socketLink(this.socket);
     const live = await this.openIfLive();
-    if (live !== null) return live;
+    if (live !== null) {
+      if (signal?.aborted) {
+        live.destroy();
+        throw new BrowseError("cancelled", 130, "interrupted");
+      }
+      return live;
+    }
     if (signal?.aborted) throw new BrowseError("cancelled", 130, "interrupted");
     const dir = openBrowseDir(this.root);
     try {
-      return await startDaemon(dir.fd, this.key, this.config, process.execPath, () => this.openIfLive());
+      return await startDaemon(dir.fd, this.key, this.config, process.execPath, () => this.openIfLive(), undefined, signal ?? null);
+    } catch (error) {
+      if (error instanceof StartAborted) throw new BrowseError("cancelled", 130, "interrupted");
+      throw error;
     } finally {
       closeDir(dir);
     }

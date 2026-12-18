@@ -246,6 +246,7 @@ export async function startDaemon<T>(
         }
         return live;
       }
+      checkAborted();
       lockFd = takeLock(`.${key}.start.lock`, dir);
       if (lockFd !== null) {
         const afterLock = await connect();
@@ -256,6 +257,7 @@ export async function startDaemon<T>(
           }
           return afterLock;
         }
+        checkAborted();
         if (!lockHeld(`${key}.lock`, dir)) {
           const remaining = Math.max(0, left());
           onSpawn?.();

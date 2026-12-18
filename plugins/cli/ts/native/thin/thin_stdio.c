@@ -50,37 +50,35 @@ bool stdio_spawn_begin(StdioSpawn *sp, const StdioConfig *cfg, int *sock_fd) {
   sp->we_spawned = false;
   sp->deadline = deadline;
   sp->start_mono = mono_ms();
-  if (!lock_is_held_at(browse_fd, cfg->key_hex)) {
-    int sl = try_take_start_lock(browse_fd, cfg->key_hex);
-    if (sl == -2) return true;
-    if (sl < 0) {
-      stdio_spawn_reset(sp);
-      return false;
-    }
-    sp->start_lock = sl;
-    existing = stdio_connect_step(browse_fd, cfg->key_hex, deadline);
-    if (existing >= 0) {
-      stdio_spawn_reset(sp);
-      *sock_fd = existing;
-      return true;
-    }
-    if (lock_is_held_at(browse_fd, cfg->key_hex)) {
-      close(sp->start_lock);
-      sp->start_lock = -1;
-      return true;
-    }
-    bool write_timed_out = false;
-    int rfd = launch_daemon_process(
-        browse_fd, cfg->core_path, cfg->data_root, cfg->key_hex, cfg->owner_hex, cfg->session, cfg->ns,
-        cfg->port_num, cfg->data_dir, cfg->debug, cfg->no_auto_dialog, cfg->has_pin, cfg->pin_val,
-        deadline, &write_timed_out, &sp->group);
-    if (rfd < 0) {
-      stdio_spawn_reset(sp);
-      return false;
-    }
-    sp->we_spawned = true;
-    sp->ready_r = rfd;
+  int sl = try_take_start_lock(browse_fd, cfg->key_hex);
+  if (sl == -2) return true;
+  if (sl < 0) {
+    stdio_spawn_reset(sp);
+    return false;
   }
+  sp->start_lock = sl;
+  existing = stdio_connect_step(browse_fd, cfg->key_hex, deadline);
+  if (existing >= 0) {
+    stdio_spawn_reset(sp);
+    *sock_fd = existing;
+    return true;
+  }
+  if (lock_is_held_at(browse_fd, cfg->key_hex)) {
+    close(sp->start_lock);
+    sp->start_lock = -1;
+    return true;
+  }
+  bool write_timed_out = false;
+  int rfd = launch_daemon_process(
+      browse_fd, cfg->core_path, cfg->data_root, cfg->key_hex, cfg->owner_hex, cfg->session, cfg->ns,
+      cfg->port_num, cfg->data_dir, cfg->debug, cfg->no_auto_dialog, cfg->has_pin, cfg->pin_val,
+      deadline, &write_timed_out, &sp->group);
+  if (rfd < 0) {
+    stdio_spawn_reset(sp);
+    return false;
+  }
+  sp->we_spawned = true;
+  sp->ready_r = rfd;
   return true;
 }
 
@@ -230,6 +228,14 @@ static bool stdio_flush_pending_wires(
   return true;
 }
 
+static bool stdio_has_live_slot(const StdioSlot slots[STDIO_MAX_INFLIGHT], int64_t now) {
+  for (size_t i = 0; i < STDIO_MAX_INFLIGHT; i++) {
+    if (!slots[i].active || slots[i].cut_requested) continue;
+    if (slots[i].deadline_at <= 0 || now < slots[i].deadline_at) return true;
+  }
+  return false;
+}
+
 static bool stdio_spawn_step(
     StdioSpawn *sp,
     const StdioConfig *cfg,
@@ -253,7 +259,8 @@ static bool stdio_spawn_step(
     stdio_fail_all_slots(slots, in_flight, stdout_out, "daemon_gone", "the ardia browse daemon didn't start in 15 s");
     return true;
   }
-  if (!sp->we_spawned && !lock_is_held_at(sp->browse_fd, cfg->key_hex)) {
+  if (!sp->we_spawned) {
+    if (!stdio_has_live_slot(slots, now_ms())) return true;
     int sl = try_take_start_lock(sp->browse_fd, cfg->key_hex);
     if (sl == -2) return true;
     if (sl < 0) {
@@ -470,7 +477,8 @@ int run_stdio_coprocess(int sock_fd, const StdioConfig *cfg) {
     if (sp.active && in_flight == 0) {
       stdio_spawn_abandon(&sp);
     }
-    if (sp.active && !stdio_spawn_step(&sp, cfg, &sock_fd, slots, &in_flight, &daemon_out, &stdout_out)) {
+    if (sp.active && stdio_has_live_slot(slots, now_ms()) &&
+        !stdio_spawn_step(&sp, cfg, &sock_fd, slots, &in_flight, &daemon_out, &stdout_out)) {
       daemon_dead = true;
       exit_code = 1;
     }
@@ -566,7 +574,8 @@ int run_stdio_coprocess(int sock_fd, const StdioConfig *cfg) {
         sp.ready_r = -1;
       }
     }
-    if (sp.active && !stdio_spawn_step(&sp, cfg, &sock_fd, slots, &in_flight, &daemon_out, &stdout_out)) {
+    if (sp.active && stdio_has_live_slot(slots, now_ms()) &&
+        !stdio_spawn_step(&sp, cfg, &sock_fd, slots, &in_flight, &daemon_out, &stdout_out)) {
       daemon_dead = true;
       exit_code = 1;
       continue;

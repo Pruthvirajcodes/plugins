@@ -472,15 +472,51 @@ describe.skipIf(!BUILT)("native stdio serializes cold daemon start with the star
       release();
       closeFd(dir);
     });
-    const env = { ...process.env, ARDIA_TELEMETRY: "off", ARDIA_DATA_DIR: data, ARDIA_BROWSE_BUILD: build };
-    const runPromise = stdio(
-      path.join(isolated, "ardia-ts"),
-      ["browse", "--session", session, "stdio"],
+    const env: Record<string, string> = {};
+    for (const [name, value] of Object.entries(process.env)) {
+      if (value === undefined || name.startsWith("ARDIA_") || name.startsWith("AGENT_BROWSER_")) continue;
+      env[name] = value;
+    }
+    Object.assign(env, { ARDIA_TELEMETRY: "off", ARDIA_DATA_DIR: data, ARDIA_BROWSE_BUILD: build });
+    const proc = Bun.spawn([path.join(isolated, "ardia-ts"), "browse", "--session", session, "stdio"], {
       env,
-      [JSON.stringify({ id: "1", argv: ["get", "title"] })],
-      "native stdio under start lock",
-    );
-    await Bun.sleep(150);
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    let exited = false;
+    const finished = proc.exited.then((code) => {
+      exited = true;
+      return code;
+    });
+    cleanups.push(async () => {
+      if (!exited) proc.kill("SIGKILL");
+      await finished;
+    });
+    const sink = proc.stdin as import("bun").FileSink;
+    const reader = proc.stdout.getReader();
+    const decoder = new TextDecoder();
+    let buffered = "";
+    const nextReply = async (): Promise<Record<string, unknown>> => {
+      for (;;) {
+        const nl = buffered.indexOf("\n");
+        if (nl >= 0) {
+          const line = buffered.slice(0, nl);
+          buffered = buffered.slice(nl + 1);
+          if (line.trim()) return JSON.parse(line) as Record<string, unknown>;
+          continue;
+        }
+        const chunk = await reader.read();
+        if (chunk.done) throw new Error("stdio closed before answering");
+        buffered += decoder.decode(chunk.value, { stream: true });
+      }
+    };
+    sink.write(`${JSON.stringify({ id: "1", argv: ["get", "title"] })}\n`);
+    sink.write(`${JSON.stringify({ id: "barrier", argv: [] })}\n`);
+    await sink.flush();
+    const barrier = await nextReply();
+    expect(barrier["id"]).toBe("barrier");
+    expect(barrier["ok"]).toBe(false);
     expect(fs.existsSync(marker)).toBe(false);
     expect(fs.readFileSync(logPath, "utf8")).toBe("winner startup log\n");
     const sockets = new Set<net.Socket>();
@@ -510,9 +546,12 @@ describe.skipIf(!BUILT)("native stdio serializes cold daemon start with the star
       await new Promise<void>((resolve) => server.close(() => resolve()));
     });
     release();
-    const result = await runPromise;
-    expect(result.code).toBe(0);
-    expect(result.replies).toEqual([{ id: "1", ok: true, out: "ok title\n", err: "", exit: 0 }]);
+    await sink.end();
+    const reply = await nextReply();
+    reader.releaseLock();
+    const code = await finished;
+    expect(code).toBe(0);
+    expect(reply).toEqual({ id: "1", ok: true, out: "ok title\n", err: "", exit: 0 });
     expect(fs.existsSync(marker)).toBe(false);
     expect(fs.readFileSync(logPath, "utf8")).toBe("winner startup log\n");
   });

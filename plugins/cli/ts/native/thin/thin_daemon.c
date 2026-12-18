@@ -379,7 +379,7 @@ int spawn_and_connect_daemon(
     int ready_r = -1;
     bool ready_closed = false;
     bool spawned_this_round = false;
-    if (!we_spawned && !lock_is_held_at(browse_fd, key)) {
+    if (!we_spawned) {
       start_lock = try_take_start_lock(browse_fd, key);
       if (start_lock == -2) {
         int64_t left = deadline - now_ms();
@@ -453,15 +453,15 @@ int spawn_and_connect_daemon(
       }
       poll(NULL, 0, 5);
     }
+    if (fd >= 0 || timed_out || g_interrupted || !retry_outer) break;
     if (start_lock >= 0) {
       close(start_lock);
       start_lock = -1;
     }
-    if (fd >= 0 || timed_out || g_interrupted || !retry_outer) break;
   }
+  release_daemon_group(group, fd < 0 && !ready_got_r && (timed_out || g_interrupted));
   if (start_lock >= 0) close(start_lock);
   close(browse_fd);
-  release_daemon_group(group, fd < 0 && !ready_got_r && (timed_out || g_interrupted));
   if (fd >= 0) {
     if (did_spawn) *did_spawn = we_spawned && ready_got_r;
     if (status_out) *status_out = SPAWN_OK;
