@@ -599,23 +599,39 @@ async function cmdCall(args: Args, io: Io): Promise<number> {
   return 0;
 }
 
+function isRemoteHost(): boolean {
+  try {
+    return resolveRemoteHost() !== null;
+  } catch {
+    return true;
+  }
+}
+
 export async function runPlugins(verb: string, args: Args, io: Io): Promise<number> {
-  switch (verb) {
-    case "path":
-      io.say(pluginsFolder(args));
-      return 0;
-    case "list":
-      return cmdList(args, io);
-    case "install":
-      return cmdInstall(args, io);
-    case "check":
-      return cmdCheck(args, io);
-    case "remove":
-      return cmdRemove(args, io);
-    case "enable":
-    case "disable":
-      return cmdToggle(verb, args, io);
-    default:
-      return cmdCall(args, io);
+  const where = files.places(args["data_dir"] as string | undefined);
+  try {
+    switch (verb) {
+      case "path":
+        io.say(join(where.folder, "plugins"));
+        return 0;
+      case "list":
+        return await cmdList(args, io);
+      case "install":
+        return await cmdInstall(args, io);
+      case "check":
+        return cmdCheck(args, io);
+      case "remove":
+        return await cmdRemove(args, io);
+      case "enable":
+      case "disable":
+        return await cmdToggle(verb, args, io);
+      default:
+        return await cmdCall(args, io);
+    }
+  } finally {
+    if (!io.broken && (verb === "path" || verb === "check" || !isRemoteHost())) {
+      const notice = files.legacyFolderNotice(where);
+      if (notice !== undefined) io.complain(`ardia plugins: ${notice}`);
+    }
   }
 }

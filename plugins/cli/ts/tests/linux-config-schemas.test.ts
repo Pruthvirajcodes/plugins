@@ -49,7 +49,7 @@ const themeNew = (args: Args) => runTheme("new", args, new Io(false, []));
 linuxTest("a new theme takes its roles from the schema the app wrote in ~/.local/share/ardia-gpui", () => {
   afterOneLaunch(() => ({}), (home) => {
     assert.equal(themeNew({ name: "nord" }), 0);
-    const theme = JSON.parse(fs.readFileSync(path.join(home, ".config", "ardia", "config", "themes", "nord.json"), "utf8"));
+    const theme = JSON.parse(fs.readFileSync(path.join(home, ".config", "ardia", "themes", "nord.json"), "utf8"));
     assert.equal(theme.dark.ntpBarSolid, "#000000");
   });
 });
@@ -58,7 +58,7 @@ linuxTest("config init copies the schemas from the app's folder, wherever XDG_DA
   afterOneLaunch((home) => ({ XDG_DATA_HOME: path.join(home, "moved") }), (home) => {
     assert.equal(runConfig("init", {}, new Io(false, [])), 0);
     for (const name of ["config.schema.json", "theme.schema.json"]) {
-      assert.ok(fs.existsSync(path.join(home, ".config", "ardia", "config", name)), `${name} wasn't copied`);
+      assert.ok(fs.existsSync(path.join(home, ".config", "ardia", name)), `${name} wasn't copied`);
     }
   });
 });
@@ -71,7 +71,7 @@ linuxTest("config init goes on when a schema the app wrote is damaged", () => {
     const said: string[] = [];
     io.complain = (text) => void said.push(text);
     assert.equal(runConfig("init", {}, io), 0);
-    const folder = path.join(home, ".config", "ardia", "config");
+    const folder = path.join(home, ".config", "ardia");
     assert.deepEqual(["config.json", "config.schema.json", "theme.schema.json"].map((name) => fs.existsSync(path.join(folder, name))), [true, false, true]);
     assert.match(said[0] ?? "", /^ardia config: skipped .*config-schema\/config\.schema\.json doesn't parse/);
   });

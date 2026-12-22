@@ -3985,16 +3985,23 @@ The same CLI, with these differences:
 
 - A fresh installation uses `${XDG_DATA_HOME:-~/.local/share}/ardia-gpui` for the socket and its `Chromium`
   subdirectory for the control file and profiles. An adopted profile can still use the flat data directory
-  `${ARDIA_CONFIG_HOME:-${XDG_CONFIG_HOME:-~/.config}}/ardia`. See How it finds Ardia. The legacy config folder is
-  `<data dir>/config` (`${ARDIA_CONFIG_HOME:-${XDG_CONFIG_HOME:-~/.config}}/ardia/config` by default, which the app
-  reads too; on macOS the default is `~/.config/ardia`), so `hooks.json` lives there as well for an Ardia that binds its
-  socket beside it; the current app, whose socket is in `ardia-gpui`, reads `$HOME/.config/ardia/hooks.json` as on
-  macOS, so the `hooks` commands use the file of the app whose socket they would reach, and `hooks run` watches the file
-  of the app it connected to, switching before it subscribes when it reaches the other one. CLI home
+  `${ARDIA_CONFIG_HOME:-${XDG_CONFIG_HOME:-~/.config}}/ardia`. See How it finds Ardia. The default config folder
+  (`config.json`, `themes/`, `plugins/`) is `${XDG_CONFIG_HOME:-~/.config}/ardia` (or `<data dir>/config` with
+  `--data-dir` or `$ARDIA_DATA_DIR`), matching the GPUI app; `ARDIA_CONFIG_HOME` and relative `XDG_CONFIG_HOME` are
+  ignored. A pure legacy install with no `ardia-gpui` data dir and no root config files still falls back to
+  `${XDG_CONFIG_HOME:-~/.config}/ardia/config`. When the new folder is used and the older `config/` folder still has
+  `config.json`, `themes` or `plugins`, `config`, `theme` and `plugins` note on stderr that only the new folder is used
+  and nothing was moved, and creating `config.json` leaves `theme` out when the older folder has a `config.json` so a
+  theme picked there stays active. The legacy hooks folder is `<data dir>/config`
+  (`${ARDIA_CONFIG_HOME:-${XDG_CONFIG_HOME:-~/.config}}/ardia/config` by default, which the old app reads too; on
+  macOS the default is `~/.config/ardia`), so `hooks.json` lives there for an Ardia that binds its socket beside it;
+  the current app, whose socket is in `ardia-gpui`, reads `${XDG_CONFIG_HOME:-~/.config}/ardia/hooks.json`, so the
+  `hooks` commands use the file of the app whose socket they would reach, and `hooks run` watches the file of the app
+  it connected to, switching before it subscribes when it reaches the other one. CLI home
   `${XDG_DATA_HOME:-~/.local/share}/ardia/cli`, bin dir `~/.local/bin`, hooks log
   `${XDG_STATE_HOME:-~/.local/state}/ardia/hooks.log` (rotated at 5 MB as on macOS). An `XDG_*_HOME` that isn't an
   absolute path is ignored, as the XDG spec, systemd and the engine's CLI installer do, except `XDG_CONFIG_HOME` (and
-  `ARDIA_CONFIG_HOME`) for the data dir and config folder, where Chromium takes any non-empty value.
+  `ARDIA_CONFIG_HOME`) for the flat data dir and legacy hooks folder, where Chromium takes any non-empty value.
 - `ardia hooks install` writes `${XDG_CONFIG_HOME:-~/.config}/systemd/user/dev.ardia.hooks.service` (`Type=exec`,
   `ExecStart` the installed `current/bin/ardia hooks run --log <log>`, `WorkingDirectory` the home folder (the
   installing shell's folder when `XDG_DATA_HOME` is relative), `PATH`

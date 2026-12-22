@@ -1,6 +1,6 @@
 import specsText from "./argparse-specs.json" with { type: "text" };
 import { type Environment, errorWith, type Exit, helpWith, type Parsed, parseWith, type ParserSpec, terminalColumns } from "./argparse.ts";
-import { installedDataDir } from "./control.ts";
+import { defaultFolder } from "./config-files.ts";
 import { expandUser, join, LINUX, purePath } from "./paths.ts";
 import { cliVersion } from "./version.ts";
 
@@ -30,7 +30,7 @@ function specs(text: string = specsText): Specs {
 }
 
 export function defaultConfigFolder(linux: boolean = LINUX): string {
-  return linux ? join(installedDataDir(true), "config") : purePath(join(expandUser("~"), ".config", "ardia"));
+  return linux ? defaultFolder(true) : purePath(join(expandUser("~"), ".config", "ardia"));
 }
 
 export type Overrides = { linux?: boolean; columns?: number; version?: string; configFolder?: string };
