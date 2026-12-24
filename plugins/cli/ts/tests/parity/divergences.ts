@@ -170,10 +170,12 @@ function swapped(text: string): string {
   out = out.split(SKILLS_AUTO_NOW).join(SKILLS_AUTO_THEN);
   out = out.split(EVENTS_CLOSED_NOW).join(EVENTS_CLOSED_THEN);
   for (const swap of frozenSwaps()) if (out.includes(swap.now)) out = out.split(swap.now).join(swap.then);
-  out = out.split(LINUX_CFG_OPT_WRAPPED_NOW).join(LINUX_CFG_OPT_WRAPPED_THEN);
-  out = out.split(LINUX_CFG_OPT_WRAPPED_19_NOW).join(LINUX_CFG_OPT_WRAPPED_19_THEN);
-  out = out.split(LINUX_CFG_DEFAULT_NOW).join(LINUX_CFG_DEFAULT_THEN);
-  out = out.split(LINUX_PLUGINS_DEFAULT_NOW).join(LINUX_PLUGINS_DEFAULT_THEN);
+  if (process.platform === "linux") {
+    out = out.split(LINUX_CFG_OPT_WRAPPED_NOW).join(LINUX_CFG_OPT_WRAPPED_THEN);
+    out = out.split(LINUX_CFG_OPT_WRAPPED_19_NOW).join(LINUX_CFG_OPT_WRAPPED_19_THEN);
+    out = out.split(LINUX_CFG_DEFAULT_NOW).join(LINUX_CFG_DEFAULT_THEN);
+    out = out.split(LINUX_PLUGINS_DEFAULT_NOW).join(LINUX_PLUGINS_DEFAULT_THEN);
+  }
   return out;
 }
 
