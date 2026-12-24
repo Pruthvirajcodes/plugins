@@ -24,9 +24,17 @@ function errorText(error: OsError): string {
   return `${name}${error.strerror ?? error.text()}`;
 }
 
-export function guarded(prefix: string, handler: Handler, args: Args, io: Io): number {
-  const where = files.places(args["data_dir"] as string | undefined);
+export function guarded(
+  prefix: string,
+  handler: Handler,
+  args: Args,
+  io: Io,
+  resolveWhere?: (where: Places) => Places,
+): number {
+  let where: Places | undefined;
   try {
+    const base = files.places(args["data_dir"] as string | undefined);
+    where = resolveWhere ? resolveWhere(base) : base;
     return handler(args, where, io);
   } catch (error) {
     if (error instanceof ConfigError) {
@@ -45,7 +53,7 @@ export function guarded(prefix: string, handler: Handler, args: Args, io: Io): n
     }
     throw error;
   } finally {
-    if (!io.broken) {
+    if (!io.broken && where !== undefined) {
       const notice = files.legacyFolderNotice(where);
       if (notice !== undefined) io.complain(`${prefix}: ${notice}`);
     }

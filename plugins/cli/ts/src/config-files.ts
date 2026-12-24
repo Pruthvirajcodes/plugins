@@ -99,6 +99,23 @@ export function legacyFolderNotice(where: Places): string | undefined {
   return `only ${where.folder} is used; nothing was moved from ${where.legacyFolder}`;
 }
 
+export function themePlaces(where: Places): Places {
+  if (where.legacyFolder === undefined || where.legacyFolder === where.folder) return where;
+  try {
+    const current = readObject(where.config, CONFIG_FILE);
+    if (current.has("theme")) return where;
+  } catch (error) {
+    if (!(error instanceof OsError && error.notFound)) return where;
+  }
+  try {
+    const legacy = readObject(join(where.legacyFolder, CONFIG_FILE), CONFIG_FILE);
+    if (isThemeName(legacy.get("theme"))) return new Places(where.legacyFolder, where.data, where.appData);
+  } catch {
+    return where;
+  }
+  return where;
+}
+
 export function places(dataDir: string | undefined): Places {
   const explicit = explicitDataRoot(dataDir);
   if (explicit !== undefined) return new Places(join(explicit, "config"), explicit);

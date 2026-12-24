@@ -37,6 +37,8 @@ export const RULES: Record<string, string> = {
     "`ardia events` says that Ardia closed the connection when that happens after it subscribed, where the capture said Ardia isn't running (src/automation-cli.ts)",
   "skills-targets":
     "skills install now accepts additional coding-agent targets (t3-code, hermes, openclaw, herdr, orca); its --target help lines, folder rows, --auto list and invalid-choice list read as the captured five targets (src/skills.ts)",
+  "linux-config-dir":
+    "on Linux, config, theme, and plugins now default to ${XDG_CONFIG_HOME:-~/.config}/ardia rather than ${ARDIA_CONFIG_HOME:-${XDG_CONFIG_HOME:-~/.config}}/ardia/config; Linux help text and references/config.md read as the captured legacy path (src/config-files.ts, src/argparse-specs.json)",
 };
 
 const LINUX_OFFLINE = 'ardia: Ardia isn\'t running, or "Let the ardia command control Ardia" is off in Settings.';
@@ -77,6 +79,7 @@ function frozenSwaps(): Swap[] {
     { now: shipped.get("references/script.md") as string, then: readFileSync(join(FROZEN, "script.md"), "utf8") },
     { now: shipped.get("references/troubleshooting.md") as string, then: readFileSync(join(FROZEN, "troubleshooting.md"), "utf8") },
     { now: shipped.get("references/automation.md") as string, then: readFileSync(join(FROZEN, "automation.md"), "utf8") },
+    { now: shipped.get("references/config.md") as string, then: readFileSync(join(FROZEN, "config.md"), "utf8") },
     { now: OVERVIEW, then: help.overview },
   ];
   const descNow = skillDescription(skillNow);
@@ -148,6 +151,14 @@ const SKILLS_AUTO_THEN =
 
 const EVENTS_CLOSED_NOW = `ardia: ${EVENTS_CLOSED}\n`;
 const EVENTS_CLOSED_THEN = `ardia: ${NOT_REACHABLE} (${CLOSED})\n`;
+const LINUX_CFG_OPT_WRAPPED_NOW = "(default: $ARDIA_DATA_DIR, else\n                  ${XDG_CONFIG_HOME:-~/.config}/ardia)";
+const LINUX_CFG_OPT_WRAPPED_THEN = "(default: $ARDIA_DATA_DIR, else ${ARDIA_CONFIG_HOME:-\n                  ${XDG_CONFIG_HOME:-~/.config}}/ardia/config)";
+const LINUX_CFG_OPT_WRAPPED_19_NOW = "(default: $ARDIA_DATA_DIR, else\n                   ${XDG_CONFIG_HOME:-~/.config}/ardia)";
+const LINUX_CFG_OPT_WRAPPED_19_THEN = "(default: $ARDIA_DATA_DIR, else ${ARDIA_CONFIG_HOME:-\n                   ${XDG_CONFIG_HOME:-~/.config}}/ardia/config)";
+const LINUX_CFG_DEFAULT_NOW = "${XDG_CONFIG_HOME:-~/.config}/ardia";
+const LINUX_CFG_DEFAULT_THEN = "${ARDIA_CONFIG_HOME:-${XDG_CONFIG_HOME:-~/.config}}/ardia/config";
+const LINUX_PLUGINS_DEFAULT_NOW = "/.config/ardia/plugins, or <data dir>/config/plugins";
+const LINUX_PLUGINS_DEFAULT_THEN = "/.config/ardia/config/plugins, or <data dir>/config/plugins";
 
 function swapped(text: string): string {
   let out = text.includes(V3_LEGACY_CHECK_NOW) ? text.split(V3_LEGACY_CHECK_NOW).join(V3_LEGACY_CHECK_THEN) : text;
@@ -159,6 +170,10 @@ function swapped(text: string): string {
   out = out.split(SKILLS_AUTO_NOW).join(SKILLS_AUTO_THEN);
   out = out.split(EVENTS_CLOSED_NOW).join(EVENTS_CLOSED_THEN);
   for (const swap of frozenSwaps()) if (out.includes(swap.now)) out = out.split(swap.now).join(swap.then);
+  out = out.split(LINUX_CFG_OPT_WRAPPED_NOW).join(LINUX_CFG_OPT_WRAPPED_THEN);
+  out = out.split(LINUX_CFG_OPT_WRAPPED_19_NOW).join(LINUX_CFG_OPT_WRAPPED_19_THEN);
+  out = out.split(LINUX_CFG_DEFAULT_NOW).join(LINUX_CFG_DEFAULT_THEN);
+  out = out.split(LINUX_PLUGINS_DEFAULT_NOW).join(LINUX_PLUGINS_DEFAULT_THEN);
   return out;
 }
 

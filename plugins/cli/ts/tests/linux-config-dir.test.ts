@@ -212,12 +212,16 @@ linuxTest("config set and config init omit theme when legacy config.json exists,
     const report = JSON.parse(checkRun.stdout.join("\n")) as { ok: boolean };
     assert.equal(report.ok, true);
 
-    // Explicit `ardia theme use none` still writes `"theme": null`.
+    // Explicit `ardia theme use none` writes `"theme": null` in the older folder while its theme is active,
+    // after which theme commands switch to the new folder.
     const clearRun = makeIo();
     assert.equal(runTheme("use", { name: "none" }, clearRun.io), 0);
-    const updated = JSON.parse(fs.readFileSync(path.join(newDir, "config.json"), "utf8")) as Record<string, unknown>;
-    assert.equal(Object.hasOwn(updated, "theme"), true);
-    assert.equal(updated.theme, null);
+    assert.equal(clearRun.stderr.some((line) => line.includes("nothing was moved")), false);
+    const updatedLegacy = JSON.parse(fs.readFileSync(legacyConfig, "utf8")) as Record<string, unknown>;
+    assert.equal(Object.hasOwn(updatedLegacy, "theme"), true);
+    assert.equal(updatedLegacy.theme, null);
+    const afterClearNew = JSON.parse(fs.readFileSync(path.join(newDir, "config.json"), "utf8")) as Record<string, unknown>;
+    assert.equal(Object.hasOwn(afterClearNew, "theme"), false);
   });
 
   // Same omission for `ardia config init`.
@@ -243,6 +247,74 @@ linuxTest("config set and config init omit theme when legacy config.json exists,
     const created = JSON.parse(fs.readFileSync(path.join(freshRoot, ".config", "ardia", "config.json"), "utf8")) as Record<string, unknown>;
     assert.equal(Object.hasOwn(created, "theme"), true);
     assert.equal(created.theme, null);
+  });
+});
+
+linuxTest("theme get, list, and set keep reading and editing an active legacy theme before and after config set", () => {
+  const root = tempHome();
+  const gpuiData = path.join(root, ".local", "share", "ardia-gpui");
+  const newDir = path.join(root, ".config", "ardia");
+  const legacyDir = path.join(newDir, "config");
+  const legacyConfig = path.join(legacyDir, "config.json");
+  const legacyNord = path.join(legacyDir, "themes", "nord.json");
+  fs.mkdirSync(gpuiData, { recursive: true });
+  fs.mkdirSync(path.join(legacyDir, "themes"), { recursive: true });
+  fs.writeFileSync(legacyConfig, '{"theme":"nord"}\n');
+  fs.writeFileSync(legacyNord, '{"dark":{"accent":"#5E81AC"}}\n');
+
+  withEnv({ HOME: root }, () => {
+    // Before config set: theme get, list, and set see and edit nord in the older folder without the "only ... is used" notice.
+    const getBefore = makeIo();
+    assert.equal(runTheme("get", { key: "dark.accent", json: false }, getBefore.io), 0);
+    assert.deepEqual(getBefore.stdout, ["#5E81AC"]);
+    assert.equal(getBefore.stderr.some((line) => line.includes("nothing was moved")), false);
+
+    const listBefore = makeIo();
+    assert.equal(runTheme("list", { json: true }, listBefore.io), 0);
+    const beforeList = JSON.parse(listBefore.stdout.join("\n")) as { active: string | null; themes: Array<{ name: string; active: boolean }> };
+    assert.equal(beforeList.active, "nord");
+    assert.deepEqual(beforeList.themes.map((item) => [item.name, item.active]), [["nord", true]]);
+    assert.equal(listBefore.stderr.some((line) => line.includes("nothing was moved")), false);
+
+    const setBefore = makeIo();
+    assert.equal(runTheme("set", { key: "dark.accent", value: "#88C0D0" }, setBefore.io), 0);
+    assert.equal(setBefore.stderr.some((line) => line.includes("nothing was moved")), false);
+    assert.equal(fs.existsSync(path.join(newDir, "themes", "custom.json")), false);
+    assert.deepEqual(JSON.parse(fs.readFileSync(legacyNord, "utf8")), { dark: { accent: "#88C0D0" } });
+
+    // Run config set: creates new config.json without a "theme" key.
+    const cfgSet = makeIo();
+    assert.equal(runConfig("set", { key: "sidebarWidth", value: "260" }, cfgSet.io), 0);
+    const newCfg = JSON.parse(fs.readFileSync(path.join(newDir, "config.json"), "utf8")) as Record<string, unknown>;
+    assert.equal(Object.hasOwn(newCfg, "theme"), false);
+
+    // After config set: theme get, list, and set still see and edit nord in the older folder without the notice.
+    const getAfter = makeIo();
+    assert.equal(runTheme("get", { key: "dark.accent", json: false }, getAfter.io), 0);
+    assert.deepEqual(getAfter.stdout, ["#88C0D0"]);
+    assert.equal(getAfter.stderr.some((line) => line.includes("nothing was moved")), false);
+
+    const listAfter = makeIo();
+    assert.equal(runTheme("list", { json: true }, listAfter.io), 0);
+    const afterList = JSON.parse(listAfter.stdout.join("\n")) as { active: string | null; themes: Array<{ name: string; active: boolean }> };
+    assert.equal(afterList.active, "nord");
+    assert.deepEqual(afterList.themes.map((item) => [item.name, item.active]), [["nord", true]]);
+    assert.equal(listAfter.stderr.some((line) => line.includes("nothing was moved")), false);
+
+    const setAfter = makeIo();
+    assert.equal(runTheme("set", { key: "dark.accent", value: "#81A1C1" }, setAfter.io), 0);
+    assert.equal(setAfter.stderr.some((line) => line.includes("nothing was moved")), false);
+    assert.equal(fs.existsSync(path.join(newDir, "themes", "custom.json")), false);
+    assert.deepEqual(JSON.parse(fs.readFileSync(legacyNord, "utf8")), { dark: { accent: "#81A1C1" } });
+
+    // Once the new config.json gets a "theme" key (even null), the new folder counts again.
+    fs.writeFileSync(path.join(newDir, "config.json"), '{"theme":null,"settings":{"sidebarWidth":260}}\n');
+    const listAfterNewKey = makeIo();
+    assert.equal(runTheme("list", { json: true }, listAfterNewKey.io), 0);
+    const newFolderList = JSON.parse(listAfterNewKey.stdout.join("\n")) as { active: string | null; themes: Array<{ name: string; active: boolean }> };
+    assert.equal(newFolderList.active, null);
+    assert.deepEqual(newFolderList.themes, []);
+    assert.equal(listAfterNewKey.stderr.some((line) => line.includes("nothing was moved")), true);
   });
 });
 
@@ -275,7 +347,12 @@ linuxTest("config, theme, and plugins print a one-line stderr notice when legacy
       const themeRun = makeIo();
       assert.equal(runTheme("list", { json: true }, themeRun.io), 0);
       assert.doesNotThrow(() => JSON.parse(themeRun.stdout.join("\n")));
-      checkNotice(themeRun.stderr, "ardia theme");
+      if (kind === "config.json") {
+        // Legacy config.json names a theme ("nord"), so theme commands still use the older folder and omit the notice.
+        assert.equal(themeRun.stderr.some((line) => line.includes("nothing was moved")), false);
+      } else {
+        checkNotice(themeRun.stderr, "ardia theme");
+      }
 
       const pluginsRun = makeIo();
       assert.equal(await runPlugins("list", { json: true }, pluginsRun.io), 0);

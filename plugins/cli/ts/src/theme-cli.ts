@@ -442,5 +442,5 @@ const HANDLERS: Record<string, Handler> = {
 };
 
 export function runTheme(verb: string, args: Args, io: Io): number {
-  return guarded("ardia theme", HANDLERS[verb] as Handler, args, io);
+  return guarded("ardia theme", HANDLERS[verb] as Handler, args, io, files.themePlaces);
 }
